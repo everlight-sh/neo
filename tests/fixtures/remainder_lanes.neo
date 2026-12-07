@@ -1,0 +1,45 @@
+; A comprehension element `if c then x else e % C`, where e adds up reads of
+; i64 arrays, runs eight elements at a time when c is false for all eight and
+; every value read lies in 0..2^31-1 (cg_rem_blocks); other blocks go one by
+; one. Each mode compares such a comprehension with the same elements written
+; with a let, which are always computed one by one. A total that overflows
+; traps either way.
+fn three (xs : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) if i == 0 || i + 1 == n then xs[i] else (xs[i-1] + 2 * xs[i] + xs[i+1]) % 1000003
+fn three_plain (xs : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) if i == 0 || i + 1 == n then xs[i] else let v = xs[i-1] + 2 * xs[i] + xs[i+1] in v % 1000003
+fn pair (xs : Arr i64 n, ys : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) (xs[i] * 3 + ys[i]) % 65537
+fn pair_plain (xs : Arr i64 n, ys : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) let v = xs[i] * 3 + ys[i] in v % 65537
+fn ahead (xs : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) if i + 2 >= n then 7 else (xs[i] + xs[i+2]) % 1024
+fn ahead_plain (xs : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) if i + 2 >= n then 7 else let v = xs[i] + xs[i+2] in v % 1024
+fn largest (xs : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) (4 * xs[i]) % 2147483647
+fn largest_plain (xs : Arr i64 n) -> Arr i64 n
+  = arr(i in 0..n) let v = 4 * xs[i] in v % 2147483647
+fn differ (a : Arr i64 n, b : Arr i64 n) -> i64
+  = sum(i in 0..n) if a[i] == b[i] then 0 else 1
+; kind 0: every value in range. 1: some at 2^31 and above. 2: some negative.
+; 3: some at 2^31-1, the largest a block takes. 4: one that overflows the total.
+fn values (n : i64{n > 0}, kind : i64, seed : i64) -> Arr i64 n
+  = arr(i in 0..n)
+      let v = (i * 2654435761 + seed) % 1000003 in
+      if kind == 1 && i % 13 == 5 then v + 2147483648
+      else if kind == 2 && i % 11 == 3 then 0 - v
+      else if kind == 3 && i % 5 != 2 then 2147483647
+      else if kind == 4 && i == seed then 9223372036854775000
+      else v
+
+fn main (mode : i64, n : i64{n > 0}, kind : i64, seed : i64{seed >= 0}) -> i64
+  = let xs = values(n, kind, seed) in
+    if mode == 0 then (if differ(three(xs), three_plain(xs)) == 0 then 1 else 0 - 1)
+    else if mode == 1 then
+      let ys = values(n, 0, seed + 17) in
+      if differ(pair(xs, ys), pair_plain(xs, ys)) == 0 then 1 else 0 - 1
+    else if mode == 2 then (if differ(ahead(xs), ahead_plain(xs)) == 0 then 1 else 0 - 1)
+    else if mode == 3 then (if differ(largest(xs), largest_plain(xs)) == 0 then 1 else 0 - 1)
+    else if mode == 4 then let ys = three(xs) in sum(i in 0..n) ys[i]
+    else 0

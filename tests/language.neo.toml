@@ -273,6 +273,16 @@ stdin-file = "vectors/lanes/runs.in"
 stdout = "lanes.neo: 29 runs OK\n"
 timeout = 300
 
+# A comprehension of remainders of totals of array reads runs eight elements
+# at a time where the values allow it: the same elements and the same traps.
+[[test]]
+name = "remainder-lanes"
+file = "drivers/language_sweep.neo"
+args = ["fixtures/remainder_lanes.neo"]
+stdin-file = "vectors/remainder_lanes/runs.in"
+stdout = "remainder_lanes.neo: 121 runs OK\n"
+timeout = 300
+
 # A function that ends with `e + f(args)` loops instead of calling itself:
 # the same results, and a trap only when the result does not fit.
 [[test]]
