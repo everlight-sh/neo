@@ -2,23 +2,70 @@ import "std:http_client"
 import "std:hpack"
 
 ; The client side of an HTTP/2 connection (RFC 9113) over any HttpIO transport, in
-; practice TLS after ALPN chose h2. One stream at a time: requests on a kept-alive
-; connection use stream ids 1, 3, 5 and so on. Responses may use HPACK's dynamic
-; table and Huffman coding, CONTINUATION frames and padding, and need no
-; Content-Length: END_STREAM ends the body. Flow control: the client advertises a
-; 16 MiB stream window and raises the connection window to 16 MiB with its preface,
-; then returns credit with WINDOW_UPDATE once half of either has been used; request
-; bodies wait for the server's credit. PING is answered, PUSH_PROMISE is refused
-; (SETTINGS_ENABLE_PUSH is 0), RST_STREAM fails the request but keeps the
-; connection, and GOAWAY ends the connection after the current stream, or fails a
-; stream the server never processed so that it can be sent again elsewhere.
+; practice TLS after ALPN chose h2. Streams are multiplexed: http2_start queues a
+; request and returns its stream id (1, 3, 5 and so on) at once, http2_next sends
+; what is queued and returns the next event (response headers, a piece of a body,
+; the end or the reset of a stream, GOAWAY), and http2_exchange_all runs a batch.
+; http2_exchange is one request and its whole response on the same machinery.
+; Responses may use HPACK's dynamic table and Huffman coding, CONTINUATION frames
+; and padding, and need no Content-Length: END_STREAM ends the body. No more
+; streams are open than the server's SETTINGS_MAX_CONCURRENT_STREAMS allows (one,
+; until its SETTINGS have arrived); the rest wait their turn, in id order. What
+; is held in memory is bounded: a header block and its decoded list by 256 KiB, a
+; body by its request's limit, unread DATA by the 16 MiB connection window, and
+; streams in flight by http2_stream_capacity(). Flow control: the client advertises a 16 MiB
+; stream window and raises the connection window to 16 MiB with its preface, then
+; returns credit with WINDOW_UPDATE once half of either has been used; request
+; bodies take turns, a frame each, within the server's stream and connection
+; credit. PING is answered, PUSH_PROMISE is refused (SETTINGS_ENABLE_PUSH is 0),
+; RST_STREAM ends one stream and leaves the others, and GOAWAY ends the streams
+; the server will not process, which can be sent again elsewhere, while the
+; others finish. Reads and writes are not concurrent: while a request body can
+; still be sent the client writes, and it reads when nothing can, so a server
+; must go on reading while its own writes wait (as net/http, nghttp2 and others
+; do). Use one of http2_next, http2_exchange and http2_exchange_all at a time on
+; a connection: each drops the events of streams it did not start.
 
-; Connection state between requests. buffer holds received bytes not yet framed;
-; frame and window are the server's SETTINGS_MAX_FRAME_SIZE and
-; SETTINGS_INITIAL_WINDOW_SIZE; credit is the connection window for request bodies;
-; consumed counts DATA bytes since the client last returned connection credit;
-; goaway is the last stream id of a GOAWAY, or -1.
-type Http2 = { active:bool,started:bool,upcoming:i64,buffer:Arr u8 _,table:HpackTable,frame:i64,window:i64,credit:i64,consumed:i64,goaway:i64 }
+; One stream of a connection (internal). id is 0 for a free slot. queued: its
+; HEADERS are not sent yet, and block holds them; sending: body bytes remain past
+; sent; window is the stream's send window; consumed counts DATA bytes since the
+; client last returned stream credit; received and limit bound the response body;
+; status is the final response's (0 before it) after interim 1xx responses; length
+; is its Content-Length, -1 without one (or for HEAD, 204 and 304), -2 when invalid.
+type Http2Slot = { id:i64,queued:bool,sending:bool,window:i64,consumed:i64,received:i64,limit:i64,status:i64,interim:i64,length:i64,head:bool,
+  block:Arr u8 _,body:Arr u8 _,sent:i64 }
+; Connection state. buffer holds received bytes, framed up to at; frame, window and
+; limit are the server's SETTINGS_MAX_FRAME_SIZE, SETTINGS_INITIAL_WINDOW_SIZE and
+; SETTINGS_MAX_CONCURRENT_STREAMS (limit is 1 until settled: its SETTINGS arrived);
+; credit is the connection window for request bodies; consumed counts DATA bytes
+; since the client last returned connection credit; goaway is the last stream id
+; of a GOAWAY, or -1, and reason its error code. streams has open of them sent and
+; waiting of them queued, uploading with body left, and turn says which sends
+; first; highest is the last id sent. out collects frames until the next write.
+; block gathers a header block until END_HEADERS (from the frame on stream owner,
+; with END_STREAM in ending). finishing is a slot whose end is the next event;
+; sweeping: a GOAWAY's unprocessed streams are still to be reported; failure ends
+; the connection.
+type Http2 = { active:bool,started:bool,upcoming:i64,buffer:Arr u8 _,at:i64,table:HpackTable,frame:i64,window:i64,credit:i64,consumed:i64,goaway:i64,reason:i64,
+  limit:i64,settled:bool,streams:Arr Http2Slot _,open:i64,waiting:i64,uploading:i64,turn:i64,highest:i64,out:Arr u8 _,
+  block:Arr u8 _,owner:i64,ending:bool,continuing:bool,finishing:i64,sweeping:bool,failure:Error }
+; A started request: its stream id, or why it could not start. retry: the
+; connection is going away and the request can be sent on another one.
+type Http2Started = { conn:Http2,ok:bool,stream:i64,error:Error,retry:bool }
+; What http2_next reports, by kind (the http2_event_ functions):
+;   idle     no stream is in flight, nothing was read
+;   headers  the response of `stream` begins: status and headers (lowercase names,
+;            pseudo-header fields removed; 1xx responses are skipped)
+;   data     a piece of the body of `stream`, never empty
+;   end      `stream` is complete
+;   reset    `stream` failed with `error`, the others go on; code is the server's
+;            RST_STREAM error code, or -1 when the client ended the stream; retry:
+;            the server did not process it (REFUSED_STREAM, or GOAWAY)
+;   goaway   the server takes no new streams; `stream` is the last id it will
+;            process and code its error code. Each stream above it follows as a reset
+;   failed   the connection is broken or timed out (`error`); every stream in
+;            flight ends with it, and each later call reports it again
+type Http2Event = { conn:Http2,kind:i64,stream:i64,status:i64,headers:Arr HttpHeader _,data:Arr u8 _,error:Error,code:i64,retry:bool }
 ; A finished exchange: the connection state, the response and its header fields
 ; (lowercase names, pseudo-header fields removed). reusable: the connection can
 ; carry another request. retry: the request failed before any response, either on
@@ -26,23 +73,42 @@ type Http2 = { active:bool,started:bool,upcoming:i64,buffer:Arr u8 _,table:Hpack
 ; server refused the stream or announced with GOAWAY that it will not process it,
 ; so it can be sent again whatever its method.
 type Http2Result = { conn:Http2,response:HttpResult,headers:Arr HttpHeader _,reusable:bool,retry:bool,unprocessed:bool }
-private type Http2Frame = { ok:bool,error:Error,kind:i64,flags:i64,stream:i64,payload:Arr u8 _,conn:Http2 }
-private type Http2Fill = { ok:bool,error:Error,conn:Http2 }
-; One stream. block collects a header block until END_HEADERS (from the frame on
-; stream `owner`, with END_STREAM in `ending`); window is the stream's send window and
-; consumed the DATA bytes since the client last returned stream credit. fatal: the
-; connection cannot be used again. seen: a frame for this stream arrived.
-private type Http2Stream = { conn:Http2,id:i64,ok:bool,error:Error,fatal:bool,retry:bool,seen:bool,status:i64,headers:Arr HttpHeader _,
-  block:Arr u8 _,owner:i64,ending:bool,continuing:bool,interim:i64,body:Arr u8 _,done:bool,sent:i64,window:i64,consumed:i64,head:bool }
+; A request of a batch, and its outcome: response.ok with status, body and headers,
+; or the error that ended its stream (retry as for a reset event).
+type Http2Request = { method:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader _ }
+type Http2Response = { response:HttpResult,headers:Arr HttpHeader _,stream:i64,retry:bool }
+type Http2Batch = { conn:Http2,responses:Arr Http2Response _,reusable:bool }
 private type Http2Fields = { status:i64,fields:Arr HttpHeader _ }
+private type Http2Gather = { conn:Http2,done:bool,error:Error,retry:bool,status:i64,headers:Arr HttpHeader _,body:Arr u8 _,used:i64,length:i64 }
+; A batch in progress: requests before upto are started, the k-th started one is
+; request order[k] on stream first+2k; left are unfinished and held counts body bytes.
+private type Http2Item = { state:i64,stream:i64,status:i64,headers:Arr HttpHeader _,body:Arr u8 _,used:i64,length:i64,error:Error,retry:bool }
+private type Http2Pile = { conn:Http2,upto:i64,first:i64,order:Arr i64 _,items:Arr Http2Item _,left:i64,held:i64 }
 
 ; The window the client gives each stream and the connection.
 private fn http2_receive_window() -> i64 = 16777216
 private fn http2_header_list_limit() -> i64 = 262144
 
-; A fresh connection's state (inactive until a connection negotiates h2).
+; The most streams in flight on a connection, queued ones included.
+fn http2_stream_capacity() -> i64 = 1024
+private fn http2_free() -> Http2Slot
+  = Http2Slot { id=0,queued=false,sending=false,window=0,consumed=0,received=0,limit=0,status=0,interim=0,length=0,head=false,block="",body="",sent=0 }
+; A fresh connection's state (inactive until a connection negotiates h2). One
+; stream goes out with the preface; further ones wait for the server's SETTINGS,
+; which say how many it allows, so that none is refused for coming too early.
 fn http2_connection() -> Http2
-  = Http2 { active=false,started=false,upcoming=1,buffer="",table=hpack_table(4096),frame=16384,window=65535,credit=65535,consumed=0,goaway=-1 }
+  = Http2 { active=false,started=false,upcoming=1,buffer="",at=0,table=hpack_table(4096),frame=16384,window=65535,credit=65535,consumed=0,goaway=-1,reason=0,
+      limit=1,settled=false,streams=arr(i in 0..0) http2_free(),open=0,waiting=0,uploading=0,turn=0,highest=0,out="",
+      block="",owner=0,ending=false,continuing=false,finishing=-1,sweeping=false,failure=no_error() }
+fn http2_event_idle() -> i64 = 0
+fn http2_event_headers() -> i64 = 1
+fn http2_event_data() -> i64 = 2
+fn http2_event_end() -> i64 = 3
+fn http2_event_reset() -> i64 = 4
+fn http2_event_goaway() -> i64 = 5
+fn http2_event_failed() -> i64 = 6
+; Streams started and not yet ended, queued ones included.
+fn http2_in_flight(borrow conn:Http2) -> i64 = conn.open+conn.waiting
 
 private fn http2_u32(value:i64) -> Arr u8 _ = arr(i in 0..4) u8(shift_right(value,(3-i)*8))
 private fn http2_get32(bytes:Arr u8 n,at:i64) -> i64
@@ -62,33 +128,6 @@ private fn http2_request_block(method:Arr u8 m,path:Arr u8 k,authority:Arr u8 h,
       if str_equal(path,"/") then "\x84" else concat("\x04",hpack_integer(k,7,0),path),
       if length then concat(hpack_integer(28,4,0),hpack_integer(len(int_text(size)),7,0),int_text(size)) else "")
 
-private effect(net,time,process) fn http2_write<C>(io:HttpIO<C>,bytes:Arr u8 n,deadline:i64) -> IntResult
-  = let invoke=io.write in let written=invoke(io.context,bytes,deadline) in
-    if written.ok && written.value!=n then int_error(5,"incomplete HTTP/2 write",0) else written
-private effect(net,time,process) fn http2_fill<C>(io:HttpIO<C>,move conn:Http2,deadline:i64) -> Http2Fill
-  = let invoke=io.read in let received=invoke(io.context,deadline) in
-    if !received.ok then Http2Fill { ok=false,error=received.error,conn=conn } else
-    if len(received.value)==0 then Http2Fill { ok=false,error=Error { code=5,message="HTTP/2 connection closed",position=0 },conn=conn } else
-      let buffer=conn.buffer in Http2Fill { ok=true,error=no_error(),conn=conn with { buffer=if len(buffer)==0 then received.value else concat(buffer,received.value) } }
-private fn http2_size(buffer:Arr u8 n) -> i64 = if n<3 then -1 else str_byte(buffer,0)*65536+str_byte(buffer,1)*256+str_byte(buffer,2)
-; A whole frame is buffered, or its header announces more than the 16 KiB maximum.
-private fn http2_complete(buffer:Arr u8 n) -> bool = n>=9 && (http2_size(buffer)>16384 || n>=9+http2_size(buffer))
-private effect(net,time,process) fn http2_read_frame<C>(io:HttpIO<C>,move conn:Http2,deadline:i64) -> Http2Frame
-  = let filled=loop(f=Http2Fill { ok=true,error=no_error(),conn=conn }) while f.ok && !http2_complete(f.conn.buffer)
-      next(http2_fill(io,f.conn,deadline)) yield f in
-    let buffer=filled.conn.buffer in let size=http2_size(buffer) in
-    if !filled.ok then Http2Frame { ok=false,error=filled.error,kind=0,flags=0,stream=0,payload="",conn=filled.conn } else
-    if size>16384 then Http2Frame { ok=false,error=Error { code=71,message="HTTP/2 frame exceeds SETTINGS_MAX_FRAME_SIZE",position=0 },kind=0,flags=0,stream=0,payload="",conn=filled.conn } else
-      Http2Frame { ok=true,error=no_error(),kind=str_byte(buffer,3),flags=str_byte(buffer,4),stream=bit_and(http2_get32(buffer,5),2147483647),
-        payload=str_slice(buffer,9,9+size),conn=filled.conn with { buffer=if len(buffer)==9+size then "" else str_slice(buffer,9+size,len(buffer)) } }
-
-private fn http2_fail(move s:Http2Stream,code:i64,message:Arr u8 n,fatal:bool) -> Http2Stream
-  = s with { ok=false,error=Error { code=code,message=message,position=0 },fatal=s.fatal || fatal }
-; A connection error (RFC 9113 5.4.1): the connection is not used again.
-private fn http2_broken(move s:Http2Stream,message:Arr u8 n) -> Http2Stream = http2_fail(s,71,message,true)
-private effect(net,time,process) fn http2_send<C>(io:HttpIO<C>,move s:Http2Stream,bytes:Arr u8 n,deadline:i64) -> Http2Stream
-  = let written=http2_write(io,bytes,deadline) in if written.ok then s else http2_fail(s,written.error.code,written.error.message,true)
-
 ; Response header fields (RFC 9113 8.3): :status first and only once, then
 ; lowercase names without connection-specific fields. status is -1 when malformed.
 private fn http2_name_valid(name:Arr u8 n) -> bool
@@ -107,150 +146,375 @@ private fn http2_response_fields(headers:Arr HttpHeader n) -> Http2Fields
       yield Http2Fields { status=if status==0 then -1 else status,fields=fields }
 private fn hpack_no_fields() -> Arr HttpHeader _ = arr(i in 0..0) HttpHeader { name="",value="" }
 
+; Content-Length as the response declares it: -1 without one, -2 when repeated or malformed.
+private fn http2_declared(borrow headers:Arr HttpHeader n) -> i64
+  = loop(i=0,length=-1) while i<n next(i+1,check i>=0 && i<n in if !str_equal(headers[i].name,"content-length") then length else
+      let declared=int_parse(headers[i].value) in let sign=str_byte(headers[i].value,0) in
+      if length+1==0 && declared.ok && declared.value>=0 && sign!=43 && sign!=45 then declared.value else -2) yield length
+
+; ---- Streams ---------------------------------------------------------------
+
+private fn http2_error(code:i64,message:Arr u8 n) -> Error = Error { code=code,message=message,position=0 }
+; The slot of stream id, or of a free slot for id 0; -1 when there is none.
+private fn http2_slot(borrow streams:Arr Http2Slot n,id:i64) -> i64
+  = loop(i=0,found=-1) while found<0 && i<n next(i+1,check i>=0 && i<n in if streams[i].id==id then i else -1) yield found
+private fn http2_get(borrow conn:Http2,at:i64) -> Http2Slot
+  = if at<0 || at>=len(conn.streams) then http2_free() else check at>=0 && at<len(conn.streams) in conn.streams[at]
+private fn http2_id(borrow conn:Http2,at:i64) -> i64
+  = if at<0 || at>=len(conn.streams) then 0 else check at>=0 && at<len(conn.streams) in conn.streams[at].id
+private fn http2_put(move conn:Http2,at:i64,slot:Http2Slot) -> Http2
+  = let streams=conn.streams in check at>=0 && at<len(streams) in conn with { streams=set(streams,at,slot) }
+; Frames wait in out for the next write, so that a burst of requests or of
+; acknowledgements is one write.
+private fn http2_queue(move conn:Http2,bytes:Arr u8 n) -> Http2
+  = let out=conn.out in conn with { out=if len(out)==0 then bytes else concat(out,bytes) }
+private fn http2_fail(move conn:Http2,code:i64,message:Arr u8 n) -> Http2
+  = if conn.failure.code!=0 then conn else conn with { failure=http2_error(code,message) }
+
+; Sends a queued stream's HEADERS, after the preface on a new connection.
+private fn http2_launch(move conn:Http2,at:i64) -> Http2
+  = let slot=http2_get(conn,at) in if !slot.queued then conn with { waiting=0 } else
+    let more=len(slot.body)>0 in let started=conn.started in let window=conn.window in
+    let frame=http2_frame(1,if more then 4 else 5,slot.id,slot.block) in
+    let conn=http2_queue(conn,if started then frame else concat(http2_preface(),frame)) in
+    let conn=http2_put(conn,at,slot with { queued=false,sending=more,window=window,block="" }) in
+    conn with { started=true,highest=slot.id,open=conn.open+1,waiting=conn.waiting-1,uploading=if more then conn.uploading+1 else conn.uploading }
+; The queued stream with the lowest id: stream ids must reach the server in order.
+private fn http2_waiting(borrow streams:Arr Http2Slot n) -> i64
+  = loop(i=0,best=-1,id=0) while i<n next(i+1,
+      check i>=0 && i<n in if streams[i].queued && (best<0 || streams[i].id<id) then i else best,
+      check i>=0 && i<n in if streams[i].queued && (best<0 || streams[i].id<id) then streams[i].id else id) yield best
+; Opens queued streams while the server's SETTINGS_MAX_CONCURRENT_STREAMS has room.
+private fn http2_refill(move conn:Http2) -> Http2
+  = loop(conn=conn) while conn.waiting>0 && conn.open<conn.limit && conn.goaway<0
+      next(let at=http2_waiting(conn.streams) in http2_launch(conn,at)) yield conn
+; Frees a stream's slot, with RST_STREAM when code is not negative and the stream
+; was sent, and lets a queued stream take its place.
+private fn http2_release(move conn:Http2,at:i64,code:i64) -> Http2
+  = let slot=http2_get(conn,at) in if slot.id==0 then conn else
+    let conn=if code>=0 && !slot.queued then http2_queue(conn,http2_frame(3,0,slot.id,http2_u32(code))) else conn in
+    let conn=http2_put(conn,at,http2_free()) in
+    http2_refill(conn with { open=if slot.queued then conn.open else conn.open-1,waiting=if slot.queued then conn.waiting-1 else conn.waiting,
+      uploading=if slot.sending then conn.uploading-1 else conn.uploading,finishing=if conn.finishing==at then -1 else conn.finishing })
+
+private fn http2_refused(move conn:Http2,code:i64,message:Arr u8 n,retry:bool) -> Http2Started
+  = Http2Started { conn=conn,ok=false,stream=0,error=http2_error(code,message),retry=retry }
+; Starts a request without waiting for anything: its HEADERS are queued for the
+; next write (http2_next or http2_flush), or held back while the server's
+; SETTINGS_MAX_CONCURRENT_STREAMS is reached, and its body follows as flow control
+; allows. limit bounds the response body. Refused (error 11) once
+; http2_stream_capacity() streams are in flight or after a GOAWAY (retry).
+fn http2_start(move conn:Http2,method:Arr u8 m,path:Arr u8 k,authority:Arr u8 h,body:Arr u8 q,limit:i64,headers:Arr HttpHeader count) -> Http2Started
+  = let extra=http_headers_encode(headers) in let legal=loop(i=0,valid=extra.ok) while valid && i<count next(i+1,check i>=0 && i<count in let name=http_lower(headers[i].name) in !str_equal(name,"keep-alive") && !str_equal(name,"proxy-connection") && (!str_equal(name,"te") || str_equal(http_lower(headers[i].value),"trailers"))) yield valid in
+    let fields=arr(i in 0..count) HttpHeader {name=http_lower(headers[i].name),value=headers[i].value} in let block=hpack_encode(fields) in let id=conn.upcoming in
+    if !legal || len(block)>8192 || !http_method_valid(method) || !http_request_target(path) || h<1 || h>512 || !http_field_value(authority) || limit<0 || limit>1073741824 || q>1073741824 || id>2147483647 then
+      http2_refused(conn,22,"invalid HTTP method, target, host or limit, or HTTP/2 stream ids exhausted",false) else
+    let failure=conn.failure in if failure.code!=0 then http2_refused(conn,failure.code,failure.message,false) else
+    if conn.goaway>=0 then http2_refused(conn,11,"HTTP/2 connection is going away",true) else
+    if conn.open+conn.waiting>=http2_stream_capacity() then http2_refused(conn,11,"too many HTTP/2 streams in flight",false) else
+    let length=q>0 || str_equal(method,"POST") || str_equal(method,"PUT") || str_equal(method,"PATCH") in
+    let slot=Http2Slot { id=id,queued=true,sending=false,window=0,consumed=0,received=0,limit=limit,status=0,interim=0,length=-1,head=str_equal(method,"HEAD"),
+      block=concat(http2_request_block(method,path,authority,q,length),block),body=body,sent=0 } in
+    let at=http2_slot(conn.streams,0) in let streams=conn.streams in
+    let conn=conn with { upcoming=id+2,waiting=conn.waiting+1,streams=if at<0 || at>=len(streams) then push(streams,slot) else set(streams,at,slot) } in
+    Http2Started { conn=http2_refill(conn),ok=true,stream=id,error=no_error(),retry=false }
+; Gives up a stream: RST_STREAM (CANCEL) if its request was sent. No event follows.
+fn http2_cancel(move conn:Http2,stream:i64) -> Http2
+  = let at=if stream<=0 then -1 else http2_slot(conn.streams,stream) in if at<0 then conn else http2_release(conn,at,8)
+
+; ---- Events ----------------------------------------------------------------
+
+private fn http2_event(move conn:Http2,kind:i64,stream:i64) -> Http2Event
+  = Http2Event { conn=conn,kind=kind,stream=stream,status=0,headers=hpack_no_fields(),data="",error=no_error(),code=-1,retry=false }
+; Nothing to report yet (kind -1): http2_next goes on.
+private fn http2_none(move conn:Http2) -> Http2Event = http2_event(conn,-1,0)
+; A connection error (RFC 9113 5.4.1): the connection is not used again.
+private fn http2_broken(move conn:Http2,message:Arr u8 n) -> Http2Event = http2_none(http2_fail(conn,71,message))
+; A stream ends in an error, with RST_STREAM when reset is not negative.
+private fn http2_stream_error(move conn:Http2,at:i64,reset:i64,code:i64,message:Arr u8 n,retry:bool,peer:i64) -> Http2Event
+  = let id=http2_id(conn,at) in let e=http2_event(http2_release(conn,at,reset),4,id) in
+    e with { error=http2_error(code,message),retry=retry,code=peer }
+; END_STREAM: the body must match a Content-Length field, except for HEAD, 204
+; and 304. A response that ended before the request body was sent cancels the rest of it.
+private fn http2_end(move conn:Http2,at:i64) -> Http2Event
+  = let slot=http2_get(conn,at) in let matched=slot.length+1==0 || slot.length==slot.received in
+    let conn=http2_release(conn,at,if slot.sending then 8 else -1) in
+    if matched then http2_event(conn,3,slot.id) else
+      let e=http2_event(conn,4,slot.id) in e with { error=http2_error(71,"HTTP/2 body does not match its content-length") }
+
 ; A complete header block: decoded for every stream, which keeps the HPACK table
-; in step; on this stream it is the response (after any 1xx) or its trailers.
-private fn http2_block(move s:Http2Stream,limit:i64) -> Http2Stream
-  = let table=s.conn.table in let decoded=hpack_decode(table,s.block,http2_header_list_limit()) in
-    if !decoded.ok then http2_broken(s,"invalid HTTP/2 header block (HPACK)") else
-    let conn=s.conn in let s=s with { conn=conn with { table=decoded.table },block="",continuing=false } in
-    if s.owner!=s.id then s else
-    if s.status>0 then (if s.ending then s with { done=true } else http2_broken(s,"HTTP/2 trailers without END_STREAM")) else
+; in step; on an open stream it is the response (after any 1xx) or its trailers.
+private fn http2_block(move conn:Http2) -> Http2Event
+  = let decoded=hpack_decode(conn.table,conn.block,http2_header_list_limit()) in
+    if !decoded.ok then http2_broken(conn,"invalid HTTP/2 header block (HPACK)") else
+    let owner=conn.owner in let ending=conn.ending in
+    let conn=conn with { table=decoded.table,block="",continuing=false } in
+    let at=http2_slot(conn.streams,owner) in if at<0 then http2_none(conn) else
+    let slot=http2_get(conn,at) in
+    if slot.status>0 then (if ending then http2_end(conn,at) else http2_broken(conn,"HTTP/2 trailers without END_STREAM")) else
     let parsed=http2_response_fields(decoded.headers) in
-    if parsed.status<0 || parsed.status==101 then http2_fail(s,71,"malformed HTTP/2 response header fields",false) else
-    if parsed.status<200 then (if s.ending || s.interim>=8 then http2_fail(s,71,"malformed or too many HTTP/2 informational responses",false) else s with { interim=s.interim+1 }) else
-      s with { status=parsed.status,headers=parsed.fields,done=s.ending }
+    if parsed.status<0 || parsed.status==101 then http2_stream_error(conn,at,1,71,"malformed HTTP/2 response header fields",false,-1) else
+    if parsed.status<200 then
+      (if ending || slot.interim>=8 then http2_stream_error(conn,at,1,71,"malformed or too many HTTP/2 informational responses",false,-1)
+       else http2_none(http2_put(conn,at,slot with { interim=slot.interim+1 }))) else
+    let exempt=slot.head || parsed.status==204 || parsed.status==304 in
+    let conn=http2_put(conn,at,slot with { status=parsed.status,length=if exempt then -1 else http2_declared(parsed.fields) }) in
+    let e=http2_event(conn with { finishing=if ending then at else -1 },1,owner) in e with { status=parsed.status,headers=parsed.fields }
 
 ; HEADERS: optional padding and priority, then a header block fragment.
-private fn http2_headers(move s:Http2Stream,frame:Http2Frame,limit:i64) -> Http2Stream
-  = let size=len(frame.payload) in let padded=bit_and(frame.flags,8)!=0 in let pad=if padded then str_byte(frame.payload,0) else 0 in
-    let start=(if padded then 1 else 0)+(if bit_and(frame.flags,32)!=0 then 5 else 0) in
-    if frame.stream==0 || bit_and(frame.stream,1)==0 || frame.stream>s.id || start>size-pad then http2_broken(s,"invalid HTTP/2 HEADERS frame") else
-    let s=s with { block=str_slice(frame.payload,start,size-pad),owner=frame.stream,ending=bit_and(frame.flags,1)!=0,seen=s.seen || frame.stream==s.id } in
-    if bit_and(frame.flags,4)!=0 then http2_block(s,limit) else s with { continuing=true }
-private fn http2_continuation(move s:Http2Stream,frame:Http2Frame,limit:i64) -> Http2Stream
-  = if frame.stream!=s.owner || len(s.block)+len(frame.payload)>http2_header_list_limit() then http2_broken(s,"invalid or oversized HTTP/2 CONTINUATION") else
-    let block=s.block in let s=s with { block=concat(block,frame.payload) } in
-    if bit_and(frame.flags,4)!=0 then http2_block(s,limit) else s
+private fn http2_headers(move conn:Http2,flags:i64,stream:i64,payload:Arr u8 size) -> Http2Event
+  = let padded=bit_and(flags,8)!=0 in let pad=if padded then str_byte(payload,0) else 0 in
+    let start=(if padded then 1 else 0)+(if bit_and(flags,32)!=0 then 5 else 0) in
+    if stream==0 || bit_and(stream,1)==0 || stream>conn.highest || start>size-pad then http2_broken(conn,"invalid HTTP/2 HEADERS frame") else
+    let conn=conn with { block=str_slice(payload,start,size-pad),owner=stream,ending=bit_and(flags,1)!=0 } in
+    if bit_and(flags,4)!=0 then http2_block(conn) else http2_none(conn with { continuing=true })
+private fn http2_continuation(move conn:Http2,flags:i64,stream:i64,payload:Arr u8 size) -> Http2Event
+  = if stream!=conn.owner || len(conn.block)+size>http2_header_list_limit() then http2_broken(conn,"invalid or oversized HTTP/2 CONTINUATION") else
+    let block=conn.block in let conn=conn with { block=concat(block,payload) } in
+    if bit_and(flags,4)!=0 then http2_block(conn) else http2_none(conn)
 
-; DATA: the whole payload counts against flow control, padding included.
-private effect(net,time,process) fn http2_data<C>(io:HttpIO<C>,move s:Http2Stream,frame:Http2Frame,deadline:i64,limit:i64) -> Http2Stream
-  = let size=len(frame.payload) in let padded=bit_and(frame.flags,8)!=0 in let pad=if padded then str_byte(frame.payload,0) else 0 in
-    let consumed=s.conn.consumed+size in let mine=frame.stream==s.id in
-    if frame.stream==0 || padded && pad>=size || consumed>http2_receive_window() then http2_broken(s,"invalid HTTP/2 DATA frame or flow control") else
-    if mine && (s.status==0 || s.done) then http2_broken(s,"HTTP/2 DATA before response headers") else
-    let data=if mine then str_slice(frame.payload,if padded then 1 else 0,size-pad) else "" in
-    if mine && len(data)>limit-len(s.body) then http2_fail(s,27,"HTTP body exceeds configured limit",true) else
-    let ending=mine && bit_and(frame.flags,1)!=0 in let stream=if mine then s.consumed+size else s.consumed in
-    let half=http2_receive_window()/2 in
-    let credit=concat(if consumed>=half then http2_frame(8,0,0,http2_u32(consumed)) else "",
-      if !ending && stream>=half then http2_frame(8,0,s.id,http2_u32(stream)) else "") in
-    let body=s.body in let conn=s.conn in
-    let s=s with { body=if len(data)==0 then body else http_body_append(body,data),done=ending,consumed=if stream>=half then 0 else stream,
-      conn=conn with { consumed=if consumed>=half then 0 else consumed },seen=s.seen || mine } in
-    if len(credit)==0 then s else http2_send(io,s,credit,deadline)
+; DATA: the whole payload counts against flow control, padding included, on the
+; connection even for a stream that has ended here. Credit goes back once half a
+; window is used.
+private fn http2_data(move conn:Http2,flags:i64,stream:i64,payload:Arr u8 size) -> Http2Event
+  = let padded=bit_and(flags,8)!=0 in let pad=if padded then str_byte(payload,0) else 0 in
+    let consumed=conn.consumed+size in let half=http2_receive_window()/2 in
+    if stream==0 || stream>conn.highest || padded && pad>=size || consumed>http2_receive_window() then http2_broken(conn,"invalid HTTP/2 DATA frame or flow control") else
+    let conn=if consumed>=half then http2_queue(conn with { consumed=0 },http2_frame(8,0,0,http2_u32(consumed))) else conn with { consumed=consumed } in
+    let at=http2_slot(conn.streams,stream) in if at<0 then http2_none(conn) else
+    let slot=http2_get(conn,at) in
+    if slot.status==0 then http2_broken(conn,"HTTP/2 DATA before response headers") else
+    let data=str_slice(payload,if padded then 1 else 0,size-pad) in let ending=bit_and(flags,1)!=0 in
+    if len(data)>slot.limit-slot.received then http2_stream_error(conn,at,8,27,"HTTP body exceeds configured limit",false,-1) else
+    let used=slot.consumed+size in let credit=!ending && used>=half in
+    let conn=if credit then http2_queue(conn,http2_frame(8,0,stream,http2_u32(used))) else conn in
+    let conn=http2_put(conn,at,slot with { received=slot.received+len(data),consumed=if credit then 0 else used }) in
+    if len(data)==0 then (if ending then http2_end(conn,at) else http2_none(conn)) else
+    let e=http2_event(conn with { finishing=if ending then at else -1 },2,stream) in e with { data=data }
 
-; SETTINGS from the server (RFC 9113 6.5.2), acknowledged at once. A new initial
-; window moves the open stream's send window by the difference.
+; SETTINGS from the server (RFC 9113 6.5.2), acknowledged with the next write. A
+; new initial window moves every open stream's send window by the difference.
 private fn http2_setting_valid(id:i64,value:i64) -> bool
   = if id==2 then value==0 else if id==4 then value>=0 && value<=2147483647 else if id==5 then value>=16384 && value<=16777215 else true
-private effect(net,time,process) fn http2_settings<C>(io:HttpIO<C>,move s:Http2Stream,frame:Http2Frame,deadline:i64) -> Http2Stream
-  = let size=len(frame.payload) in
-    if frame.stream!=0 || (bit_and(frame.flags,1)!=0 && size!=0) || size%6!=0 then http2_broken(s,"invalid HTTP/2 SETTINGS frame") else
-    if bit_and(frame.flags,1)!=0 then s else
-    let payload=frame.payload in
+private fn http2_setting(payload:Arr u8 n,id:i64,current:i64) -> i64
+  = loop(at=0,value=current) while at<n next(at+6,if dns_u16(payload,at)==id then http2_get32(payload,at+2) else value) yield value
+private fn http2_shift(move conn:Http2,delta:i64) -> Http2
+  = loop(i=0,conn=conn) while i<len(conn.streams) && conn.failure.code==0 next(i+1,
+      let slot=http2_get(conn,i) in if slot.id==0 || slot.queued then conn else
+      if slot.window+delta>2147483647 then http2_fail(conn,71,"HTTP/2 SETTINGS overflow the stream window") else
+        http2_put(conn,i,slot with { window=slot.window+delta })) yield conn
+private fn http2_settings(move conn:Http2,flags:i64,stream:i64,payload:Arr u8 size) -> Http2Event
+  = if stream!=0 || (bit_and(flags,1)!=0 && size!=0) || size%6!=0 then http2_broken(conn,"invalid HTTP/2 SETTINGS frame") else
+    if bit_and(flags,1)!=0 then http2_none(conn) else
     let valid=loop(at=0,valid=true) while valid && at<size next(at+6,http2_setting_valid(dns_u16(payload,at),http2_get32(payload,at+2))) yield valid in
-    if !valid then http2_broken(s,"invalid HTTP/2 SETTINGS value") else
-    let frame_size=loop(at=0,value=s.conn.frame) while at<size next(at+6,if dns_u16(payload,at)==5 then http2_get32(payload,at+2) else value) yield value in
-    let window=loop(at=0,value=s.conn.window) while at<size next(at+6,if dns_u16(payload,at)==4 then http2_get32(payload,at+2) else value) yield value in
-    let moved=s.window+window-s.conn.window in
-    if moved>2147483647 then http2_broken(s,"HTTP/2 SETTINGS overflow the stream window") else
-    let conn=s.conn in http2_send(io,s with { window=moved,conn=conn with { frame=frame_size,window=window } },http2_frame(4,1,0,""),deadline)
+    if !valid then http2_broken(conn,"invalid HTTP/2 SETTINGS value") else
+    let window=http2_setting(payload,4,conn.window) in let delta=window-conn.window in
+    let conn=conn with { frame=http2_setting(payload,5,conn.frame),window=window,settled=true,limit=http2_setting(payload,3,if conn.settled then conn.limit else 2147483647) } in
+    let conn=if delta==0 then conn else http2_shift(conn,delta) in
+    http2_none(http2_refill(http2_queue(conn,http2_frame(4,1,0,""))))
 
-private effect(net,time,process) fn http2_ping<C>(io:HttpIO<C>,move s:Http2Stream,frame:Http2Frame,deadline:i64) -> Http2Stream
-  = if frame.stream!=0 || len(frame.payload)!=8 then http2_broken(s,"invalid HTTP/2 PING frame") else
-    if bit_and(frame.flags,1)!=0 then s else http2_send(io,s,http2_frame(6,1,0,frame.payload),deadline)
-private fn http2_window_update(move s:Http2Stream,frame:Http2Frame) -> Http2Stream
-  = let increment=bit_and(http2_get32(frame.payload,0),2147483647) in
-    if len(frame.payload)!=4 || increment==0 then http2_broken(s,"invalid HTTP/2 WINDOW_UPDATE frame") else
-    if frame.stream==0 then
-      (if s.conn.credit+increment>2147483647 then http2_broken(s,"HTTP/2 connection window overflow") else let conn=s.conn in s with { conn=conn with { credit=conn.credit+increment } }) else
-    if frame.stream!=s.id then s else
-    if s.window+increment>2147483647 then http2_broken(s,"HTTP/2 stream window overflow") else s with { window=s.window+increment }
-; RST_STREAM ends this stream; REFUSED_STREAM means it was not processed.
-private fn http2_reset(move s:Http2Stream,frame:Http2Frame) -> Http2Stream
-  = let code=http2_get32(frame.payload,0) in
-    if frame.stream==0 || len(frame.payload)!=4 then http2_broken(s,"invalid HTTP/2 RST_STREAM frame") else
-    if frame.stream!=s.id then s else
-    let failed=http2_fail(s,if code==7 then 11 else 104,concat("HTTP/2 stream reset by the server (error code ",int_text(code),")"),false) in
-    failed with { retry=code==7 }
-; GOAWAY: streams above its last id were not processed; the connection takes no new ones.
-private fn http2_goaway(move s:Http2Stream,frame:Http2Frame) -> Http2Stream
-  = let last=bit_and(http2_get32(frame.payload,0),2147483647) in
-    if frame.stream!=0 || len(frame.payload)<8 then http2_broken(s,"invalid HTTP/2 GOAWAY frame") else
-    let conn=s.conn in let s=s with { conn=conn with { goaway=last } } in
-    if s.id<=last then s else
-      let failed=http2_fail(s,11,concat("HTTP/2 server is going away (error code ",int_text(http2_get32(frame.payload,4)),")"),true) in failed with { retry=true }
+private fn http2_ping(move conn:Http2,flags:i64,stream:i64,payload:Arr u8 size) -> Http2Event
+  = if stream!=0 || size!=8 then http2_broken(conn,"invalid HTTP/2 PING frame") else
+    if bit_and(flags,1)!=0 then http2_none(conn) else http2_none(http2_queue(conn,http2_frame(6,1,0,payload)))
+private fn http2_window_update(move conn:Http2,stream:i64,payload:Arr u8 size) -> Http2Event
+  = let increment=bit_and(http2_get32(payload,0),2147483647) in
+    if size!=4 || increment==0 then http2_broken(conn,"invalid HTTP/2 WINDOW_UPDATE frame") else
+    if stream==0 then
+      (if conn.credit+increment>2147483647 then http2_broken(conn,"HTTP/2 connection window overflow") else http2_none(conn with { credit=conn.credit+increment })) else
+    let at=http2_slot(conn.streams,stream) in if at<0 then http2_none(conn) else
+    let slot=http2_get(conn,at) in
+    if slot.window+increment>2147483647 then http2_broken(conn,"HTTP/2 stream window overflow") else http2_none(http2_put(conn,at,slot with { window=slot.window+increment }))
+; RST_STREAM ends one stream; REFUSED_STREAM means it was not processed.
+private fn http2_reset(move conn:Http2,stream:i64,payload:Arr u8 size) -> Http2Event
+  = let code=http2_get32(payload,0) in
+    if stream==0 || size!=4 then http2_broken(conn,"invalid HTTP/2 RST_STREAM frame") else
+    let at=http2_slot(conn.streams,stream) in if at<0 then http2_none(conn) else
+    http2_stream_error(conn,at,-1,if code==7 then 11 else 104,concat("HTTP/2 stream reset by the server (error code ",int_text(code),")"),code==7,code)
+; GOAWAY: the connection takes no new streams. Streams above its last id, and
+; those still queued here, were not processed: each is reported as a reset.
+private fn http2_goaway(move conn:Http2,stream:i64,payload:Arr u8 size) -> Http2Event
+  = let last=bit_and(http2_get32(payload,0),2147483647) in let code=http2_get32(payload,4) in
+    if stream!=0 || size<8 then http2_broken(conn,"invalid HTTP/2 GOAWAY frame") else
+    let e=http2_event(conn with { goaway=if conn.goaway>=0 && conn.goaway<last then conn.goaway else last,reason=code,sweeping=true },5,last) in e with { code=code }
+private fn http2_unprocessed(borrow streams:Arr Http2Slot n,last:i64) -> i64
+  = loop(i=0,found=-1) while found<0 && i<n next(i+1,check i>=0 && i<n in if streams[i].id>last || streams[i].queued then i else -1) yield found
+private fn http2_sweep(move conn:Http2) -> Http2Event
+  = let at=http2_unprocessed(conn.streams,conn.goaway) in if at<0 then http2_none(conn with { sweeping=false }) else
+    let reason=conn.reason in
+    http2_stream_error(conn,at,-1,11,concat("HTTP/2 server is going away (error code ",int_text(reason),")"),true,-1)
 
-private effect(net,time,process) fn http2_dispatch<C>(io:HttpIO<C>,move s:Http2Stream,frame:Http2Frame,deadline:i64,limit:i64) -> Http2Stream
-  = let kind=frame.kind in
-    if s.continuing then (if kind==9 then http2_continuation(s,frame,limit) else http2_broken(s,"HTTP/2 header block interrupted")) else
-    if kind==0 then http2_data(io,s,frame,deadline,limit) else
-    if kind==1 then http2_headers(s,frame,limit) else
-    if kind==2 then (if len(frame.payload)==5 && frame.stream!=0 then s else http2_broken(s,"invalid HTTP/2 PRIORITY frame")) else
-    if kind==3 then http2_reset(s,frame) else
-    if kind==4 then http2_settings(io,s,frame,deadline) else
-    if kind==6 then http2_ping(io,s,frame,deadline) else
-    if kind==7 then http2_goaway(s,frame) else
-    if kind==8 then http2_window_update(s,frame) else
-    if kind==5 || kind==9 then http2_broken(s,"unexpected HTTP/2 PUSH_PROMISE or CONTINUATION") else s
+private fn http2_dispatch(move conn:Http2,kind:i64,flags:i64,stream:i64,payload:Arr u8 size) -> Http2Event
+  = if conn.continuing then (if kind==9 then http2_continuation(conn,flags,stream,payload) else http2_broken(conn,"HTTP/2 header block interrupted")) else
+    if kind==0 then http2_data(conn,flags,stream,payload) else
+    if kind==1 then http2_headers(conn,flags,stream,payload) else
+    if kind==2 then (if size==5 && stream!=0 then http2_none(conn) else http2_broken(conn,"invalid HTTP/2 PRIORITY frame")) else
+    if kind==3 then http2_reset(conn,stream,payload) else
+    if kind==4 then http2_settings(conn,flags,stream,payload) else
+    if kind==6 then http2_ping(conn,flags,stream,payload) else
+    if kind==7 then http2_goaway(conn,stream,payload) else
+    if kind==8 then http2_window_update(conn,stream,payload) else
+    if kind==5 || kind==9 then http2_broken(conn,"unexpected HTTP/2 PUSH_PROMISE or CONTINUATION") else http2_none(conn)
+private fn http2_size(borrow buffer:Arr u8 n,at:i64) -> i64 = if at<0 || n-at<3 then -1 else str_byte(buffer,at)*65536+str_byte(buffer,at+1)*256+str_byte(buffer,at+2)
+; A whole frame is buffered, or its header announces more than the 16 KiB maximum.
+private fn http2_complete(borrow buffer:Arr u8 n,at:i64) -> bool = n-at>=9 && (http2_size(buffer,at)>16384 || n-at>=9+http2_size(buffer,at))
+; The next buffered frame. Its payload shares the buffer: body pieces are not copied.
+private fn http2_take(move conn:Http2) -> Http2Event
+  = let at=conn.at in let size=http2_size(conn.buffer,at) in
+    if size>16384 then http2_broken(conn,"HTTP/2 frame exceeds SETTINGS_MAX_FRAME_SIZE") else
+    let kind=str_byte(conn.buffer,at+3) in let flags=str_byte(conn.buffer,at+4) in let stream=bit_and(http2_get32(conn.buffer,at+5),2147483647) in
+    let payload=str_slice(conn.buffer,at+9,at+9+size) in
+    let conn=if at+9+size>=len(conn.buffer) then conn with { buffer="",at=0 } else conn with { at=at+9+size } in
+    http2_dispatch(conn,kind,flags,stream,payload)
 
-; The next piece of the request body that the stream and connection windows allow.
-private effect(net,time,process) fn http2_upload<C>(io:HttpIO<C>,move s:Http2Stream,body:Arr u8 q,deadline:i64) -> Http2Stream
-  = let room=if s.window<s.conn.credit then s.window else s.conn.credit in
-    let size=if q-s.sent<room then q-s.sent else room in let size=if size>s.conn.frame then s.conn.frame else size in
-    let last=s.sent+size==q in let conn=s.conn in
-    http2_send(io,s with { sent=s.sent+size,window=s.window-size,conn=conn with { credit=conn.credit-size } },
-      http2_frame(0,if last then 1 else 0,s.id,str_slice(body,s.sent,s.sent+size)),deadline)
-private effect(net,time,process) fn http2_step<C>(io:HttpIO<C>,move s:Http2Stream,body:Arr u8 q,deadline:i64,limit:i64) -> Http2Stream
-  = if s.sent<q && s.window>0 && s.conn.credit>0 then http2_upload(io,s,body,deadline) else
-    let conn=s.conn in let frame=http2_read_frame(io,conn,deadline) in
-    if !frame.ok then
-      let failed=http2_fail(s with { conn=frame.conn },frame.error.code,frame.error.message,true) in
-      failed with { retry=!s.seen && (frame.error.code==5 || frame.error.code==32 || frame.error.code==104) }
-    else http2_dispatch(io,s with { conn=frame.conn },frame,deadline,limit)
+; ---- Transport -------------------------------------------------------------
 
-; The body must match a Content-Length field, except for HEAD, 204 and 304.
-private fn http2_length_matches(headers:Arr HttpHeader n,size:i64,exempt:bool) -> bool
-  = exempt || loop(i=0,valid=true,count=0) while valid && i<n
-      next(i+1,check i>=0 && i<n in if !str_equal(headers[i].name,"content-length") then valid else
-          let declared=int_parse(headers[i].value) in count==0 && declared.ok && declared.value==size && str_byte(headers[i].value,0)!=43 && str_byte(headers[i].value,0)!=45,
-        check i>=0 && i<n in if str_equal(headers[i].name,"content-length") then count+1 else count) yield valid
+private effect(net,time,process) fn http2_write<C>(io:HttpIO<C>,bytes:Arr u8 n,deadline:i64) -> IntResult
+  = let invoke=io.write in let written=invoke(io.context,bytes,deadline) in
+    if written.ok && written.value!=n then int_error(5,"incomplete HTTP/2 write",0) else written
+; Writes the queued frames. A failure is kept in the connection and reported by http2_next.
+effect(net,time,process) fn http2_flush<C>(io:HttpIO<C>,move conn:Http2,deadline:i64) -> Http2
+  = if len(conn.out)==0 || conn.failure.code!=0 then conn else
+    let out=conn.out in let written=http2_write(io,out,deadline) in
+    if written.ok then conn with { out="" } else http2_fail(conn with { out="" },written.error.code,written.error.message)
+private effect(net,time,process) fn http2_fill<C>(io:HttpIO<C>,move conn:Http2,deadline:i64) -> Http2
+  = let invoke=io.read in let received=invoke(io.context,deadline) in
+    if !received.ok then http2_fail(conn,received.error.code,received.error.message) else
+    if len(received.value)==0 then http2_fail(conn,5,"HTTP/2 connection closed") else
+    let buffer=conn.buffer in let at=conn.at in
+    conn with { buffer=if at>=len(buffer) then received.value else concat(str_slice(buffer,at,len(buffer)),received.value),at=0 }
+
+; One DATA frame of a request body, as large as the stream window, the connection
+; window and the server's frame size allow.
+private fn http2_upload(move conn:Http2,at:i64) -> Http2
+  = let slot=http2_get(conn,at) in if !slot.sending || slot.window<=0 || conn.credit<=0 then conn else
+    let left=len(slot.body)-slot.sent in let room=if slot.window<conn.credit then slot.window else conn.credit in
+    let size=if left<room then left else room in let size=if size>conn.frame then conn.frame else size in let last=size==left in
+    let conn=http2_queue(conn,http2_frame(0,if last then 1 else 0,slot.id,str_slice(slot.body,slot.sent,slot.sent+size))) in
+    let conn=http2_put(conn,at,slot with { sent=slot.sent+size,window=slot.window-size,sending=!last }) in
+    conn with { credit=conn.credit-size,uploading=if last then conn.uploading-1 else conn.uploading }
+; One round of request bodies: a frame for each stream that may send, starting a
+; slot further each round so that none is starved of connection credit.
+private fn http2_uploads(move conn:Http2) -> Http2
+  = let count=len(conn.streams) in let first=conn.turn in if count<=0 then conn else
+    let conn=loop(k=0,conn=conn) while k<count && conn.uploading>0 && conn.credit>0 && len(conn.out)<65536
+      next(k+1,http2_upload(conn,(first+k)%count)) yield conn in
+    conn with { turn=(first+1)%count }
+
+; One step towards the next event: a pending end or sweep, a buffered frame, or
+; else request bodies as far as flow control allows, a write of what is queued
+; and, when nothing could be sent, a read.
+private effect(net,time,process) fn http2_advance<C>(io:HttpIO<C>,move conn:Http2,deadline:i64) -> Http2Event
+  = if conn.failure.code!=0 then (let failure=conn.failure in let e=http2_event(conn,6,0) in e with { error=failure }) else
+    if conn.finishing>=0 then (let at=conn.finishing in http2_end(conn with { finishing=-1 },at)) else
+    if conn.sweeping then http2_sweep(conn) else
+    if http2_complete(conn.buffer,conn.at) then http2_take(conn) else
+    if conn.open+conn.waiting==0 then (let conn=http2_flush(io,conn,deadline) in if conn.failure.code!=0 then http2_none(conn) else http2_event(conn,0,0)) else
+    let queued=len(conn.out) in let conn=if conn.uploading>0 && conn.credit>0 then http2_uploads(conn) else conn in
+    let moved=len(conn.out)>queued in let conn=http2_flush(io,conn,deadline) in
+    if moved || conn.failure.code!=0 then http2_none(conn) else http2_none(http2_fill(io,conn,deadline))
+; The next event on the connection (see Http2Event), after sending what is queued.
+; It returns idle at once when no stream is in flight. A read or write that fails,
+; or passes the deadline, ends the connection (failed).
+effect(net,time,process) fn http2_next<C>(io:HttpIO<C>,move conn:Http2,deadline:i64) -> Http2Event
+  = loop(e=http2_none(conn)) while e.kind<0 next(http2_advance(io,e.conn,deadline)) yield e
+
+; ---- One request ------------------------------------------------------------
+
+; A piece put after the used bytes of a body. The first piece is the body as it
+; is, shared with the read buffer; the second makes room for the whole declared
+; Content-Length, or else the room doubles, never past limit; later pieces are
+; then written in place.
+private fn http2_body_put(move bytes:Arr u8 n,used:i64,piece:Arr u8 m,declared:i64,limit:i64) -> Arr u8 _
+  = if n==0 then piece else if used<0 then bytes else if used+m<=n then byte_copy(bytes,used,piece) else
+    let size=if declared>=used+m && declared<=limit then declared else if 2*n>used+m && 2*n<=limit then 2*n else used+m in
+    check size>=n in byte_copy(concat(bytes,arr(i in 0..size-n) u8(0)),used,piece)
+private fn http2_body_trim(move bytes:Arr u8 n,used:i64) -> Arr u8 _ = if used>=n || used<0 then bytes else str_slice(bytes,0,used)
+
+; Whether any part of a response to stream id has arrived.
+private fn http2_seen(borrow conn:Http2,id:i64) -> bool
+  = let slot=http2_get(conn,http2_slot(conn.streams,id)) in slot.id!=id || slot.status>0 || slot.interim>0 || (conn.continuing && conn.owner==id)
+private effect(net,time,process) fn http2_gather<C>(io:HttpIO<C>,move g:Http2Gather,id:i64,deadline:i64,limit:i64) -> Http2Gather
+  = let conn=g.conn in let e=http2_next(io,conn,deadline) in let kind=e.kind in
+    if kind==6 || kind==0 then
+      (let error=if kind==6 then e.error else http2_error(5,"HTTP/2 connection closed") in let fresh=!http2_seen(e.conn,id) in
+       g with { conn=e.conn,done=true,error=error,retry=fresh && (error.code==5 || error.code==32 || error.code==104) }) else
+    if e.stream!=id || kind==5 then g with { conn=e.conn } else
+    if kind==1 then g with { conn=e.conn,status=e.status,length=http2_declared(e.headers),headers=e.headers } else
+    if kind==2 then (let body=g.body in g with { conn=e.conn,body=http2_body_put(body,g.used,e.data,g.length,limit),used=g.used+len(e.data) }) else
+    if kind==3 then (let body=g.body in g with { conn=e.conn,done=true,body=http2_body_trim(body,g.used) }) else g with { conn=e.conn,done=true,error=e.error,retry=e.retry }
 
 ; One request on the connection and its whole response. limit bounds the body. A
 ; request on a connection that was already open and turns out to be closed before
 ; any response is marked retry, as are streams the server refused or never processed.
 effect(net,time,process) fn http2_exchange_headers<C>(io:HttpIO<C>,move conn:Http2,method:Arr u8 m,path:Arr u8 k,authority:Arr u8 h,body:Arr u8 q,deadline:i64,limit:i64,headers:Arr HttpHeader count) -> Http2Result
-  = let extra=http_headers_encode(headers) in let legal=loop(i=0,valid=extra.ok) while valid && i<count next(i+1,check i>=0 && i<count in let name=http_lower(headers[i].name) in !str_equal(name,"keep-alive") && !str_equal(name,"proxy-connection") && (!str_equal(name,"te") || str_equal(http_lower(headers[i].value),"trailers"))) yield valid in
-    let fields=arr(i in 0..count) HttpHeader {name=http_lower(headers[i].name),value=headers[i].value} in let block=hpack_encode(fields) in let id=conn.upcoming in let reused=conn.started in
-    if !legal || len(block)>8192 || !http_method_valid(method) || !http_request_target(path) || h<1 || h>512 || !http_field_value(authority) || limit<0 || limit>1073741824 || q>1073741824 || id>2147483647 then
-      Http2Result { conn=conn,response=net_error(22,"invalid HTTP method, target, host or limit, or HTTP/2 stream ids exhausted"),headers=hpack_no_fields(),reusable=id<=2147483647,retry=false,unprocessed=false } else
-    let head=str_equal(method,"HEAD") in let length=q>0 || str_equal(method,"POST") || str_equal(method,"PUT") || str_equal(method,"PATCH") in
-    let request=concat(if reused then "" else http2_preface(),http2_frame(1,if q==0 then 5 else 4,id,concat(http2_request_block(method,path,authority,q,length),block))) in
-    let written=http2_write(io,request,deadline) in
-    let conn=conn with { started=true,upcoming=id+2 } in
-    if !written.ok then Http2Result { conn=conn,response=net_error(written.error.code,written.error.message),headers=hpack_no_fields(),reusable=false,
-      retry=reused && (written.error.code==5 || written.error.code==32 || written.error.code==104),unprocessed=false } else
-    let initial=Http2Stream { conn=conn,id=id,ok=true,error=no_error(),fatal=false,retry=false,seen=false,status=0,headers=hpack_no_fields(),
-      block="",owner=0,ending=false,continuing=false,interim=0,body="",done=false,sent=0,window=conn.window,consumed=0,head=head } in
-    let s=loop(s=initial) while s.ok && !s.done next(http2_step(io,s,body,deadline,limit)) yield s in
-    ; A response that ended before the request body was sent cancels the rest of it.
-    let s=if s.ok && s.sent<q then http2_send(io,s,http2_frame(3,0,id,http2_u32(8)),deadline) else s in
-    let reusable=!s.fatal && s.conn.goaway<0 in
-    if !s.ok then Http2Result { conn=s.conn,response=net_error(s.error.code,s.error.message),headers=hpack_no_fields(),reusable=reusable,
-      retry=s.retry && (reused || s.error.code==11),unprocessed=s.retry && s.error.code==11 } else
-    if !http2_length_matches(s.headers,len(s.body),head || s.status==204 || s.status==304) then
-      Http2Result { conn=s.conn,response=net_error(71,"HTTP/2 body does not match its content-length"),headers=hpack_no_fields(),reusable=false,retry=false,unprocessed=false } else
-      Http2Result { conn=s.conn,response=HttpResult { ok=true,status=s.status,body=s.body,error=no_error() },headers=s.headers,reusable=reusable,retry=false,unprocessed=false }
+  = let reused=conn.started in let started=http2_start(conn,method,path,authority,body,limit,headers) in
+    if !started.ok then
+      (let usable=started.error.code==22 && started.conn.upcoming<=2147483647 in
+       Http2Result { conn=started.conn,response=net_error(started.error.code,started.error.message),headers=hpack_no_fields(),reusable=usable,retry=started.retry,unprocessed=started.retry }) else
+    let id=started.stream in
+    let g=loop(g=Http2Gather { conn=started.conn,done=false,error=no_error(),retry=false,status=0,headers=hpack_no_fields(),body="",used=0,length=-1 }) while !g.done
+      next(http2_gather(io,g,id,deadline,limit)) yield g in
+    let conn=http2_flush(io,g.conn,deadline) in let reusable=conn.failure.code==0 && conn.goaway<0 in
+    if g.error.code!=0 then Http2Result { conn=conn,response=net_error(g.error.code,g.error.message),headers=hpack_no_fields(),reusable=reusable,
+      retry=g.retry && (reused || g.error.code==11),unprocessed=g.retry && g.error.code==11 } else
+      Http2Result { conn=conn,response=HttpResult { ok=true,status=g.status,body=g.body,error=no_error() },headers=g.headers,reusable=reusable,retry=false,unprocessed=false }
 
 effect(net,time,process) fn http2_exchange<C>(io:HttpIO<C>,move conn:Http2,method:Arr u8 m,path:Arr u8 k,authority:Arr u8 h,body:Arr u8 q,deadline:i64,limit:i64) -> Http2Result
   = http2_exchange_headers(io,conn,method,path,authority,body,deadline,limit,hpack_no_fields())
+
+; ---- A batch of requests ---------------------------------------------------
+
+fn http2_request(method:Arr u8 m,path:Arr u8 k) -> Http2Request = Http2Request { method=method,path=path,body="",headers=hpack_no_fields() }
+private fn http2_item(borrow items:Arr Http2Item n,at:i64) -> Http2Item
+  = if at<0 || at>=n then Http2Item { state=2,stream=0,status=0,headers=hpack_no_fields(),body="",used=0,length=-1,error=no_error(),retry=false } else check at>=0 && at<n in items[at]
+private fn http2_pile_fail(move p:Http2Pile,at:i64,error:Error,retry:bool) -> Http2Pile
+  = let item=http2_item(p.items,at) in if item.state!=0 then p else
+    let items=p.items in check at>=0 && at<len(items) in
+    p with { left=p.left-1,held=p.held-item.used,items=set(items,at,item with { state=2,error=error,retry=retry,body="",used=0 }) }
+; Starts the next request of the batch; one that cannot start is a failed response.
+private fn http2_pile_start(move p:Http2Pile,request:Http2Request,authority:Arr u8 h,limit:i64) -> Http2Pile
+  = let conn=p.conn in let at=p.upto in
+    let started=http2_start(conn,request.method,request.path,authority,request.body,limit,request.headers) in
+    if !started.ok then http2_pile_fail(p with { conn=started.conn,upto=at+1 },at,started.error,started.retry) else
+    let item=http2_item(p.items,at) in let items=p.items in let order=p.order in check at>=0 && at<len(items) in
+    p with { conn=started.conn,upto=at+1,order=push(order,at),items=set(items,at,item with { stream=started.stream }) }
+; The connection failed: every request started and not finished ends with its error.
+private fn http2_pile_break(move p:Http2Pile,error:Error) -> Http2Pile
+  = loop(i=0,p=p) while i<p.upto next(i+1,http2_pile_fail(p,i,error,false)) yield p
+private fn http2_pile_event(move p:Http2Pile,kind:i64,stream:i64,status:i64,headers:Arr HttpHeader c,data:Arr u8 m,error:Error,retry:bool,limit:i64,total:i64) -> Http2Pile
+  = let turn=(stream-p.first)/2 in
+    let at=if stream<p.first || turn>=len(p.order) then -1 else check turn>=0 && turn<len(p.order) in p.order[turn] in
+    let item=http2_item(p.items,at) in if item.state!=0 then p else
+    if kind==4 then http2_pile_fail(p,at,error,retry) else
+    if kind==2 && p.held+m>total then
+      (let conn=p.conn in http2_pile_fail(p with { conn=http2_cancel(conn,stream) },at,http2_error(27,"HTTP/2 responses exceed the configured total"),false)) else
+    let items=p.items in check at>=0 && at<len(items) in
+    ; The item leaves the array while its body grows, so that the body is not shared and grows in place.
+    let items=set(items,at,item with { body="" }) in
+    let item=if kind==1 then item with { status=status,headers=headers,length=http2_declared(headers) } else
+      if kind==2 then item with { body=http2_body_put(item.body,item.used,data,item.length,limit),used=item.used+m } else
+      item with { state=1,body=http2_body_trim(item.body,item.used) } in
+    p with { items=set(items,at,item),held=p.held+(if kind==2 then m else 0),left=if kind==3 then p.left-1 else p.left }
+private effect(net,time,process) fn http2_pile_step<C>(io:HttpIO<C>,move p:Http2Pile,requests:Arr Http2Request n,authority:Arr u8 h,deadline:i64,limit:i64,total:i64) -> Http2Pile
+  = if p.upto<n && http2_in_flight(p.conn)<http2_stream_capacity() then (let at=p.upto in check at>=0 && at<n in http2_pile_start(p,requests[at],authority,limit)) else
+    let conn=p.conn in let e=http2_next(io,conn,deadline) in let kind=e.kind in
+    if kind==6 || kind==0 then (let error=if kind==6 then e.error else http2_error(5,"HTTP/2 connection closed") in http2_pile_break(p with { conn=e.conn },error)) else
+    if kind==5 then p with { conn=e.conn } else
+      http2_pile_event(p with { conn=e.conn },kind,e.stream,e.status,e.headers,e.data,e.error,e.retry,limit,total)
+
+; All of requests on one connection, as many at a time as the server allows, and
+; all their responses, in the order of the requests. limit bounds each response
+; body and total all of them together; a stream that would pass either is
+; cancelled. A response that fails (reset, refused, cancelled) leaves the others;
+; when the connection fails or the deadline passes, every unfinished one has that
+; error. retry marks requests the server did not process (REFUSED_STREAM, GOAWAY).
+effect(net,time,process) fn http2_exchange_all<C>(io:HttpIO<C>,move conn:Http2,authority:Arr u8 h,requests:Arr Http2Request n,deadline:i64,limit:i64,total:i64) -> Http2Batch
+  = let first=conn.upcoming in
+    let start=Http2Pile { conn=conn,upto=0,first=first,order=arr(i in 0..0) 0,left=n,held=0,
+      items=arr(i in 0..n) Http2Item { state=0,stream=0,status=0,headers=hpack_no_fields(),body="",used=0,length=-1,error=no_error(),retry=false } } in
+    let p=loop(p=start) while p.left>0 next(http2_pile_step(io,p,requests,authority,deadline,limit,total)) yield p in
+    let conn=http2_flush(io,p.conn,deadline) in let items=p.items in
+    let responses=arr(i in 0..len(items)) Http2Response { response=if items[i].state==1 then HttpResult { ok=true,status=items[i].status,body=items[i].body,error=no_error() }
+        else net_error(items[i].error.code,items[i].error.message),headers=items[i].headers,stream=items[i].stream,retry=items[i].retry } in
+    let reusable=conn.failure.code==0 && conn.goaway<0 in
+    Http2Batch { conn=conn,responses=responses,reusable=reusable }

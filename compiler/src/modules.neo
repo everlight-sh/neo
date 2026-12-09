@@ -49,6 +49,9 @@ type Mods = { stdlib:Arr u8 _, runtime:Arr u8 _, entry:Arr u8 _,
               paths:Arr Arr u8 _ _, toks:Arr Arr i64 _ _, texts:Arr Arr u8 _ _, sources:Arr Arr u8 _ _, imports:Arr Arr i64 _ _, aliases:Arr Arr u8 _ _,
               ast:Ast, types:Arr Arr i64 _ _, fns:Arr Arr i64 _ _, prefixes:Arr Arr u8 _ _, canon:Arr i64 _, display:Arr i64 _, owners:Arr i64 _,
               local:Book, imported:Book, surface:Book, base:Book, builtins:HashMap<Arr u8 _,i64>, result:i64, stable_symbols:bool,
+              ; traced: a --trace build. Functions keep frame pointers and their names
+              ; in their symbols, and a trap prints the calls that led to it.
+              traced:bool,
               ; shared: per module, 1 when its functions are compiled into the cached runtime object.
               shared:Arr i64 _,
               ; threaded: the symbols of the kept object that can start a thread, each
@@ -93,7 +96,7 @@ fn md_last(borrow m:Mods) -> i64 = len(m.ast.strs)-1
 ; ones modules.py adds): no function may take one, and an undeclared one is
 ; left alone.
 fn md_builtin_names() -> Arr u8 _
-  = "addr adopt aes_final_round_high aes_final_round_low aes_hardware aes_round_high aes_round_low allocation_stats_enabled arithmetic_shift_right atomic_compare_exchange_i64 atomic_load_i32 atomic_load_i64 atomic_store_i32 atomic_store_i64 bit_and bit_or bit_xor bits_float block_xor_high block_xor_low borrow_ref byte_copy byte_equal byte_read_le byte_slice byte_swap64 byte_uninit byte_write_le callback_address carryless_mul_high carryless_mul_low concat count_trailing_zeros counter_frequency counter_ticks data fiber_init fiber_swap float_bits fork_syscall function function_null handler_call hash_key invoke_clock_gettime invoke_finalizer invoke_region key_equal load_i32 load_i64 load_ptr load_u8 mul_high noop null ptr_add ptr_from_i64 ptr_to_i64 push ref_live ref_null ref_release runtime_state serve serve_effect set shift_left shift_right sort_small sort_small_limit spawn_thread sqrt stack_alloc store_i32 store_i64 store_ptr store_u8 syscall6 view volatile_load_i64 volatile_load_u8 volatile_store_i64 volatile_store_u8 wrapping_add wrapping_mul wrapping_sub"
+  = "to_text addr adopt aes_final_round_high aes_final_round_low aes_gcm_wide aes_hardware aes_round_high aes_round_low aes_wide_hardware allocation_stats_enabled arithmetic_shift_right atomic_compare_exchange_i64 atomic_load_i32 atomic_load_i64 atomic_store_i32 atomic_store_i64 bit_and bit_or bit_xor bits_float block_xor_high block_xor_low borrow_ref byte_copy byte_equal byte_read_le byte_slice byte_swap64 byte_uninit byte_write_le callback_address carryless_mul_high carryless_mul_low concat count_trailing_zeros counter_frequency counter_ticks data fiber_init fiber_swap float_bits fork_syscall function function_null handler_call hash_key invoke_clock_gettime invoke_finalizer invoke_region key_equal load_i32 load_i64 load_ptr load_u8 mul_high noop null ptr_add ptr_from_i64 ptr_to_i64 push ref_live ref_null ref_release runtime_state serve serve_effect set shift_left shift_right sort_small sort_small_limit spawn_thread sqrt stack_alloc store_i32 store_i64 store_ptr store_u8 syscall6 view volatile_load_i64 volatile_load_u8 volatile_store_i64 volatile_store_u8 wrapping_add wrapping_mul wrapping_sub"
 fn md_builtins() -> HashMap<Arr u8 _,i64>
   = let names=md_builtin_names() in
     loop (m=hashmap_empty::<Arr u8 _,i64>(19,23), i=0) while i<len(names)
@@ -370,7 +373,7 @@ fn md_rw_expr(move m:Mods, k:i64, borrow bound:Arr i64 _, borrow params:Arr i64 
       else md_fail(m,concat("unknown or private value ",name),md_path(m,k),n.line,n.col)
     else if kind==n_call() then
       let name=pt_copy(md_str(m,n.a)) in
-      let m=if md_is_builtin(m,name) || md_in(m,bound,name) then m else let to=md_lookup(m,k,name) in
+      let m=if md_is_builtin(m,name) || md_in(m,bound,name) || tx_equal(name,"$bound") then m else let to=md_lookup(m,k,name) in
         if to<0 then md_fail(m,concat("unknown or private function ",name),md_path(m,k),n.line,n.col) else md_set(m,id,1,to) in
       md_rw_exprs(md_rw_types(m,k,params,n.c),k,bound,params,n.b)
     else if kind==n_reclit() then
@@ -440,7 +443,7 @@ effect(fs,unsafe) fn md_load_overlay(borrow root:Arr u8 _, borrow entry:Arr u8 _
                  active=md_words(), done=hashmap_empty::<Arr u8 _,i64>(29,31),
                  paths=md_words(), toks=md_lists(), texts=md_words(), sources=md_words(), imports=md_lists(), aliases=md_words(),
                  ast=ast_empty(), types=md_lists(), fns=md_lists(), prefixes=md_words(), canon=tx_ints(), display=tx_ints(), owners=tx_ints(),
-                 local=bk_empty(), imported=bk_empty(), surface=bk_empty(), base=bk_empty(), builtins=md_builtins(), result=-1,stable_symbols=false,shared=tx_ints(),threaded=tx_empty(),handed=tx_empty(),fused=tx_empty() } in
+                 local=bk_empty(), imported=bk_empty(), surface=bk_empty(), base=bk_empty(), builtins=md_builtins(), result=-1,stable_symbols=false,traced=false,shared=tx_ints(),threaded=tx_empty(),handed=tx_empty(),fused=tx_empty() } in
     let count=md_runtime_count(target) in
     let m=loop (s=m, k=0) while s.ok && k<count
       next (md_visit(s,pt_realpath(pt_join(s.runtime,md_runtime_file(k,target))),tx_empty(),1,1), k+1) yield s in

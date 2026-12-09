@@ -66,9 +66,9 @@ effect fn cli_ir_part(borrow m:Mods, borrow target:Arr u8 _, source_runtime:bool
     let checked=if compiled.report.result.value.ty<=0 then check_output(m,compiled.report,format) else noop() in compiled.text
 
 fn cli_usage() -> Arr u8 _
-  = "usage: neo build [FILE] [-o OUTPUT] [--target TRIPLE] [--package-root PATH] [--dev | --opt-level N] [--cpu NAME] [--emit-llvm | --report] [--allow-unproven]\n                 [--library-cache DIR [--library-root PATH]... [--no-cache]]\n       neo run [FILE] [--dev] [-- ARGS...]\n       neo init PATH\n       neo pkg {lock|verify|vendor} [PATH]\n       neo test [PROJECT] [--unit-only] [--target TRIPLE]\n       neo fmt [--check] [PATH...]\n       neo check FILE [--library] | neo parse FILE | neo modules FILE | neo emit-llvm FILE\n       neo graph FILE [--full]\n       neo release -o ARCHIVE [--native COMPILER]\n       neo lsp | neo version | neo doctor\n"
+  = "usage: neo build [FILE] [-o OUTPUT] [--target TRIPLE] [--package-root PATH] [--dev | --opt-level N] [--trace] [--cpu NAME] [--emit-llvm | --report] [--allow-unproven]\n                 [--library-cache DIR [--library-root PATH]... [--no-cache]]\n       neo run [FILE] [--dev] [--trace] [-- ARGS...]\n       neo init PATH\n       neo pkg {fetch|lock|verify|vendor} [PATH]\n       neo test [PROJECT] [--unit-only] [--target TRIPLE]\n       neo fmt [--check] [PATH...]\n       neo check FILE [--library] | neo parse FILE | neo modules FILE | neo emit-llvm FILE\n       neo graph FILE [--full]\n       neo release -o ARCHIVE [--native COMPILER]\n       neo lsp | neo version | neo doctor\n"
 
-type CliOptions = { paths:Arr Arr u8 _ _, output:Arr u8 _, target:Arr u8 _, package_root:Arr u8 _, native:Arr u8 _, level:Arr u8 _, cpu:Arr u8 _, diagnostics:Arr u8 _, report:bool, dev:bool, seed:bool, library:bool, allow_unproven:bool,
+type CliOptions = { paths:Arr Arr u8 _ _, output:Arr u8 _, target:Arr u8 _, package_root:Arr u8 _, native:Arr u8 _, level:Arr u8 _, cpu:Arr u8 _, diagnostics:Arr u8 _, report:bool, dev:bool, trace:bool, seed:bool, library:bool, allow_unproven:bool,
                     cache_dir:Arr u8 _, library_roots:Arr Arr u8 _ _, no_cache:bool,
                     ir:bool, help:bool, error:bool, unit_only:bool, format_check:bool, graph_full:bool, literal_paths:bool, args:i64 }
 
@@ -84,6 +84,7 @@ effect(env) fn cli_option(borrow command:Arr u8 _, move opts:CliOptions, i:i64) 
     else if tx_equal(command,"test") && tx_equal(name,"--unit-only") then opts with { unit_only=true, args=i+1 }
     else if run && tx_equal(name,"--") then opts with { args=i+1 }
     else if (build || run) && tx_equal(name,"--dev") then opts with { dev=true, args=i+1 }
+    else if (build || run) && tx_equal(name,"--trace") then opts with { trace=true, args=i+1 }
     else if build && tx_equal(name,"--allow-unproven") then opts with { allow_unproven=true, args=i+1 }
     else if build && tx_equal(name,"--report") then opts with { report=true, args=i+1 }
     else if build && tx_equal(name,"--no-cache") then opts with { no_cache=true, args=i+1 }
@@ -119,7 +120,7 @@ effect(env) fn cli_option(borrow command:Arr u8 _, move opts:CliOptions, i:i64) 
 
 effect(env) fn cli_options(borrow command:Arr u8 _) -> CliOptions
   = let initial=CliOptions { paths=md_words(), output=tx_empty(), target=tx_empty(), package_root=tx_empty(), native=tx_empty(), level=tx_empty(), cpu=tx_empty(), diagnostics=tx_empty(), report=false,
-                             dev=false, seed=false, library=false, allow_unproven=false, ir=false, help=false, error=false, unit_only=false,
+                             dev=false, trace=false, seed=false, library=false, allow_unproven=false, ir=false, help=false, error=false, unit_only=false,
                              cache_dir="",library_roots=md_words(),no_cache=false,
                              format_check=false, graph_full=false, literal_paths=false, args=2 } in
     loop (opts=initial) while !opts.error && !opts.help && cli_arg(opts.args).present &&
@@ -208,8 +209,12 @@ effect fn cli_build(borrow root:Arr u8 _, borrow path:Arr u8 _, borrow opts:CliO
     let target=if opts.seed then tx_empty() else config.target in
     let loaded=md_load_program(root,path,target,opts.package_root) in let parsed=bd_clock() in
     let m=rs_program(el_program(loaded)) in let elaborated=bd_clock() in
+    ; --trace (or NEO_TRACE=1): the whole program, runtime included, is lowered
+    ; here with frame pointers, so the kept runtime object is not used.
+    let asked=env_get("NEO_TRACE") in let traced=!opts.seed && (opts.trace || (asked.present && tx_equal(asked.value,"1"))) in
+    let m=if traced then m with { traced=true } else m in
     let format=if opts.report && len(opts.diagnostics)==0 then "json" else opts.diagnostics in
-    let kept=if caching || opts.ir || opts.seed || opts.allow_unproven || !m.ok then tx_empty() else cli_runtime_cache() in
+    let kept=if caching || opts.ir || opts.seed || opts.allow_unproven || traced || !m.ok then tx_empty() else cli_runtime_cache() in
     let split=caching || len(kept)>0 in
     let none=LcArtifact { bytes="",key="",directory="",hit=false,compile_ns=0,threads="" } in
     ; The runtime is the toolchain's own code. Its object is looked up before

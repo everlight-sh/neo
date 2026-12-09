@@ -1,0 +1,37 @@
+import "std:io"
+import "std:timezone"
+import "std:datetime"
+
+fn at(text:Arr u8 n) -> i64 = let parsed=rfc3339_parse(text) in if parsed.ok then parsed.value/1000 else -1
+fn is(borrow zone:TimeZone,when:Arr u8 n,offset:i64,name:Arr u8 m,daylight:bool) -> bool
+  = let info=tz_at(zone,at(when)) in info.offset==offset && str_equal(info.name,name) && info.daylight==daylight
+effect fn main() -> unit
+  = ; TZ strings need no files.
+    let eastern=tz_posix("EST5EDT,M3.2.0,M11.1.0") in check eastern.ok in
+    check is(eastern,"2026-03-08T06:59:59Z",-18000,"EST",false) && is(eastern,"2026-03-08T07:00:00Z",-14400,"EDT",true) in
+    check is(eastern,"2026-11-01T05:59:59Z",-14400,"EDT",true) && is(eastern,"2026-11-01T06:00:00Z",-18000,"EST",false) in
+    let sydney=tz_posix("AEST-10AEDT,M10.1.0,M4.1.0/3") in check sydney.ok in
+    check is(sydney,"2026-01-15T00:00:00Z",39600,"AEDT",true) && is(sydney,"2026-07-15T00:00:00Z",36000,"AEST",false) in
+    check is(sydney,"2026-04-04T15:59:59Z",39600,"AEDT",true) && is(sydney,"2026-04-04T16:00:00Z",36000,"AEST",false) && is(sydney,"2026-10-03T16:00:00Z",39600,"AEDT",true) in
+    check tz_offset(tz_posix("<+0330>-3:30"),0)==12600 && str_equal(tz_at(tz_posix("<-03>3"),0).name,"-03") && tz_offset(tz_utc(),at("2026-07-01T00:00:00Z"))==0 in
+    let julian=tz_posix("CET-1CEST,J60/2,300/3") in check julian.ok && is(julian,"2024-03-01T00:59:59Z",3600,"CET",false) && is(julian,"2024-03-01T01:00:00Z",7200,"CEST",true) in
+    check !tz_posix("").ok && !tz_posix("X5").ok && !tz_posix("EST5EDT,M13.1.0,M11.1.0").ok && !tz_posix("EST5EDT").ok && !tz_parse("TZif").ok && !tz_parse("").ok in
+    ; The zone database.
+    let refused=tz_load("../etc/passwd") in let absolute=tz_load("/etc/localtime") in let missing=tz_load("Nowhere/Never") in
+    check !refused.ok && !absolute.ok && !missing.ok in
+    let paris=tz_load("Europe/Paris") in check paris.ok in
+    check is(paris,"2026-01-15T12:00:00Z",3600,"CET",false) && is(paris,"2026-07-01T12:00:00Z",7200,"CEST",true) in
+    check is(paris,"2026-03-29T00:59:59Z",3600,"CET",false) && is(paris,"2026-03-29T01:00:00Z",7200,"CEST",true) && is(paris,"2026-10-25T01:00:00Z",3600,"CET",false) in
+    check is(paris,"1975-07-01T12:00:00Z",3600,"CET",false) && is(paris,"1976-07-01T12:00:00Z",7200,"CEST",true) && is(paris,"2090-07-01T12:00:00Z",7200,"CEST",true) && is(paris,"2090-01-01T12:00:00Z",3600,"CET",false) in
+    let york=tz_load("America/New_York") in check york.ok in
+    check is(york,"1970-01-01T00:00:00Z",-18000,"EST",false) && is(york,"2026-03-08T07:00:00Z",-14400,"EDT",true) && is(york,"2026-11-01T06:00:00Z",-18000,"EST",false) && is(york,"2006-04-02T07:00:00Z",-14400,"EDT",true) && is(york,"2006-04-02T06:59:59Z",-18000,"EST",false) in
+    let kolkata=tz_load("Asia/Kolkata") in check kolkata.ok && is(kolkata,"2026-07-01T00:00:00Z",19800,"IST",false) in
+    let howe=tz_load("Australia/Lord_Howe") in check howe.ok && tz_offset(howe,at("2026-01-01T00:00:00Z"))==39600 && tz_offset(howe,at("2026-07-01T00:00:00Z"))==37800 in
+    let utc=tz_load("UTC") in check utc.ok && tz_offset(utc,at("2026-07-01T00:00:00Z"))==0 in
+    ; Local time to an instant, and text.
+    check tz_from_local(paris,at("2026-07-01T14:00:00Z"))==at("2026-07-01T12:00:00Z") && tz_from_local(paris,at("2026-01-15T13:00:00Z"))==at("2026-01-15T12:00:00Z") in
+    check tz_from_local(york,at("2026-11-01T01:30:00Z"))==at("2026-11-01T05:30:00Z") && tz_from_local(paris,at("2026-03-29T03:00:00Z"))==at("2026-03-29T01:00:00Z") in
+    let shown=tz_format(paris,at("2026-07-01T12:00:00Z")*1000+250) in check shown.ok && str_equal(shown.value,"2026-07-01T14:00:00.250+02:00") in
+    let west=tz_format(york,at("2026-01-15T12:00:00Z")*1000) in let half=tz_format(kolkata,0) in let zero=tz_format(utc,0) in
+    check str_equal(west.value,"2026-01-15T07:00:00.000-05:00") && str_equal(half.value,"1970-01-01T05:30:00.000+05:30") && str_equal(zero.value,"1970-01-01T00:00:00.000Z") in
+    let done=print_out("timezone OK\n") in noop()

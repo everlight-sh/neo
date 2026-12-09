@@ -1,0 +1,33 @@
+import "std:io"
+import "std:result"
+
+fn positive(value:i64) -> Result<i64,Arr u8 _>
+  = if value>0 then Ok::<i64,Arr u8 _>(value) else Err::<i64,Arr u8 _>(f"not positive: {value}")
+fn add(a:i64,b:i64) -> i64 = a+b
+type Pair = { left:i64,right:i64 }
+; In arguments, operands, record fields and conditions.
+fn total(a:i64,b:i64) -> Result<i64,Arr u8 _> = Ok::<i64,Arr u8 _>(positive(a)?+positive(b)?)
+fn nested(a:i64,b:i64) -> Result<i64,Arr u8 _> = Ok::<i64,Arr u8 _>(add(positive(a)?,add(positive(b)?,1)))
+fn pair(a:i64,b:i64) -> Result<Pair,Arr u8 _> = Ok::<Pair,Arr u8 _>(Pair { left=positive(a)?,right=positive(b)? })
+fn chosen(a:i64,b:i64) -> Result<i64,Arr u8 _>
+  = if positive(a)?>10 then Ok::<i64,Arr u8 _>(positive(b)?*2) else Ok::<i64,Arr u8 _>(positive(b)?)
+fn chained(a:i64) -> Result<i64,Arr u8 _> = Ok::<i64,Arr u8 _>(positive(positive(a)?-5)?)
+; After an ordinary let, and beside the let form.
+fn mixed(a:i64,b:i64) -> Result<i64,Arr u8 _>
+  = let first=positive(a)? in let doubled=first*2 in
+    let second=add(positive(b)?,doubled) in Ok::<i64,Arr u8 _>(second+positive(a+b)?)
+; What comes before a `?` runs before it, as written.
+effect fn noted(value:i64) -> i64 = let shown=print_out(f"saw {value}\n") in value
+effect fn ordered(a:i64) -> Result<i64,Arr u8 _> = Ok::<i64,Arr u8 _>(add(noted(1),positive(a)?)+noted(2))
+fn text(borrow r:Result<i64,Arr u8 _>) -> Arr u8 _ = match r { Ok(value) => f"ok {value}", Err(message) => f"error {message}" }
+effect fn main() -> unit
+  = check str_equal(text(total(2,3)),"ok 5") && str_equal(text(total(-2,3)),"error not positive: -2") && str_equal(text(total(2,-3)),"error not positive: -3") in
+    check str_equal(text(nested(1,2)),"ok 4") && str_equal(text(nested(1,0)),"error not positive: 0") in
+    check str_equal(text(chosen(20,4)),"ok 8") && str_equal(text(chosen(5,4)),"ok 4") && str_equal(text(chosen(0,4)),"error not positive: 0") && str_equal(text(chosen(20,-1)),"error not positive: -1") in
+    check str_equal(text(chained(9)),"ok 4") && str_equal(text(chained(3)),"error not positive: -2") && str_equal(text(chained(-1)),"error not positive: -1") in
+    check str_equal(text(mixed(1,2)),"ok 7") && str_equal(text(mixed(1,-1)),"error not positive: -1") && str_equal(text(mixed(5,-5)),"error not positive: -5") in
+    let both=pair(3,4) in let joined=match both { Ok(p) => p.left*10+p.right, Err(message) => -1 } in check joined==34 in
+    let failed=pair(3,-4) in let why=match failed { Ok(p) => "", Err(message) => message } in check str_equal(why,"not positive: -4") in
+    let good=ordered(5) in let bad=ordered(-5) in
+    check str_equal(text(good),"ok 8") && str_equal(text(bad),"error not positive: -5") in
+    let done=print_out("try anywhere OK\n") in noop()

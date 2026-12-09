@@ -34,8 +34,8 @@ owners are still live remain counted until their owners are dropped.
 `async_bytes_await` returns a `BytesResult`; admission, cancellation, timeout and
 callback failure are explicit errors. `async_fail(code)` marks failure without
 trapping. `async_cancelled`, `async_yield` and `async_checkpoint` support custom
-cooperative work. Deadlines are absolute monotonic milliseconds, at most 120 s
-ahead. A cancelled callback must return promptly; cancellation does not kill a
+cooperative work. Deadlines are absolute monotonic milliseconds, at most 24 hours
+ahead for a task (120 s for the deferred tasks of an HTTP response). A cancelled callback must return promptly; cancellation does not kill a
 CPU-bound loop. Socket operations also check cancellation and checkpoint.
 
 ## HTTP composition
@@ -95,7 +95,7 @@ properly and lets the server exit without waiting for the deadline.
 
 ## Bounds and limits
 
-There are at most 256 live tasks per worker and 32 deferred tasks per response.
+There are at most 2,048 live tasks per worker and 32 deferred tasks per response.
 Each task reserves a guarded 1 MiB stack (plus two 64 KiB guard regions).
 Captures are limited to 16 MiB plus a 16 KiB request-header allowance per task;
 results to 4 MiB; aggregate logical copied captures and aggregate results each

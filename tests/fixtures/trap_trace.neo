@@ -1,0 +1,9 @@
+import "std:io"
+; A trap in a program built with --trace (NEO_TRACE=1) prints the calls that
+; led to it, innermost first. The functions are cold so that each keeps its
+; own frame.
+cold fn square(value:i64) -> i64 = value*value
+cold fn middle(value:i64) -> i64 = square(value*1000003)+1
+cold fn outer(count:i64) -> i64 = middle(count*count)+2
+effect(fs) fn main(n:i64{n>=0}) -> unit
+  = let printed=print_out(concat(int_text(outer(n)),"\n")) in noop()

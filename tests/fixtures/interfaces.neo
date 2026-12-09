@@ -1,0 +1,50 @@
+import "std:io"
+import "std:strings"
+import "std:numbers"
+; Interfaces: a set of functions a type provides, checked and resolved when
+; the program is compiled. A bound <T: Shape> admits the types that implement
+; Shape; a call of a method goes straight to the implementation for the type
+; at hand. Prints "interfaces OK".
+interface Shape {
+  fn area(shape:Self) -> f64
+  fn scaled(shape:Self, factor:f64) -> Self
+}
+interface Named { fn name(item:Self) -> Arr u8 _ }
+interface Folded { fn fold(seed:i64, item:Self) -> i64 }
+
+type Circle = { radius:f64 }
+type Rect = { width:f64, height:f64 }
+enum Mark { Cross, Tick(i64) }
+
+impl Shape for Circle {
+  fn area(c:Circle) -> f64 = c.radius*c.radius*3.0
+  fn scaled(c:Circle, factor:f64) -> Circle = Circle { radius=c.radius*factor }
+}
+impl Shape for Rect {
+  fn area(r:Rect) -> f64 = r.width*r.height
+  fn scaled(r:Rect, factor:f64) -> Rect = Rect { width=r.width*factor, height=r.height*factor }
+}
+impl Named for Circle { fn name(c:Circle) -> Arr u8 _ = "circle" }
+impl Named for Rect { fn name(r:Rect) -> Arr u8 _ = "rect" }
+impl Named for i64 { fn name(value:i64) -> Arr u8 _ = concat("#",int_text(value)) }
+impl Named for Arr u8 _ { fn name(text:Arr u8 n) -> Arr u8 _ = concat("'",text,"'") }
+impl Named for Mark { fn name(mark:Mark) -> Arr u8 _ = match mark { Cross => "cross", Tick(n) => concat("tick ",int_text(n)) } }
+impl Folded for i64 { fn fold(seed:i64, item:i64) -> i64 = seed*31+item }
+impl Folded for Circle { fn fold(seed:i64, c:Circle) -> i64 = seed+i64(c.radius) }
+
+fn total<T: Shape>(borrow items:Arr T _) -> f64
+  = loop (i=0, sum_area=0.0) while i<len(items) next (i+1,check i>=0 && i<len(items) in sum_area+area(items[i])) yield sum_area
+fn label<T: Shape + Named>(item:T) -> Arr u8 _ = concat(name(item)," ",int_text(i64(area(scaled(item,2.0)))))
+fn folded<T: Folded>(borrow items:Arr T _) -> i64
+  = loop (i=0, seed=7) while i<len(items) next (i+1,check i>=0 && i<len(items) in fold(seed,items[i])) yield seed
+fn pair<A: Named, B: Named>(first:A, second:B) -> Arr u8 _ = concat(name(first),"+",name(second))
+
+effect(fs) fn main() -> unit
+  = let circles=arr(i in 0..3) Circle { radius=f64(i+1) } in
+    let rects=arr(i in 0..2) Rect { width=f64(i+1), height=2.0 } in
+    let line=concat(int_text(i64(total(circles)))," ",int_text(i64(total(rects)))," ",label(Circle { radius=1.0 })," ",label(Rect { width=1.0, height=3.0 }),
+      " ",pair(5,"five")," ",pair(Tick(2),Cross())," ",int_text(folded(arr(i in 0..3) i+1))," ",int_text(folded(circles)),
+      " ",name(area(Circle { radius=2.0 })>11.0 && true),"") in
+    let printed=print_out(if str_equal(line,"42 6 circle 12 rect 12 #5+'five' tick 2+cross 209563 13 yes")
+      then "interfaces OK\n" else concat(line,"\n")) in noop()
+impl Named for bool { fn name(flag:bool) -> Arr u8 _ = if flag then "yes" else "no" }

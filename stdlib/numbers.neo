@@ -51,6 +51,38 @@ private fn decimal_mul(digits:Arr i64 n,factor:i64) -> Arr i64 _
       next(i+1,check i>=0 && i<n in (out[i]*factor+carry)/1000000000,
         check i>=0 && i<n in set(out,i,(out[i]*factor+carry)%1000000000))
       yield if carry==0 then out else push(out,carry)
+private fn float_power10(count:i64) -> i64 = loop(i=0,value=1) while i<count && i<18 next(i+1,value*10) yield value
+; The first count of seventeen digits, rounded.
+private fn float_rounded(all:i64,count:i64) -> i64 = let scale=float_power10(17-count) in check scale>0 in (all+scale/2)/scale
+private fn float_zeros(count:i64) -> Arr u8 _ = if count<=0 then "" else check count>0 in arr(i in 0..count) u8(48)
+; digits (the first one before the decimal point) x 10^exponent, written plainly.
+private fn float_plain(borrow digits:Arr u8 n,exponent:i64) -> Arr u8 _
+  = if exponent>=0 && exponent<=15 then
+      (if n<=exponent+1 then concat(digits,float_zeros(exponent+1-n)) else concat(str_slice(digits,0,exponent+1),".",str_slice(digits,exponent+1,n)))
+    else if exponent<0 && exponent>= -5 then concat("0.",float_zeros(0-exponent-1),digits)
+    else concat(str_slice(digits,0,1),if n>1 then "." else "",str_slice(digits,1,n),"e",int_text(exponent))
+; A float for people to read: the fewest digits that read back as the same
+; value, without an exponent from 0.00001 up to sixteen digits ("0.5", "42",
+; "1.5e300"), and "nan", "inf" or "-inf".
+fn float_show(value:f64) -> Arr u8 _
+  = if value!=value then "nan" else let text=float_text(value) in if !text.ok then (if value>0.0 then "inf" else "-inf") else
+    let raw=text.value in let size=len(raw) in let negative=str_byte(raw,0)==45 in
+    let mark=loop(i=0) while i<size && str_byte(raw,i)!=101 next(i+1) yield i in
+    let all=loop(i=0,m=0) while i<mark next(i+1,let c=str_byte(raw,i) in if c>=48 && c<=57 then m*10+c-48 else m) yield m in
+    let exponent=int_parse(str_slice(raw,mark+1,size)).value in
+    if all==0 then "0" else
+    let magnitude=if negative then 0.0-value else value in
+    ; The fewest digits, 1 to 17, that read back as the value.
+    let found=loop(count=1,done=false) while !done && count<17 next(
+      (let rounded=float_rounded(all,count) in
+       let back=float_parse(concat(int_text(rounded),"e",int_text(exponent-count+1))) in if back.ok && back.value==magnitude then count else count+1),
+      let rounded=float_rounded(all,count) in
+       let back=float_parse(concat(int_text(rounded),"e",int_text(exponent-count+1))) in back.ok && back.value==magnitude) yield count in
+    let rounded=float_rounded(all,found) in
+    ; Rounding up to a power of ten adds a digit: 9.99 to 10.0.
+    let carried=rounded>=float_power10(found) in
+    let digits=int_text(if carried then rounded/10 else rounded) in
+    concat(if negative then "-" else "",float_plain(digits,if carried then exponent+1 else exponent))
 fn float_text(value:f64) -> BytesResult
   = if !float_finite(value) then bytes_error(22,"nonfinite value cannot be JSON encoded",0) else
     let raw=float_bits(value) in let negative=raw<0 in let bits=bit_and(raw,9223372036854775807) in

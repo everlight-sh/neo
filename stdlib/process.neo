@@ -1,5 +1,6 @@
 import "std:time"
 import "std:cancel"
+import "std:fs"
 resource type Process = { token:i64 } drop process_release
 type ProcessStatus = { ok:bool,running:bool,exit_code:i64,signal:i64,error:Error }
 private fn process_arguments_valid(values:Arr Arr u8 _ n) -> bool
@@ -9,23 +10,56 @@ private fn process_arguments_valid(values:Arr Arr u8 _ n) -> bool
 ; Explicit environment and absolute executable path. No shell or PATH lookup.
 ; Failed exec is reported as child exit 127. Streams use full-duplex socketpairs.
 effect(process,fs,env) fn process_start(path:Arr u8 n,args:Arr Arr u8 _ m,environment:Arr Arr u8 _ k) -> Process
-  = process_launch(path,args,environment,false)
+  = process_launch(path,args,environment,"",0)
 ; Like process_start, but the child shares this process's stdin, stdout and
 ; stderr (a terminal, pipe or file), so its output goes straight there.
 ; process_try_read, process_try_write and process_close_input report EBADF.
 effect(process,fs,env) fn process_start_inherit(path:Arr u8 n,args:Arr Arr u8 _ m,environment:Arr Arr u8 _ k) -> Process
-  = process_launch(path,args,environment,true)
-private effect(process,fs,env) fn process_launch(path:Arr u8 n,args:Arr Arr u8 _ m,environment:Arr Arr u8 _ k,inherit:bool) -> Process
+  = process_launch(path,args,environment,"",1)
+fn process_option_inherit() -> i64 = 1
+fn process_option_group() -> i64 = 2
+; process_start with a working directory and options. An empty directory keeps
+; this process's own. options is a sum of process_option_inherit() (share this
+; process's stdin, stdout and stderr) and process_option_group() (the child
+; leads a new process group, which process_signal_group signals as a whole).
+; A directory that cannot be entered is reported as child exit 127.
+effect(process,fs,env) fn process_start_in(path:Arr u8 n,args:Arr Arr u8 _ m,environment:Arr Arr u8 _ k,directory:Arr u8 d,options:i64) -> Process
+  = if options<0 || options>3 || d>0 && !io_path_valid(directory) then Process { token= -22 } else process_launch(path,args,environment,directory,options)
+; The absolute path of the program a shell would run for name: a name with a
+; slash is taken as a path (relative to the working directory when it does not
+; start with one); any other is looked up in each directory of PATH in order,
+; and an empty PATH entry is the working directory. Only an executable regular
+; file counts. Error 2 when there is none.
+effect(fs,env) fn process_find(name:Arr u8 n) -> BytesResult
+  = if n==0 || n>4096 || str_find(name,"\0").present then bytes_error(22,"invalid program name",0) else
+    if str_find(name,"/").present then process_find_at("",name) else
+    let listed=env_get("PATH") in let path=if listed.present then listed.value else "/usr/local/bin:/usr/bin:/bin" in let size=len(path) in
+    let found=loop(start=0,out="") while start<=size && len(out)==0 next(
+      let colon=loop(i=start) while i<size && str_byte(path,i)!=58 next(i+1) yield i in colon+1,
+      let colon=loop(i=start) while i<size && str_byte(path,i)!=58 next(i+1) yield i in
+      let candidate=process_find_at(str_slice(path,start,colon),name) in if candidate.ok then candidate.value else "") yield out in
+    if len(found)==0 then bytes_error(2,"program not found on PATH",0) else bytes_ok(found)
+private effect(fs,env) fn process_find_at(directory:Arr u8 d,name:Arr u8 n) -> BytesResult
+  = let joined=if str_starts(name,"/") then name else if d==0 then name else if str_byte(directory,d-1)==47 then concat(directory,name) else concat(directory,"/",name) in
+    let absolute=if str_starts(joined,"/") then bytes_ok(joined) else let cwd=fs_cwd() in if !cwd.ok then cwd else bytes_ok(concat(cwd.value,"/",joined)) in
+    if !absolute.ok then absolute else
+    let status=fs_stat(absolute.value,true) in
+    if status.ok && status.kind==fs_kind_file() && fs_executable(absolute.value) then absolute else bytes_error(2,"program not found",0)
+private effect(process,fs,env) fn process_launch(path:Arr u8 n,args:Arr Arr u8 _ m,environment:Arr Arr u8 _ k,directory:Arr u8 d,options:i64) -> Process
   = if !io_path_valid(path) || !str_starts(path,"/") || !process_arguments_valid(args) || !process_arguments_valid(environment) then Process { token= -22 } else
+    let inherit=options%2==1 in let group=options/2%2 in
     check m>=0 && k>=0 in
     let executable=concat(path,"\0") in
     let argv_blob=loop(i=0,out=executable) while i<m next(i+1,check i>=0 && i<m in concat(out,args[i],"\0")) yield out in
     let env_blob=loop(i=0,out="") while i<k next(i+1,check i>=0 && i<k in concat(out,environment[i],"\0")) yield out in
-    let header=(m+k+3)*8 in let allocation=header+len(argv_blob)+len(env_blob) in let address=rt_private_map(allocation) in
+    ; The working directory is copied into the same block, after the
+    ; environment: the block is fresh from the system, so a zero byte ends it.
+    let header=(m+k+3)*8 in let allocation=header+len(argv_blob)+len(env_blob)+d+1 in let address=rt_private_map(allocation) in
     if address<0 then Process { token= -12 } else
     let argv_ptr=ptr_from_i64(address) in let env_ptr=ptr_add(argv_ptr,(m+2)*8) in
     let arg_bytes=ptr_add(argv_ptr,header) in let env_bytes=ptr_add(arg_bytes,len(argv_blob)) in
     let acopy=memcpy(arg_bytes,data(argv_blob),len(argv_blob)) in let ecopy=memcpy(env_bytes,data(env_blob),len(env_blob)) in
+    let place=ptr_add(env_bytes,len(env_blob)) in let dcopy=memcpy(place,data(directory),d) in
     let first=store_ptr(argv_ptr,0,arg_bytes) in
     let a=loop(i=0,offset=n+1) while i<m next(i+1,
       check i>=0 && i<m in let saved=store_ptr(argv_ptr,(i+1)*8,ptr_add(arg_bytes,offset)) in offset+len(args[i])+1) yield offset in
@@ -38,23 +72,30 @@ private effect(process,fs,env) fn process_launch(path:Arr u8 n,args:Arr Arr u8 _
     let parent=i64(load_i32(pair,0)) in let child=i64(load_i32(pair,4)) in let errors=i64(load_i32(pair,8)) in let child_error=i64(load_i32(pair,12)) in
     let ready=if io<0 || err<0 then -1 else if inherit then 0 else let a=rt_cloexec(parent) in let b=rt_cloexec(child) in let c=rt_cloexec(errors) in let d=rt_cloexec(child_error) in
       if a<0 || b<0 || c<0 || d<0 then -1 else 0 in
-    let pid=if ready<0 then -1 else rt_spawn_exec(arg_bytes,argv_ptr,env_ptr,child,child_error) in
+    let pid=if ready<0 then -1 else rt_spawn_exec_in(arg_bytes,argv_ptr,env_ptr,child,child_error,if d==0 then null() else place,group) in
     let unmapped=rt_munmap(argv_ptr,allocation) in
     let closed=if child>=0 then rt_close(child) else 0 in let closed=if child_error>=0 then rt_close(child_error) else 0 in
     if pid<0 then let closed=if parent>=0 then rt_close(parent) else 0 in let closed=if errors>=0 then rt_close(errors) else 0 in Process { token= -5 } else
       let input_mode=if inherit then 0 else rt_nonblock(parent) in let error_mode=if inherit then 0 else rt_nonblock(errors) in
       let address=if input_mode<0 || error_mode<0 then -1 else rt_private_map(64) in
       if address<0 then let stopped=rt_kill(pid,9) in let waited=rt_wait(pid) in let a=rt_close(parent) in let b=rt_close(errors) in Process { token= -12 } else
-        let p=ptr_from_i64(address) in let clear=memset(p,i32(0),64) in let a=store_i64(p,0,64) in let b=store_i64(p,8,pid) in let c=store_i64(p,16,parent) in let d=store_i64(p,24,errors) in
-        let s=store_i64(p,32,0) in let token=rt_handle_new(address,10) in
+        let p=ptr_from_i64(address) in let clear=memset(p,i32(0),64) in let a=store_i64(p,0,64) in let b=store_i64(p,8,pid) in let leader=store_i64(p,56,pid) in let c=store_i64(p,16,parent) in let d=store_i64(p,24,errors) in
+        let s=store_i64(p,32,0) in let g=store_i64(p,48,group) in let token=rt_handle_new(address,10) in
         if token>0 then Process { token=token } else
           let stopped=rt_kill(pid,9) in let waited=rt_wait(pid) in let a=rt_close(parent) in let b=rt_close(errors) in Process { token=token }
-effect(process) fn process_status(process:Process) -> ProcessStatus
+effect(process) fn process_status(process:Process) -> ProcessStatus = process_reap(process,1)
+; Waits until the child has ended and gives its status. A child that writes
+; more than its stream buffers hold stays blocked until that output is read,
+; so read it first (process_try_read) or start the child with inherited
+; streams.
+effect(process) fn process_join(process:Process) -> ProcessStatus
+  = loop(status=process_reap(process,0),tries=0) while !status.ok && status.error.code==4 && tries<1000 next(process_reap(process,0),tries+1) yield status
+private effect(process) fn process_reap(process:Process,options:i64) -> ProcessStatus
   = let address=rt_handle_fd(process.token,10) in
     if address<0 then ProcessStatus { ok=false,running=false,exit_code=0,signal=0,error=Error { code=if process.token<0 then 0-process.token else 9,message="invalid process owner",position=0 } } else
     let p=ptr_from_i64(address) in let pid=load_i64(p,8) in
     let raw=stack_alloc(8) in let cleared=store_i64(raw,0,0) in
-    let waited=if pid==0 then 0 else rt_wait_status(pid,raw,1) in
+    let waited=if pid==0 then 0 else rt_wait_status(pid,raw,options) in
     let code=if pid==0 then load_i64(p,32) else i64(load_i32(raw,0)) in
     let saved=if waited==pid && pid>0 then let a=store_i64(p,8,0) in store_i64(p,32,code) else noop() in
     ProcessStatus { ok=waited>=0,running=pid>0 && waited==0,exit_code=if code%128==0 then code/256%256 else 0,signal=code%128,
@@ -82,6 +123,22 @@ effect(process) fn process_signal(process:Process,signal:i64) -> IntResult
     if !status.running then int_ok(0) else
       let address=rt_handle_fd(process.token,10) in let result=rt_kill(load_i64(ptr_from_i64(address),8),signal) in
       if result<0 then int_error(i64(load_i32(rt_errno(),0)),"child signal failed",0) else int_ok(0)
+; As process_signal, for every process in the group of a child started with
+; The number of files this process may have open. With raise, the limit is
+; first lifted to the most the system allows it (a server that holds many
+; connections wants that; the HTTP server does it by itself). Negative on failure.
+effect(process) fn process_file_limit(raise:bool) -> i64 = rt_fd_limit(if raise then 1 else 0)
+; process_option_group(): the child and whatever it started that stayed in its
+; group. Error 22 for a child that leads no group.
+effect(process) fn process_signal_group(process:Process,signal:i64) -> IntResult
+  = if signal!=2 && signal!=15 && signal!=9 then int_error(22,"unsupported child signal",0) else
+    let status=process_status(process) in if !status.ok then int_error(status.error.code,status.error.message,0) else
+    let address=rt_handle_fd(process.token,10) in let p=ptr_from_i64(address) in
+    if load_i64(p,48)==0 then int_error(22,"child leads no process group",0) else
+    let leader=load_i64(p,56) in
+    let result=rt_kill(0-leader,signal) in
+    ; ESRCH (3): nothing is left in the group.
+    if result<0 && i64(load_i32(rt_errno(),0))!=3 then int_error(i64(load_i32(rt_errno(),0)),"group signal failed",0) else int_ok(0)
 private effect(process,fs) fn process_release(process:Process) -> unit
   = let address=rt_handle_fd(process.token,10) in if address<0 then noop() else
     let p=ptr_from_i64(address) in let status=process_status(process) in let pid=load_i64(p,8) in

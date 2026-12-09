@@ -1,0 +1,691 @@
+import "std:strings"
+import "std:bytesmap"
+
+; Regular expressions with a guaranteed linear running time: no backtracking,
+; so no pattern can take exponential time on any input.
+;
+; Syntax (Perl style, bytes with UTF-8 awareness):
+;   literals, .  [abc] [^a-z] \d \w \s \D \W \S  ( ) (?: ) |
+;   * + ? {m} {m,} {m,n}, each optionally lazy with a trailing ?
+;   ^ $ \A \z \b \B, escapes \n \r \t \f \v \0 \xHH and \ before punctuation
+;   flags at the very start: (?i) ignore ASCII case, (?m) ^ and $ match at
+;   line breaks, (?s) . matches a line break too; they combine: (?im)
+; A match is the leftmost one, and among those the one a backtracking engine
+; would pick (first alternative, greedy unless lazy). "." and a literal
+; non-ASCII character match one whole UTF-8 sequence; classes hold ASCII only.
+; Not supported: backreferences, lookaround, Unicode classes, named groups.
+;
+; regex_compile turns a pattern into a program for a thread-list matcher
+; (every live thread advances one byte at a time, so the time is at most text
+; length x program size) and into two tables of at most 2,048 states each: one
+; scans forward for the end of a match, one backward for its start, each with
+; one lookup per byte. A pattern that begins with fixed bytes skips ahead to
+; them first. Groups are filled in by a second pass over the match alone.
+; Patterns whose tables would be larger run on the program alone.
+
+; code: three words per instruction (operation, a, b).
+;   0 match | 1 byte a | 2 set a (32 bytes at sets[a*32]) | 3 split a then b
+;   4 jump a | 5 save offset in slot a | 6 assert a (1 text start, 2 text end,
+;   3 word boundary, 4 not word boundary, 5 line start, 6 line end)
+; groups counts the whole match (group 0) and every capturing group.
+type Regex = { ok:bool,error:Arr u8 _,position:i64,groups:i64,code:Arr i64 _,sets:Arr u8 _,
+  literal:Arr u8 _,is_literal:bool,anchored:bool,prefix:Arr u8 _,classes:Arr u8 _,forward:RegexTable,reverse:RegexTable }
+type RegexMatch = { found:bool,start:i64,end:i64 }
+
+private type RxC = { code:Arr i64 _,sets:Arr u8 _,at:i64,groups:i64,error:Arr u8 _,icase:bool,multi:bool,dotall:bool,plain:bool }
+private fn rx_pc(borrow c:RxC) -> i64 = len(c.code)/3
+private fn rx_emit(move c:RxC,op:i64,a:i64,b:i64) -> RxC = c with { code=push(push(push(c.code,op),a),b) }
+private fn rx_word(borrow code:Arr i64 n,index:i64) -> i64 = if index<0 || index>=n then 0 else check index>=0 && index<n in code[index]
+private fn rx_words(borrow code:Arr i64 n,from:i64,count:i64) -> Arr i64 _
+  = loop(i=0,out=arr(j in 0..0) 0) while i<count next(i+1,push(out,rx_word(code,from+i))) yield out
+private fn rx_filled(count:i64,value:i64) -> Arr i64 _
+  = if count<=0 then arr(j in 0..0) 0 else check count>0 in arr(i in 0..count) value
+private fn rx_patch(move c:RxC,pc:i64,op:i64,a:i64,b:i64) -> RxC
+  = let at=pc*3 in if at<0 || at+2>=len(c.code) then c else
+    let size=len(c.code) in check at>=0 && at+2<size in
+    c with { code=set(set(set(c.code,at,op),at+1,a),at+2,b) }
+private fn rx_fail(move c:RxC,message:Arr u8 n) -> RxC = if len(c.error)>0 then c else c with { error=message }
+private fn rx_peek(borrow c:RxC,borrow p:Arr u8 n) -> i64 = if len(c.error)>0 then -1 else str_byte(p,c.at)
+private fn rx_skip(move c:RxC,count:i64) -> RxC = c with { at=c.at+count }
+
+; ---- Byte sets ------------------------------------------------------------------
+
+private fn rx_set_empty() -> Arr u8 _ = arr(i in 0..32) u8(0)
+private fn rx_set_has(borrow set:Arr u8 n,byte:i64) -> bool
+  = let at=byte/8 in byte>=0 && byte<256 && at<n && (check at>=0 && at<n in bit_and(shift_right(i64(set[at]),byte%8),1)==1)
+private fn rx_set_add(move s:Arr u8 n,byte:i64) -> Arr u8 _
+  = let at=byte/8 in if byte<0 || byte>255 || at>=n then s else check at>=0 && at<n in set(s,at,u8(bit_or(i64(s[at]),shift_left(1,byte%8))))
+private fn rx_set_range(move s:Arr u8 n,low:i64,high:i64) -> Arr u8 _
+  = loop(b=low,out=s) while b<=high next(b+1,rx_set_add(out,b)) yield out
+private fn rx_set_negate(borrow s:Arr u8 n) -> Arr u8 _ = arr(i in 0..32) u8(255-str_byte(s,i))
+private fn rx_set_union(borrow a:Arr u8 n,borrow b:Arr u8 m) -> Arr u8 _ = arr(i in 0..32) u8(bit_or(str_byte(a,i),str_byte(b,i)))
+; \d \w \s: digits, word characters, white space (ASCII).
+private fn rx_set_named(kind:i64) -> Arr u8 _
+  = let low=if kind>=97 then kind else kind+32 in
+    let base=if low==100 then rx_set_range(rx_set_empty(),48,57) else
+      if low==119 then rx_set_add(rx_set_range(rx_set_range(rx_set_range(rx_set_empty(),48,57),65,90),97,122),95) else
+      rx_set_add(rx_set_range(rx_set_add(rx_set_empty(),32),9,13),32) in
+    if kind<97 then rx_set_negate(base) else base
+private fn rx_set_fold(move s:Arr u8 n) -> Arr u8 _
+  = loop(b=65,out=s) while b<=90 next(b+1,
+      let upper=rx_set_has(out,b) in let lower=rx_set_has(out,b+32) in
+      if upper && !lower then rx_set_add(out,b+32) else if lower && !upper then rx_set_add(out,b) else out) yield out
+private fn rx_emit_set(move c:RxC,borrow set:Arr u8 n) -> RxC
+  = let index=len(c.sets)/32 in rx_emit(c with { sets=concat(c.sets,set),plain=false },2,index,0)
+private fn rx_emit_byte(move c:RxC,byte:i64) -> RxC
+  = let letter=byte>=65 && byte<=90 || byte>=97 && byte<=122 in
+    if c.icase && letter then rx_emit_set(c,rx_set_fold(rx_set_add(rx_set_empty(),byte))) else rx_emit(c,1,byte,0)
+
+; ---- Parser: pattern to program -------------------------------------------------
+
+private fn rx_hex(byte:i64) -> i64
+  = if byte>=48 && byte<=57 then byte-48 else if byte>=97 && byte<=102 then byte-87 else if byte>=65 && byte<=70 then byte-55 else -1
+; The byte an escape inside or outside a class stands for, or -1 for a class
+; escape or an error. c.at is at the character after the backslash.
+private fn rx_escape_byte(borrow c:RxC,borrow p:Arr u8 n) -> i64
+  = let e=str_byte(p,c.at) in
+    if e==110 then 10 else if e==114 then 13 else if e==116 then 9 else if e==102 then 12 else if e==118 then 11 else if e==48 then 0 else
+    if e==120 then let high=rx_hex(str_byte(p,c.at+1)) in let low=rx_hex(str_byte(p,c.at+2)) in if high<0 || low<0 then -1 else high*16+low else
+    if e>=33 && e<=126 && !(e>=48 && e<=57) && !(e>=65 && e<=90) && !(e>=97 && e<=122) then e else -1
+private fn rx_escape_size(borrow p:Arr u8 n,at:i64) -> i64 = if str_byte(p,at)==120 then 3 else 1
+private fn rx_is_class_escape(e:i64) -> bool = e==100 || e==119 || e==115 || e==68 || e==87 || e==83
+private type RxClass = { set:Arr u8 _,at:i64,error:Arr u8 _,done:bool }
+private fn rx_class_step(move k:RxClass,borrow p:Arr u8 n,first:bool) -> RxClass
+  = let b=str_byte(p,k.at) in
+    if b<0 then k with { error="unterminated character class" } else
+    if b==93 && !first then k with { at=k.at+1,done=true } else
+    if b>=128 then k with { error="non-ASCII character in a class is not supported" } else
+    if b==92 && rx_is_class_escape(str_byte(p,k.at+1)) then k with { set=rx_set_union(k.set,rx_set_named(str_byte(p,k.at+1))),at=k.at+2 } else
+    let probe=RxC { code=arr(i in 0..0) 0,sets="",at=k.at+1,groups=0,error="",icase=false,multi=false,dotall=false,plain=false } in
+    let low=if b==92 then rx_escape_byte(probe,p) else b in
+    let after=if b==92 then k.at+1+rx_escape_size(p,k.at+1) else k.at+1 in
+    if low<0 then k with { error="invalid escape in character class" } else
+    if str_byte(p,after)!=45 || str_byte(p,after+1)==93 || str_byte(p,after+1)<0 then k with { set=rx_set_add(k.set,low),at=after } else
+    let hb=str_byte(p,after+1) in
+    if hb>=128 then k with { error="non-ASCII character in a class is not supported" } else
+    let high=if hb==92 then rx_escape_byte(probe with { at=after+2 },p) else hb in
+    let end=if hb==92 then after+2+rx_escape_size(p,after+2) else after+2 in
+    if high<low then k with { error="invalid range in character class" } else k with { set=rx_set_range(k.set,low,high),at=end }
+; c.at is just after '['.
+private fn rx_class(move c:RxC,borrow p:Arr u8 n) -> RxC
+  = let negated=str_byte(p,c.at)==94 in let start=if negated then c.at+1 else c.at in
+    let parsed=loop(k=RxClass { set=rx_set_empty(),at=start,error="",done=false },first=true) while !k.done && len(k.error)==0
+      next(rx_class_step(k,p,first),false) yield k in
+    if len(parsed.error)>0 then rx_fail(c with { at=parsed.at },parsed.error) else
+    let folded=if c.icase then rx_set_fold(parsed.set) else parsed.set in
+    rx_emit_set(c with { at=parsed.at },if negated then rx_set_negate(folded) else folded)
+; One UTF-8 sequence: "." when newline is false excludes "\n".
+private fn rx_any(move c:RxC,newline:bool) -> RxC
+  = let ascii=if newline then rx_set_range(rx_set_empty(),0,127) else rx_set_range(rx_set_range(rx_set_empty(),0,9),11,127) in
+    let tail=rx_set_range(rx_set_empty(),128,191) in let base=rx_pc(c) in
+    ; split(1 byte | split(2 bytes | split(3 bytes | 4 bytes)))
+    let c=rx_emit(c,3,base+1,base+3) in let c=rx_emit_set(c,ascii) in let c=rx_emit(c,4,base+16,0) in
+    let c=rx_emit(c,3,base+4,base+7) in let c=rx_emit_set(c,rx_set_range(rx_set_empty(),194,223)) in let c=rx_emit_set(c,tail) in let c=rx_emit(c,4,base+16,0) in
+    let c=rx_emit(c,3,base+8,base+12) in let c=rx_emit_set(c,rx_set_range(rx_set_empty(),224,239)) in let c=rx_emit_set(c,tail) in let c=rx_emit_set(c,tail) in let c=rx_emit(c,4,base+16,0) in
+    let c=rx_emit_set(c,rx_set_range(rx_set_empty(),240,244)) in let c=rx_emit_set(c,tail) in let c=rx_emit_set(c,tail) in rx_emit_set(c,tail)
+; A literal character: one byte, or every byte of a UTF-8 sequence.
+private fn rx_literal(move c:RxC,borrow p:Arr u8 n) -> RxC
+  = let b=str_byte(p,c.at) in let size=if b<192 then 1 else if b<224 then 2 else if b<240 then 3 else 4 in
+    loop(i=0,out=c) while i<size && str_byte(p,out.at)>=0 next(i+1,rx_skip(rx_emit_byte(out,str_byte(p,out.at)),1)) yield out
+private fn rx_atom(move c:RxC,borrow p:Arr u8 n,depth:i64) -> RxC
+  = let b=rx_peek(c,p) in
+    if b==40 then
+      if depth>=64 then rx_fail(c,"groups nested too deeply") else
+      let capture=!(str_byte(p,c.at+1)==63 && str_byte(p,c.at+2)==58) in
+      if str_byte(p,c.at+1)==63 && capture then rx_fail(c,"unsupported group syntax") else
+      let slot=c.groups in let c=if capture then rx_emit(c with { at=c.at+1,groups=slot+1,plain=false },5,slot*2,0) else c with { at=c.at+3,plain=false } in
+      let c=rx_alt(c,p,depth+1) in
+      if rx_peek(c,p)!=41 then rx_fail(c,"missing )") else
+      let c=rx_skip(c,1) in if capture then rx_emit(c,5,slot*2+1,0) else c
+    else if b==91 then rx_class(rx_skip(c,1),p)
+    else if b==46 then rx_any(rx_skip(c,1) with { plain=false },c.dotall)
+    else if b==94 then rx_emit(rx_skip(c,1) with { plain=false },6,if c.multi then 5 else 1,0)
+    else if b==36 then rx_emit(rx_skip(c,1) with { plain=false },6,if c.multi then 6 else 2,0)
+    else if b==92 then
+      let e=str_byte(p,c.at+1) in let c=rx_skip(c,1) in
+      if e<0 then rx_fail(c,"trailing backslash") else
+      if rx_is_class_escape(e) then rx_emit_set(rx_skip(c,1),rx_set_named(e)) else
+      if e==98 then rx_emit(rx_skip(c,1) with { plain=false },6,3,0) else if e==66 then rx_emit(rx_skip(c,1) with { plain=false },6,4,0) else
+      if e==65 then rx_emit(rx_skip(c,1) with { plain=false },6,1,0) else if e==122 then rx_emit(rx_skip(c,1) with { plain=false },6,2,0) else
+      let byte=rx_escape_byte(c,p) in if byte<0 then rx_fail(c,"unknown escape") else rx_emit_byte(rx_skip(c,rx_escape_size(p,c.at)),byte)
+    else if b==42 || b==43 || b==63 then rx_fail(c,"nothing to repeat")
+    else if b==41 then rx_fail(c,"unmatched )")
+    else rx_literal(c,p)
+; The decimal number at position at; -1 when there is none or it exceeds 1,000.
+private fn rx_number(borrow p:Arr u8 n,at:i64) -> i64
+  = if str_byte(p,at)<48 || str_byte(p,at)>57 then -1 else
+    loop(i=at,value=0) while str_byte(p,i)>=48 && str_byte(p,i)<=57 && value<=1000 next(i+1,value*10+str_byte(p,i)-48) yield if value>1000 then -1 else value
+private fn rx_digits(borrow p:Arr u8 n,at:i64) -> i64 = loop(i=at) while str_byte(p,i)>=48 && str_byte(p,i)<=57 next(i+1) yield i-at
+; Appends a copy of the instructions in template (which started at pc from) at
+; the current end, jump targets moved with it. first: what the leading
+; placeholder becomes (0 keep, 1 optional towards skip, 2 lazy optional).
+private fn rx_copy(move c:RxC,borrow template:Arr i64 t,from:i64,first:i64,skip:i64) -> RxC
+  = let base=rx_pc(c) in let delta=base-from in
+    loop(i=0,out=c) while i+2<t next(i+3,
+      let op=rx_word(template,i) in let a=rx_word(template,i+1) in let b=rx_word(template,i+2) in
+      if i==0 && first==1 then rx_emit(out,3,base+1,skip) else if i==0 && first==2 then rx_emit(out,3,skip,base+1) else
+      if op==3 then rx_emit(out,3,a+delta,b+delta) else if op==4 then rx_emit(out,4,a+delta,0) else rx_emit(out,op,a,b)) yield out
+; {m}, {m,} or {m,n} after the atom whose placeholder is at pc start.
+private fn rx_counted(move c:RxC,borrow p:Arr u8 n,start:i64) -> RxC
+  = let low=rx_number(p,c.at+1) in let after=c.at+1+rx_digits(p,c.at+1) in
+    let comma=str_byte(p,after)==44 in let high_at=after+1 in
+    let open=comma && str_byte(p,high_at)==125 in
+    let high=if !comma then low else if open then -1 else rx_number(p,high_at) in
+    let close=if !comma then after else if open then high_at else high_at+rx_digits(p,high_at) in
+    if low<0 || str_byte(p,close)!=125 || !open && (high<0 || high<low) then rx_fail(c,"invalid repetition count") else
+    let lazy=str_byte(p,close+1)==63 in let resume=close+(if lazy then 2 else 1) in
+    let size=rx_pc(c)-start in let template=rx_words(c.code,start*3,size*3) in
+    if size*(if open then low+1 else high)>50000 then rx_fail(c,"repetition makes the program too large") else
+    let kept=rx_words(c.code,0,start*3) in let c=c with { code=kept,at=resume,plain=false } in
+    let c=loop(i=0,out=c) while i<low next(i+1,rx_copy(out,template,start,0,0)) yield out in
+    if open then
+      ; e{m,}: m copies, then a starred copy.
+      let base=rx_pc(c) in let c=rx_copy(c,template,start,if lazy then 2 else 1,base+size+1) in rx_emit(c,4,base,0)
+    else
+      let end=rx_pc(c)+(high-low)*size in
+      loop(i=low,out=c) while i<high next(i+1,rx_copy(out,template,start,if lazy then 2 else 1,end)) yield out
+private fn rx_piece(move c:RxC,borrow p:Arr u8 n,depth:i64) -> RxC
+  = let start=rx_pc(c) in let c=rx_emit(c,4,start+1,0) in let c=rx_atom(c,p,depth) in
+    let q=rx_peek(c,p) in let end=rx_pc(c) in
+    let lazy=str_byte(p,c.at+1)==63 in let step=if lazy then 2 else 1 in
+    let c=if q==42 then let c=rx_patch(c,start,3,if lazy then end+1 else start+1,if lazy then start+1 else end+1) in rx_emit(rx_skip(c,step) with { plain=false },4,start,0) else
+      if q==43 then rx_emit(rx_skip(c,step) with { plain=false },3,if lazy then end+1 else start+1,if lazy then start+1 else end+1) else
+      if q==63 then rx_patch(rx_skip(c,step) with { plain=false },start,3,if lazy then end else start+1,if lazy then start+1 else end) else
+      if q==123 && rx_digits(p,c.at+1)>0 then rx_counted(c,p,start) else c in
+    let again=rx_peek(c,p) in
+    if (q==42 || q==43 || q==63 || q==123 && !c.plain) && (again==42 || again==43 || again==63) then rx_fail(c,"nothing to repeat") else c
+private fn rx_concat(move c:RxC,borrow p:Arr u8 n,depth:i64) -> RxC
+  = loop(out=c) while rx_peek(out,p)>=0 && rx_peek(out,p)!=124 && rx_peek(out,p)!=41 && rx_pc(out)<=100000 next(rx_piece(out,p,depth))
+      yield if rx_pc(out)>100000 then rx_fail(out,"pattern is too large") else out
+; Alternatives up to a ')' or the end. Each begins with a placeholder that
+; becomes a split when another alternative follows, and ends with a jump whose
+; target field chains to the previous one until the end is known.
+private type RxAlt = { c:RxC,start:i64,holes:i64 }
+private fn rx_alt_step(move s:RxAlt,borrow p:Arr u8 n,depth:i64) -> RxAlt
+  = let hole=rx_pc(s.c) in let c=rx_emit(s.c,4,s.holes,0) in
+    let other=rx_pc(c) in let c=rx_patch(c,s.start,3,s.start+1,other) in
+    let c=rx_emit(rx_skip(c,1) with { plain=false },4,other+1,0) in
+    RxAlt { c=rx_concat(c,p,depth),start=other,holes=hole }
+private fn rx_alt(move c:RxC,borrow p:Arr u8 n,depth:i64) -> RxC
+  = let start=rx_pc(c) in let c=rx_emit(c,4,start+1,0) in let c=rx_concat(c,p,depth) in
+    let done=loop(s=RxAlt { c=c,start=start,holes= -1 }) while rx_peek(s.c,p)==124 next(rx_alt_step(s,p,depth)) yield s in
+    let end=rx_pc(done.c) in
+    loop(hole=done.holes,out=done.c) while hole>=0 next(rx_word(out.code,hole*3+1),rx_patch(out,hole,4,end,0)) yield out
+private fn rx_flags(move c:RxC,borrow p:Arr u8 n) -> RxC
+  = if !(str_byte(p,0)==40 && str_byte(p,1)==63) then c else
+    let end=loop(i=2) while str_byte(p,i)==105 || str_byte(p,i)==109 || str_byte(p,i)==115 next(i+1) yield i in
+    if end==2 || str_byte(p,end)!=41 then c else
+    loop(i=2,out=c with { at=end+1,plain=false }) while i<end next(i+1,
+      let f=str_byte(p,i) in if f==105 then out with { icase=true } else if f==109 then out with { multi=true } else out with { dotall=true }) yield out
+
+
+; ---- Tables ---------------------------------------------------------------------
+
+; A deterministic table. A state is the instructions reached right after a
+; byte, with what that byte was (a word byte, a newline, another byte, or the
+; edge of the text), so word boundaries and line anchors are settled when the
+; next byte is known. That makes every match show one byte late: flag 8 on the
+; state after it. Flags: 2 a match when the text stops here (the end for the
+; forward table, the start for the reverse one), 4 dead (nothing can follow),
+; 8 a match stopped just before the last byte read. An entry of table is
+; (next state x width) x 16 + that state's flags, so a scan reads one word per
+; byte. starts holds the entry to begin with, by the byte next to the
+; starting point: 0 another byte, 1 a word byte, 2 a newline, 3 the edge.
+type RegexTable = { ok:bool,width:i64,table:Arr i32 _,starts:Arr i64 _ }
+private fn rx_no_table() -> RegexTable = RegexTable { ok=false,width=0,table=arr(i in 0..0) i32(0),starts=rx_no_code() }
+; Which neighbours the assertions of a program look at: 1 word bytes, 2 newlines.
+private fn rx_track(borrow code:Arr i64 n) -> i64
+  = loop(pc=0,track=0) while pc*3+2<n next(pc+1,let kind=rx_word(code,pc*3+1) in
+      if rx_word(code,pc*3)!=6 then track else if kind==3 || kind==4 then bit_or(track,1) else if kind>=5 then bit_or(track,2) else track) yield track
+private fn rx_context(track:i64,byte:i64) -> i64 = if bit_and(track,1)==1 && rx_is_word(byte) then 1 else if bit_and(track,2)==2 && byte==10 then 2 else 0
+private fn rx_start_context(track:i64,c:i64) -> i64 = if c==3 then 3 else if c==1 && bit_and(track,1)==1 then 1 else if c==2 && bit_and(track,2)==2 then 2 else 0
+; Does an assertion hold between a byte of context before and one of context after?
+private fn rx_holds(kind:i64,before:i64,after:i64) -> bool
+  = if kind==1 then before==3 else if kind==2 then after==3 else
+    if kind==3 then (before==1)!=(after==1) else if kind==4 then (before==1)==(after==1) else
+    if kind==5 then before>=2 else after>=2
+private fn rx_member(borrow code:Arr i64 n,borrow sets:Arr u8 m,pc:i64,byte:i64) -> bool
+  = let op=rx_word(code,pc*3) in let a=rx_word(code,pc*3+1) in
+    if op==1 then byte==a else if op!=2 then false else
+    let at=a*32+byte/8 in byte>=0 && at>=0 && at<m && (check at>=0 && at<m in bit_and(shift_right(i64(sets[at]),byte%8),1)==1)
+; Byte classes: bytes in one class behave alike in every instruction.
+private type RxClasses = { classes:Arr u8 _,count:i64 }
+private fn rx_split_one(move k:RxClasses,borrow code:Arr i64 n,borrow sets:Arr u8 m,pc:i64,c:i64) -> RxClasses
+  = let inside=loop(b=0,any=false) while !any && b<256 next(b+1,str_byte(k.classes,b)==c && rx_member(code,sets,pc,b)) yield any in
+    let outside=loop(b=0,any=false) while !any && b<256 next(b+1,str_byte(k.classes,b)==c && !rx_member(code,sets,pc,b)) yield any in
+    if !inside || !outside || k.count>=255 then k else
+    let fresh=k.count in RxClasses { classes=arr(b in 0..256) u8(if str_byte(k.classes,b)==c && rx_member(code,sets,pc,b) then fresh else str_byte(k.classes,b)),count=fresh+1 }
+private fn rx_split_by(move k:RxClasses,borrow code:Arr i64 n,borrow sets:Arr u8 m,pc:i64) -> RxClasses
+  = let op=rx_word(code,pc*3) in if op!=1 && op!=2 then k else
+    let original=k.count in loop(c=0,out=k) while c<original next(c+1,rx_split_one(out,code,sets,pc,c)) yield out
+private fn rx_classes(borrow code:Arr i64 n,borrow sets:Arr u8 m) -> RxClasses
+  = loop(pc=0,k=RxClasses { classes=arr(i in 0..256) u8(0),count=1 }) while pc*3+2<n next(pc+1,rx_split_by(k,code,sets,pc)) yield k
+private fn rx_in_kind(kind:i64,b:i64) -> bool = if kind==1 then rx_is_word(b) else b==10
+private fn rx_split_kind(move k:RxClasses,kind:i64,c:i64) -> RxClasses
+  = let inside=loop(b=0,any=false) while !any && b<256 next(b+1,str_byte(k.classes,b)==c && rx_in_kind(kind,b)) yield any in
+    let outside=loop(b=0,any=false) while !any && b<256 next(b+1,str_byte(k.classes,b)==c && !rx_in_kind(kind,b)) yield any in
+    if !inside || !outside || k.count>=255 then k else
+    let fresh=k.count in RxClasses { classes=arr(b in 0..256) u8(if str_byte(k.classes,b)==c && rx_in_kind(kind,b) then fresh else str_byte(k.classes,b)),count=fresh+1 }
+private fn rx_split_kinds(move k:RxClasses,kind:i64) -> RxClasses = let original=k.count in loop(c=0,out=k) while c<original next(c+1,rx_split_kind(out,kind,c)) yield out
+; Word bytes and newlines get classes of their own when assertions look at them.
+private fn rx_split_context(move k:RxClasses,track:i64) -> RxClasses
+  = let k=if bit_and(track,1)==1 then rx_split_kinds(k,1) else k in if bit_and(track,2)==2 then rx_split_kinds(k,2) else k
+private fn rx_class_byte(borrow classes:Arr u8 n,c:i64) -> i64 = loop(b=0) while b<256 && str_byte(classes,b)!=c next(b+1) yield b
+private fn rx_key(borrow list:Arr i64 n,flag:i64) -> Arr u8 _
+  = check n>=0 in arr(i in 0..n*3+1) if i==0 then u8(flag) else let pc=rx_word(list,(i-1)/3) in u8(bit_and(shift_right(pc,((i-1)%3)*8),255))
+private fn rx_mark_set(move mark:Arr i64 n,pc:i64,stamp:i64) -> Arr i64 _ = if pc<0 || pc>=n then mark else check pc>=0 && pc<n in set(mark,pc,stamp)
+private fn rx_row(move table:Arr i32 n,width:i64) -> Arr i32 _ = loop(i=0,out=table) while i<width next(i+1,push(out,i32(-1))) yield out
+private fn rx_cell(move table:Arr i32 n,index:i64,value:i64) -> Arr i32 _ = if index<0 || index>=n then table else check index>=0 && index<n in set(table,index,i32(value))
+private fn rx_lists_at(borrow lists:Arr Arr i64 _ n,index:i64) -> Arr i64 _ = if index<0 || index>=n then arr(i in 0..0) 0 else check index>=0 && index<n in lists[index]
+
+; Forward closure: the byte and set instructions reached from pc without
+; consuming a byte, in priority order, appended to list. Assertions are
+; settled by the contexts on either side. Reaching the match sets cut, and
+; nothing of lower priority is added after that.
+private type RxClose = { list:Arr i64 _,mark:Arr i64 _,stack:Arr i64 _,depth:i64,cut:bool }
+private fn rx_close_push(move k:RxClose,pc:i64) -> RxClose
+  = let at=k.depth in let size=len(k.stack) in
+    if at<size then check at>=0 && at<size in k with { stack=set(k.stack,at,pc),depth=at+1 } else k with { stack=push(k.stack,pc),depth=at+1 }
+private fn rx_close_step(move k:RxClose,borrow code:Arr i64 n,stamp:i64,before:i64,after:i64) -> RxClose
+  = let pc=rx_word(k.stack,k.depth-1) in let k=k with { depth=k.depth-1 } in
+    if pc<0 || pc>=len(k.mark) || rx_word(k.mark,pc)==stamp then k else
+    let k=k with { mark=rx_mark_set(k.mark,pc,stamp) } in
+    let op=rx_word(code,pc*3) in let a=rx_word(code,pc*3+1) in let b=rx_word(code,pc*3+2) in
+    if op==0 then k with { depth=0,cut=true } else
+    if op==1 || op==2 then k with { list=push(k.list,pc) } else
+    if op==3 then rx_close_push(rx_close_push(k,b),a) else
+    if op==4 then rx_close_push(k,a) else if op==5 then rx_close_push(k,pc+1) else
+    if rx_holds(a,before,after) then rx_close_push(k,pc+1) else k
+private fn rx_close(move k:RxClose,borrow code:Arr i64 n,pc:i64,stamp:i64,before:i64,after:i64) -> RxClose
+  = if k.cut then k else loop(state=rx_close_push(k with { depth=0 },pc)) while state.depth>0 next(rx_close_step(state,code,stamp,before,after)) yield state
+
+; passed holds, per state, the context of the last byte (0 to 3), plus 4 in the
+; forward table once a match was seen (no new attempt starts after that).
+private type RxBuild = { ok:bool,map:BytesMap,table:Arr i32 _,flags:Arr u8 _,lists:Arr Arr i64 _ _,passed:Arr i64 _,mark:Arr i64 _,stack:Arr i64 _,stamp:i64,id:i64,work:i64,starts:Arr i64 _ }
+private fn rx_build_start(size:i64) -> RxBuild
+  = RxBuild { ok=true,map=bytesmap_empty(1,2),table=arr(i in 0..0) i32(0),flags="",lists=arr(i in 0..0) arr(j in 0..0) 0,passed=arr(i in 0..0) 0,
+      mark=rx_filled(size,0),stack=arr(i in 0..16) 0,stamp=0,id=0,work=0,starts=arr(i in 0..0) 0 }
+; What a forward state's seeds lead to when the next byte has context after:
+; the seeds in order, then a new attempt from the start of the program unless
+; a match was seen or the pattern can only match at the start of the text.
+private fn rx_fwd_close(move mark:Arr i64 a,move stack:Arr i64 s,stamp:i64,borrow re:Regex,borrow seeds:Arr i64 n,info:i64,after:i64) -> RxClose
+  = let before=bit_and(info,3) in
+    let k=loop(i=0,k=RxClose { list=arr(j in 0..0) 0,mark=mark,stack=stack,depth=0,cut=false }) while i<n && !k.cut next(i+1,rx_close(k,re.code,rx_word(seeds,i),stamp,before,after)) yield k in
+    if k.cut || info>=4 || re.anchored && before!=3 then k else rx_close(k,re.code,0,stamp,before,after)
+; The number of the state with these seeds, adding it when new; in b.id.
+private fn rx_fwd_state(move b:RxBuild,borrow seeds:Arr i64 n,info:i64,hit:bool,borrow re:Regex,width:i64) -> RxBuild
+  = let key=rx_key(seeds,info+(if hit then 16 else 0)) in let known=bytesmap_get(b.map,key) in
+    if known.present then b with { id=byte_read_le(known.value,0,4) } else
+    let id=len(b.lists) in if id>=2048 then b with { ok=false,id=0 } else
+    let stamp=b.stamp+1 in
+    let k=rx_fwd_close(b.mark,b.stack,stamp,re,seeds,info,3) in
+    let dead=n==0 && (info>=4 || re.anchored && bit_and(info,3)!=3) in
+    b with { map=bytesmap_put(b.map,key,arr(i in 0..4) u8(bit_and(shift_right(id,i*8),255))),table=rx_row(b.table,width),
+      flags=push(b.flags,u8((if hit then 8 else 0)+(if k.cut then 2 else 0)+(if dead then 4 else 0))),
+      lists=push(b.lists,seeds),passed=push(b.passed,info),mark=k.mark,stack=k.stack,stamp=stamp,id=id }
+private fn rx_fwd_cell(move b:RxBuild,borrow re:Regex,state:i64,class:i64,byte:i64,width:i64,track:i64) -> RxBuild
+  = let seeds=rx_lists_at(b.lists,state) in let info=rx_word(b.passed,state) in let stamp=b.stamp+1 in
+    let after=rx_context(track,byte) in
+    let k=rx_fwd_close(b.mark,b.stack,stamp,re,seeds,info,after) in
+    let size=len(k.list) in let hit=k.cut in
+    let stepped=loop(i=0,out=arr(j in 0..0) 0) while i<size next(i+1,let pc=rx_word(k.list,i) in if rx_member(re.code,re.sets,pc,byte) then push(out,pc+1) else out) yield out in
+    let b=rx_fwd_state(b with { mark=k.mark,stack=k.stack,stamp=stamp,work=b.work+len(seeds)+size+4 },stepped,after+(if info>=4 || hit then 4 else 0),hit,re,width) in
+    b with { table=rx_cell(b.table,state*width+class,b.id) }
+private fn rx_fwd_rows(move b:RxBuild,borrow re:Regex,borrow classes:Arr u8 n,width:i64,track:i64) -> RxBuild
+  = loop(state=0,out=b) while out.ok && state<len(out.lists) && out.work<20000000 next(state+1,
+      loop(c=0,row=out) while row.ok && c<width next(c+1,rx_fwd_cell(row,re,state,c,rx_class_byte(classes,c),width,track)) yield row)
+      yield if out.work>=20000000 then out with { ok=false } else out
+private fn rx_fwd_begin(move b:RxBuild,borrow re:Regex,context:i64,width:i64) -> RxBuild
+  = let b=rx_fwd_state(b,arr(j in 0..0) 0,context,false,re,width) in b with { starts=push(b.starts,b.id) }
+private fn rx_forward(borrow re:Regex,borrow classes:Arr u8 n,width:i64,track:i64) -> RegexTable
+  = let begun=loop(c=0,b=rx_build_start(len(re.code)/3)) while c<4 next(c+1,rx_fwd_begin(b,re,rx_start_context(track,c),width)) yield b in
+    let done=rx_fwd_rows(begun,re,classes,width,track) in
+    if !done.ok then rx_no_table() else rx_pack(done.table,done.flags,width,done.starts)
+
+private fn rx_entry(borrow flags:Arr u8 n,state:i64,width:i64) -> i64 = state*width*16+(if state<0 || state>=n then 4 else str_byte(flags,state))
+private fn rx_pack(borrow table:Arr i32 n,borrow flags:Arr u8 m,width:i64,borrow starts:Arr i64 s) -> RegexTable
+  = RegexTable { ok=true,width=width,table=arr(i in 0..n) i32(rx_entry(flags,i64(table[i]),width)),starts=arr(i in 0..s) rx_entry(flags,starts[i],width) }
+
+; Reverse closure: every instruction from which one of the seeds is reached
+; without consuming a byte. edges lists, for each instruction, the
+; instructions that lead to it that way (from..until in targets).
+private type RxEdges = { from:Arr i64 _,targets:Arr i64 _ }
+private fn rx_edge_count(move counts:Arr i64 n,to:i64) -> Arr i64 _ = if to<0 || to>=n then counts else check to>=0 && to<n in set(counts,to,counts[to]+1)
+private fn rx_edges(borrow code:Arr i64 n) -> RxEdges
+  = let size=n/3 in
+    let counts=loop(pc=0,out=rx_filled(size+1,0)) while pc<size next(pc+1,
+      let op=rx_word(code,pc*3) in let a=rx_word(code,pc*3+1) in let b=rx_word(code,pc*3+2) in
+      if op==3 then rx_edge_count(rx_edge_count(out,a),b) else if op==4 then rx_edge_count(out,a) else if op==5 || op==6 then rx_edge_count(out,pc+1) else out) yield out in
+    let from=loop(pc=0,total=0,out=rx_filled(size+2,0)) while pc<=size next(pc+1,total+rx_word(counts,pc),rx_mark_set(out,pc,total)) yield rx_mark_set(out,size+1,total) in
+    let filled=loop(pc=0,cursor=from,out=rx_filled(rx_word(from,size+1),0)) while pc<size next(pc+1,
+      (let op=rx_word(code,pc*3) in let a=rx_word(code,pc*3+1) in let b=rx_word(code,pc*3+2) in
+        if op==3 then rx_edge_count(rx_edge_count(cursor,a),b) else if op==4 then rx_edge_count(cursor,a) else if op==5 || op==6 then rx_edge_count(cursor,pc+1) else cursor),
+      let op=rx_word(code,pc*3) in let a=rx_word(code,pc*3+1) in let b=rx_word(code,pc*3+2) in
+        if op==3 then (let once=rx_mark_set(out,rx_word(cursor,a),pc) in rx_mark_set(once,rx_word(cursor,b)+(if a==b then 1 else 0),pc)) else
+        if op==4 then rx_mark_set(out,rx_word(cursor,a),pc) else if op==5 || op==6 then rx_mark_set(out,rx_word(cursor,pc+1),pc) else out) yield out in
+    RxEdges { from=from,targets=filled }
+private type RxBack = { mark:Arr i64 _,stack:Arr i64 _,depth:i64 }
+private fn rx_back_push(move k:RxBack,pc:i64,stamp:i64) -> RxBack
+  = if pc<0 || pc>=len(k.mark) || rx_word(k.mark,pc)==stamp then k else
+    let at=k.depth in let size=len(k.stack) in let marked=rx_mark_set(k.mark,pc,stamp) in
+    if at<size then check at>=0 && at<size in RxBack { mark=marked,stack=set(k.stack,at,pc),depth=at+1 } else RxBack { mark=marked,stack=push(k.stack,pc),depth=at+1 }
+private fn rx_back_step(move k:RxBack,borrow code:Arr i64 n,borrow edges:RxEdges,stamp:i64,before:i64,after:i64) -> RxBack
+  = let pc=rx_word(k.stack,k.depth-1) in let k=k with { depth=k.depth-1 } in
+    let first=rx_word(edges.from,pc) in let until=rx_word(edges.from,pc+1) in
+    loop(i=first,out=k) while i<until next(i+1,
+      let source=rx_word(edges.targets,i) in let op=rx_word(code,source*3) in let kind=rx_word(code,source*3+1) in
+      if op==6 && !rx_holds(kind,before,after) then out else rx_back_push(out,source,stamp)) yield out
+; Marks everything that leads to the seeds at a place with these contexts.
+private fn rx_rev_close(move mark:Arr i64 a,move stack:Arr i64 s,stamp:i64,borrow seeds:Arr i64 n,borrow code:Arr i64 m,borrow edges:RxEdges,before:i64,after:i64) -> RxBack
+  = let seeded=loop(i=0,k=RxBack { mark=mark,stack=stack,depth=0 }) while i<n next(i+1,rx_back_push(k,rx_word(seeds,i),stamp)) yield k in
+    loop(state=seeded) while state.depth>0 next(rx_back_step(state,code,edges,stamp,before,after)) yield state
+; The byte and set instructions whose next instruction is marked.
+private fn rx_back_threads(borrow mark:Arr i64 n,borrow code:Arr i64 m,stamp:i64) -> Arr i64 _
+  = loop(pc=0,out=arr(j in 0..0) 0) while pc+1<n next(pc+1,
+      let op=rx_word(code,pc*3) in if (op==1 || op==2) && rx_word(mark,pc+1)==stamp then push(out,pc) else out) yield out
+; A reverse state: the instructions that matched the byte just read going
+; backward (or the match instruction, to begin with), and that byte's context.
+private fn rx_rev_state(move b:RxBuild,borrow seeds:Arr i64 n,context:i64,hit:bool,borrow code:Arr i64 m,borrow edges:RxEdges,width:i64) -> RxBuild
+  = let key=rx_key(seeds,context+(if hit then 16 else 0)) in let known=bytesmap_get(b.map,key) in
+    if known.present then b with { id=byte_read_le(known.value,0,4) } else
+    let id=len(b.lists) in if id>=2048 then b with { ok=false,id=0 } else
+    let stamp=b.stamp+1 in
+    let k=rx_rev_close(b.mark,b.stack,stamp,seeds,code,edges,3,context) in
+    let first=rx_word(k.mark,0)==stamp in
+    b with { map=bytesmap_put(b.map,key,arr(i in 0..4) u8(bit_and(shift_right(id,i*8),255))),table=rx_row(b.table,width),
+      flags=push(b.flags,u8((if hit then 8 else 0)+(if first then 2 else 0)+(if n==0 then 4 else 0))),
+      lists=push(b.lists,seeds),passed=push(b.passed,context),mark=k.mark,stack=k.stack,stamp=stamp,id=id }
+private fn rx_rev_cell(move b:RxBuild,borrow re:Regex,borrow edges:RxEdges,state:i64,class:i64,byte:i64,width:i64,track:i64) -> RxBuild
+  = let seeds=rx_lists_at(b.lists,state) in let after=rx_word(b.passed,state) in let before=rx_context(track,byte) in let stamp=b.stamp+1 in
+    let k=rx_rev_close(b.mark,b.stack,stamp,seeds,re.code,edges,before,after) in
+    ; A match can start here when the first instruction leads to the seeds.
+    let hit=rx_word(k.mark,0)==stamp in
+    let threads=rx_back_threads(k.mark,re.code,stamp) in let size=len(threads) in
+    let stepped=loop(i=0,out=arr(j in 0..0) 0) while i<size next(i+1,let pc=rx_word(threads,i) in if rx_member(re.code,re.sets,pc,byte) then push(out,pc) else out) yield out in
+    let b=rx_rev_state(b with { mark=k.mark,stack=k.stack,stamp=stamp,work=b.work+len(seeds)+size+len(re.code)/3 },stepped,before,hit,re.code,edges,width) in
+    b with { table=rx_cell(b.table,state*width+class,b.id) }
+private fn rx_rev_begin(move b:RxBuild,borrow re:Regex,borrow edges:RxEdges,context:i64,width:i64) -> RxBuild
+  = let b=rx_rev_state(b,arr(i in 0..1) len(re.code)/3-1,context,false,re.code,edges,width) in b with { starts=push(b.starts,b.id) }
+private fn rx_reverse(borrow re:Regex,borrow classes:Arr u8 n,width:i64,track:i64) -> RegexTable
+  = let edges=rx_edges(re.code) in
+    let begun=loop(c=0,b=rx_build_start(len(re.code)/3)) while c<4 next(c+1,rx_rev_begin(b,re,edges,rx_start_context(track,c),width)) yield b in
+    let done=loop(state=0,out=begun) while out.ok && state<len(out.lists) && out.work<20000000 next(state+1,
+      loop(c=0,row=out) while row.ok && c<width next(c+1,rx_rev_cell(row,re,edges,state,c,rx_class_byte(classes,c),width,track)) yield row) yield out in
+    if !done.ok || done.work>=20000000 then rx_no_table() else rx_pack(done.table,done.flags,width,done.starts)
+
+; ---- Table scans ----------------------------------------------------------------
+
+; One step: the entry after the byte at position at.
+private fn rx_step(borrow table:Arr i32 t,borrow classes:Arr u8 c,borrow text:Arr u8 n,entry:i64,at:i64) -> i64
+  = let byte=if at>=0 && at<n then i64(text[at]) else 0 in
+    let class=if byte>=0 && byte<c then i64(classes[byte]) else 0 in
+    let index=shift_right(entry,4)+class in if index>=0 && index<t then i64(table[index]) else 4
+private fn rx_beside(borrow text:Arr u8 n,at:i64) -> i64
+  = if at<0 || at>=n then 3 else let byte=str_byte(text,at) in if rx_is_word(byte) then 1 else if byte==10 then 2 else 0
+private type RxAhead = { at:i64,entry:i64,last:i64 }
+; Where the leftmost match at or after from ends, or -1.
+private fn rx_scan_forward(borrow re:Regex,borrow text:Arr u8 n,from:i64) -> i64
+  = let start=rx_word(re.forward.starts,rx_beside(text,from-1)) in
+    ; Up to the first match or dead state.
+    let first=loop(at=from,entry=start) while at<n && bit_and(entry,12)==0 next(at+1,rx_step(re.forward.table,re.classes,text,entry,at)) yield RxAhead { at=at,entry=entry,last= -1 } in
+    ; Then on to the end of that match: threads of higher priority may extend it.
+    let rest=loop(at=first.at,entry=first.entry,last= -1) while at<n && bit_and(entry,4)==0
+      next(at+1,rx_step(re.forward.table,re.classes,text,entry,at),if bit_and(entry,8)==8 then at-1 else last) yield RxAhead { at=at,entry=entry,last=last } in
+    if rest.at>=n && bit_and(rest.entry,2)==2 then n else if bit_and(rest.entry,8)==8 then rest.at-1 else rest.last
+; The smallest start, not before low, of a match that ends at end, or -1.
+private fn rx_scan_backward(borrow re:Regex,borrow text:Arr u8 n,end:i64,low:i64) -> i64
+  = let start=rx_word(re.reverse.starts,rx_beside(text,end)) in
+    let done=loop(at=end,entry=start,best= -1) while at>low && bit_and(entry,4)==0
+      next(at-1,rx_step(re.reverse.table,re.classes,text,entry,at-1),if bit_and(entry,8)==8 then at+1 else best) yield RxAhead { at=at,entry=entry,last=best } in
+    if done.at==0 && bit_and(done.entry,2)==2 then 0 else
+    if done.at==low && low>0 && bit_and(done.entry,4)==0 && bit_and(rx_step(re.reverse.table,re.classes,text,done.entry,low-1),8)==8 then low else
+    if bit_and(done.entry,8)==8 then done.at+1 else done.last
+
+; ---- Compile --------------------------------------------------------------------
+
+private fn rx_no_code() -> Arr i64 _ = arr(i in 0..0) 0
+private fn rx_failed(message:Arr u8 n,at:i64) -> Regex
+  = Regex { ok=false,error=message,position=at,groups=0,code=rx_no_code(),sets="",literal="",is_literal=false,anchored=false,prefix="",classes="",forward=rx_no_table(),reverse=rx_no_table() }
+; Does every match have to begin at the start of the text?
+private fn rx_anchored(borrow code:Arr i64 n) -> bool
+  = loop(pc=0,steps=0,found=false,done=false) while !done && steps<64
+      next(let op=rx_word(code,pc*3) in if op==4 then rx_word(code,pc*3+1) else pc+1,steps+1,
+        rx_word(code,pc*3)==6 && rx_word(code,pc*3+1)==1,
+        let op=rx_word(code,pc*3) in op!=4 && op!=5) yield found
+private fn rx_literal_of(borrow code:Arr i64 n) -> Arr u8 _
+  = loop(pc=0,out="") while pc*3+2<n next(pc+1,if rx_word(code,pc*3)==1 then concat(out,arr(i in 0..1) u8(rx_word(code,pc*3+1))) else out) yield out
+; The bytes every match begins with: the byte instructions run before anything
+; else can happen.
+private fn rx_prefix_of(borrow code:Arr i64 n) -> Arr u8 _
+  = loop(pc=0,steps=0,out="",open=true) while open && steps<64 && pc*3+2<n
+      next(let op=rx_word(code,pc*3) in if op==4 then rx_word(code,pc*3+1) else pc+1,steps+1,
+        if rx_word(code,pc*3)==1 then concat(out,arr(i in 0..1) u8(rx_word(code,pc*3+1))) else out,
+        let op=rx_word(code,pc*3) in op==1 || op==4 || op==5) yield out
+; Compiles a pattern. ok is false, with error and its position in the
+; pattern, when the pattern is not valid.
+fn regex_compile(pattern:Arr u8 n) -> Regex
+  = if n>65536 then rx_failed("pattern exceeds 65,536 bytes",0) else
+    let start=RxC { code=rx_no_code(),sets="",at=0,groups=1,error="",icase=false,multi=false,dotall=false,plain=true } in
+    let c=rx_emit(rx_flags(start,pattern),5,0,0) in let c=rx_alt(c,pattern,0) in
+    let c=if len(c.error)==0 && c.at<n then rx_fail(c,if str_byte(pattern,c.at)==41 then "unmatched )" else "unexpected character") else c in
+    if len(c.error)>0 then rx_failed(c.error,c.at) else
+    let c=rx_emit(rx_emit(c,5,1,0),0,0,0) in
+    let base=Regex { ok=true,error="",position=0,groups=c.groups,code=c.code,sets=c.sets,
+      literal=if c.plain then rx_literal_of(c.code) else "",is_literal=c.plain,anchored=rx_anchored(c.code),prefix=if c.plain then "" else rx_prefix_of(c.code),classes="",forward=rx_no_table(),reverse=rx_no_table() } in
+    if c.plain || len(c.code)>9000 then base else
+    let track=rx_track(c.code) in
+    let k=rx_split_context(rx_classes(c.code,c.sets),track) in let forward=rx_forward(base,k.classes,k.count,track) in
+    if !forward.ok then base else let reverse=rx_reverse(base,k.classes,k.count,track) in
+    if !reverse.ok then base else base with { classes=k.classes,forward=forward,reverse=reverse }
+
+; ---- Matcher --------------------------------------------------------------------
+
+; Thread lists: instruction numbers in priority order, and for each thread its
+; capture slots. stack holds (kind, a, b) triples while following jumps, splits
+; and saves: kind 0 visit instruction a, kind 1 restore slot a to b.
+private type RxList = { count:i64,pcs:Arr i64 _,caps:Arr i64 _ }
+private type RxRun = { now:RxList,later:RxList,mark:Arr i64 _,stamp:i64,stack:Arr i64 _,depth:i64,cap:Arr i64 _,best:Arr i64 _,found:bool }
+private fn rx_is_word(byte:i64) -> bool = byte>=48 && byte<=57 || byte>=65 && byte<=90 || byte>=97 && byte<=122 || byte==95
+private fn rx_assert(kind:i64,borrow text:Arr u8 n,at:i64) -> bool
+  = if kind==1 then at==0 else if kind==2 then at==n else
+    if kind==5 then at==0 || str_byte(text,at-1)==10 else if kind==6 then at==n || str_byte(text,at)==10 else
+    let boundary=rx_is_word(str_byte(text,at-1))!=rx_is_word(str_byte(text,at)) in if kind==3 then boundary else !boundary
+private fn rx_stack_push(move r:RxRun,kind:i64,a:i64,b:i64) -> RxRun
+  = let at=r.depth*3 in let size=len(r.stack) in
+    if at+2<size then check at>=0 && at+2<size in r with { stack=set(set(set(r.stack,at,kind),at+1,a),at+2,b),depth=r.depth+1 }
+    else r with { stack=push(push(push(r.stack,kind),a),b),depth=r.depth+1 }
+private fn rx_slot_set(move cap:Arr i64 n,slot:i64,value:i64) -> Arr i64 _
+  = if slot<0 || slot>=n then cap else check slot>=0 && slot<n in set(cap,slot,value)
+; Appends the thread at pc with the working captures to r.later.
+private fn rx_thread(move r:RxRun,pc:i64,slots:i64) -> RxRun
+  = let index=r.later.count in let size=len(r.later.pcs) in if index<0 || index>=size then r else
+    check index>=0 && index<size in
+    let pcs=set(r.later.pcs,index,pc) in
+    let caps=loop(k=0,out=r.later.caps) while k<slots next(k+1,rx_slot_set(out,index*slots+k,rx_word(r.cap,k))) yield out in
+    r with { later=RxList { count=index+1,pcs=pcs,caps=caps } }
+private fn rx_follow_step(move r:RxRun,borrow re:Regex,borrow text:Arr u8 n,at:i64,slots:i64) -> RxRun
+  = let top=(r.depth-1)*3 in let kind=rx_word(r.stack,top) in let a=rx_word(r.stack,top+1) in let b=rx_word(r.stack,top+2) in
+    let r=r with { depth=r.depth-1 } in
+    if kind==1 then r with { cap=rx_slot_set(r.cap,a,b) } else
+    let size=len(r.mark) in if a<0 || a>=size || rx_word(r.mark,a)==r.stamp then r else
+    check a>=0 && a<size in let r=r with { mark=set(r.mark,a,r.stamp) } in
+    let op=rx_word(re.code,a*3) in let x=rx_word(re.code,a*3+1) in let y=rx_word(re.code,a*3+2) in
+    if op==4 then rx_stack_push(r,0,x,0) else
+    if op==3 then rx_stack_push(rx_stack_push(r,0,y,0),0,x,0) else
+    if op==5 then
+      if x>=slots then rx_stack_push(r,0,a+1,0) else
+      let old=rx_word(r.cap,x) in let r=rx_stack_push(r,1,x,old) in rx_stack_push(r with { cap=rx_slot_set(r.cap,x,at) },0,a+1,0) else
+    if op==6 then if rx_assert(x,text,at) then rx_stack_push(r,0,a+1,0) else r else
+    rx_thread(r,a,slots)
+; Adds to r.later every thread reachable from pc at text position at.
+private fn rx_follow(move r:RxRun,borrow re:Regex,borrow text:Arr u8 n,pc:i64,at:i64,slots:i64) -> RxRun
+  = loop(state=rx_stack_push(r with { depth=0 },0,pc,0)) while state.depth>0 next(rx_follow_step(state,re,text,at,slots)) yield state
+private fn rx_load_cap(move r:RxRun,index:i64,slots:i64) -> RxRun
+  = r with { cap=loop(k=0,out=r.cap) while k<slots next(k+1,rx_slot_set(out,k,rx_word(r.now.caps,index*slots+k))) yield out }
+private type RxStep = { r:RxRun,i:i64 }
+; One thread of r.now against the byte at position at (-1 at the end).
+private fn rx_step_thread(move s:RxStep,borrow re:Regex,borrow text:Arr u8 n,at:i64,byte:i64,slots:i64) -> RxStep
+  = let pc=rx_word(s.r.now.pcs,s.i) in let op=rx_word(re.code,pc*3) in let a=rx_word(re.code,pc*3+1) in
+    if op==0 then
+      ; The first thread to reach the match wins; those after it are dropped.
+      let r=rx_load_cap(s.r,s.i,slots) in RxStep { r=r with { best=r.cap,found=true },i=r.now.count }
+    else
+      let hit=if byte<0 then false else if op==1 then a==byte else
+        let where=a*32+byte/8 in let size=len(re.sets) in where>=0 && where<size && (check where>=0 && where<size in bit_and(shift_right(i64(re.sets[where]),byte%8),1)==1) in
+      if !hit then RxStep { r=s.r,i=s.i+1 } else
+        RxStep { r=rx_follow(rx_load_cap(s.r,s.i,slots),re,text,pc+1,at+1,slots),i=s.i+1 }
+private fn rx_swap(move r:RxRun) -> RxRun
+  = RxRun { now=r.later,later=r.now with { count=0 },mark=r.mark,stamp=r.stamp,stack=r.stack,depth=0,cap=r.cap,best=r.best,found=r.found }
+private type RxScan = { r:RxRun,at:i64,done:bool }
+private fn rx_scan_step(move s:RxScan,borrow re:Regex,borrow text:Arr u8 n,from:i64,slots:i64) -> RxScan
+  = let at=s.at in
+    ; A new thread starts here unless a match was found or the pattern is anchored.
+    let seeded=if s.r.found || at>from && re.anchored then s.r else
+      let fresh=s.r with { later=s.r.now,now=s.r.later,cap=loop(k=0,out=s.r.cap) while k<slots next(k+1,rx_slot_set(out,k,-1)) yield out } in
+      let added=rx_follow(fresh,re,text,0,at,slots) in added with { now=added.later,later=added.now } in
+    ; The list for this position was marked with the current stamp, so the new
+    ; thread skipped what was already there; the next list gets a new stamp.
+    let seeded=seeded with { stamp=seeded.stamp+1 } in
+    if seeded.now.count==0 then RxScan { r=seeded,at=at+1,done=seeded.found || re.anchored || at>=n } else
+    let byte=if at<n then str_byte(text,at) else -1 in
+    let stepped=loop(t=RxStep { r=seeded,i=0 }) while t.i<t.r.now.count next(rx_step_thread(t,re,text,at,byte,slots)) yield t.r in
+    RxScan { r=rx_swap(stepped),at=at+1,done=at>=n }
+; The capture slots of the leftmost match at or after from, or an empty array.
+private fn rx_run(borrow re:Regex,borrow text:Arr u8 n,from:i64,slots:i64) -> Arr i64 _
+  = let size=len(re.code)/3 in
+    let empty=RxList { count=0,pcs=rx_filled(size,0),caps=rx_filled(size*slots,-1) } in
+    let start=RxRun { now=empty,later=RxList { count=0,pcs=rx_filled(size,0),caps=rx_filled(size*slots,-1) },mark=rx_filled(size,0),stamp=1,
+      stack=arr(i in 0..48) 0,depth=0,cap=rx_filled(slots,-1),best=arr(i in 0..0) 0,found=false } in
+    let done=loop(s=RxScan { r=start,at=from,done=false }) while !s.done next(rx_scan_step(s,re,text,from,slots)) yield s in
+    done.r.best
+
+; ---- Groups of a known match -----------------------------------------------------
+
+; Follows the program from the start of a match the tables found, trying the
+; alternatives in priority order and never an (instruction, position) pair
+; twice. stack holds (kind, a, b): kind 0 try instruction a at position b,
+; kind 1 put b back in slot a. state: 0 following, 1 this try failed,
+; 2 matched, 3 the try left the window of positions seen has room for.
+private type RxTry = { stack:Arr i64 _,depth:i64,seen:Arr i64 _,cap:Arr i64 _,pc:i64,at:i64,state:i64 }
+private fn rx_try_push(move t:RxTry,kind:i64,a:i64,b:i64) -> RxTry
+  = let top=t.depth*3 in let size=len(t.stack) in
+    if top>=0 && top+2<size then t with { stack=set(set(set(t.stack,top,kind),top+1,a),top+2,b),depth=t.depth+1 }
+    else t with { stack=push(push(push(t.stack,kind),a),b),depth=t.depth+1 }
+private fn rx_try_step(move t:RxTry,borrow re:Regex,borrow text:Arr u8 n,start:i64,window:i64,slots:i64) -> RxTry
+  = let pc=t.pc in let at=t.at in let offset=at-start in
+    if offset>window then t with { state=3 } else
+    let bit=pc*(window+1)+offset in let word=shift_right(bit,6) in let mask=shift_left(1,bit_and(bit,63)) in
+    let old=rx_word(t.seen,word) in
+    if bit_and(old,mask)!=0 then t with { state=1 } else
+    let t=t with { seen=rx_slot_set(t.seen,word,bit_or(old,mask)) } in
+    let op=rx_word(re.code,pc*3) in let a=rx_word(re.code,pc*3+1) in let b=rx_word(re.code,pc*3+2) in
+    if op==0 then t with { state=2 } else
+    if op==1 || op==2 then (if at<n && rx_member(re.code,re.sets,pc,str_byte(text,at)) then t with { pc=pc+1,at=at+1 } else t with { state=1 }) else
+    if op==3 then rx_try_push(t with { pc=a },0,b,at) else
+    if op==4 then t with { pc=a } else
+    if op==5 then (if a>=slots then t with { pc=pc+1 } else let was=rx_word(t.cap,a) in rx_try_push(t with { cap=rx_slot_set(t.cap,a,at),pc=pc+1 },1,a,was)) else
+    if rx_assert(a,text,at) then t with { pc=pc+1 } else t with { state=1 }
+private fn rx_try_pop(move t:RxTry) -> RxTry
+  = let top=(t.depth-1)*3 in let kind=rx_word(t.stack,top) in let a=rx_word(t.stack,top+1) in let b=rx_word(t.stack,top+2) in
+    if kind==1 then t with { depth=t.depth-1,cap=rx_slot_set(t.cap,a,b) } else t with { depth=t.depth-1,pc=a,at=b,state=0 }
+; The capture slots of the match that starts at start and ends at end, or an
+; empty array when the try needed more room than the match plus 64 bytes.
+private fn rx_try(borrow re:Regex,borrow text:Arr u8 n,start:i64,end:i64,slots:i64) -> Arr i64 _
+  = let size=len(re.code)/3 in let window=if n-start<end-start+64 then n-start else end-start+64 in
+    if window<0 || size*(window+1)>4194304 then rx_no_code() else
+    let begin=RxTry { stack=arr(i in 0..48) 0,depth=0,seen=rx_filled((size*(window+1)+63)/64+1,0),cap=rx_filled(slots,-1),pc=0,at=start,state=0 } in
+    let done=loop(t=begin) while t.state==0 || t.state==1 && t.depth>0 next(if t.state==0 then rx_try_step(t,re,text,start,window,slots) else rx_try_pop(t)) yield t in
+    if done.state==2 && rx_word(done.cap,1)==end then done.cap else rx_no_code()
+
+; ---- API ------------------------------------------------------------------------
+
+private fn rx_none() -> RegexMatch = RegexMatch { found=false,start=0,end=0 }
+private fn rx_same(borrow text:Arr u8 n,borrow literal:Arr u8 m,at:i64) -> bool
+  = at>=0 && at+m<=n && loop(j=0,equal=true) while equal && j<m next(j+1,str_byte(text,at+j)==str_byte(literal,j)) yield equal
+; Bit 7 of each byte of word that is zero (bytes above a zero one may show too).
+private fn rx_zero_bytes(word:i64) -> i64 = bit_and(bit_and(wrapping_sub(word,72340172838076673),bit_xor(word,-1)),-9187201950435737472)
+; The first of the places flagged in zeroes, eight from base on, where literal is.
+private fn rx_pick(borrow text:Arr u8 n,borrow literal:Arr u8 m,base:i64,zeroes:i64) -> i64
+  = loop(z=zeroes,found= -1) while found<0 && z!=0 next(bit_and(z,wrapping_sub(z,1)),
+      let at=base+count_trailing_zeros(z)/8 in if rx_same(text,literal,at) then at else -1) yield found
+; The first place at or after from where literal is, or -1. Eight places a
+; step: a place is looked at only when both the first and the last byte fit.
+private fn rx_find_literal(borrow text:Arr u8 n,borrow literal:Arr u8 m,from:i64) -> i64
+  = if m==0 then (if from<=n then from else -1) else
+    let ones=72340172838076673 in
+    let first=wrapping_mul(str_byte(literal,0),ones) in let last=wrapping_mul(str_byte(literal,m-1),ones) in
+    ; Sixteen places a step while nothing fits, then eight.
+    let far=loop(i:i64{i>=0}=if from<0 then 0 else from,open=true) while open && i+m+15<=n
+      next(if bit_or(bit_and(rx_zero_bytes(bit_xor(byte_read_le(text,i,8),first)),rx_zero_bytes(bit_xor(byte_read_le(text,i+m-1,8),last))),
+                     bit_and(rx_zero_bytes(bit_xor(byte_read_le(text,i+8,8),first)),rx_zero_bytes(bit_xor(byte_read_le(text,i+m+7,8),last))))==0 then i+16 else i,
+        bit_or(bit_and(rx_zero_bytes(bit_xor(byte_read_le(text,i,8),first)),rx_zero_bytes(bit_xor(byte_read_le(text,i+m-1,8),last))),
+               bit_and(rx_zero_bytes(bit_xor(byte_read_le(text,i+8,8),first)),rx_zero_bytes(bit_xor(byte_read_le(text,i+m+7,8),last))))==0) yield i in
+    let wide=loop(i:i64{i>=0}=far,found= -1) while found<0 && i+m+7<=n
+      next(i+8,let zeroes=bit_and(rx_zero_bytes(bit_xor(byte_read_le(text,i,8),first)),rx_zero_bytes(bit_xor(byte_read_le(text,i+m-1,8),last))) in
+        if zeroes==0 then -1 else rx_pick(text,literal,i,zeroes)) yield RxAhead { at=i,entry=0,last=found } in
+    if wide.last>=0 then wide.last else
+    loop(j=wide.at,at= -1) while at<0 && j+m<=n next(j+1,if rx_same(text,literal,j) then j else -1) yield at
+; The leftmost match at or after position from.
+fn regex_find(borrow re:Regex,borrow text:Arr u8 n,from:i64) -> RegexMatch
+  = if !re.ok || from<0 || from>n then rx_none() else
+    if re.is_literal then let at=rx_find_literal(text,re.literal,from) in if at<0 then rx_none() else RegexMatch { found=true,start=at,end=at+len(re.literal) } else
+    if re.forward.ok then
+      ; A match begins with the prefix, so nothing starts before its first occurrence.
+      let low=if len(re.prefix)==0 then from else rx_find_literal(text,re.prefix,from) in if low<0 then rx_none() else
+      let end=rx_scan_forward(re,text,low) in if end<0 then rx_none() else
+      let start=rx_scan_backward(re,text,end,low) in
+      if start>=0 then RegexMatch { found=true,start=start,end=end } else regex_find_program(re,text,from)
+    else regex_find_program(re,text,from)
+; regex_find on the program alone, without the tables (the two always agree;
+; tests compare them).
+fn regex_find_program(borrow re:Regex,borrow text:Arr u8 n,from:i64) -> RegexMatch
+  = let caps=rx_run(re,text,from,2) in if len(caps)<2 then rx_none() else RegexMatch { found=true,start=rx_word(caps,0),end=rx_word(caps,1) }
+fn regex_is_match(borrow re:Regex,borrow text:Arr u8 n) -> bool = regex_find(re,text,0).found
+; The offsets of the leftmost match at or after from: start and end of the
+; whole match, then of each group in order; -1 for a group that took no part.
+; Empty when there is no match.
+fn regex_captures(borrow re:Regex,borrow text:Arr u8 n,from:i64) -> Arr i64 _
+  = if !re.ok || from<0 || from>n then rx_no_code() else
+    if !re.forward.ok then rx_run(re,text,from,re.groups*2) else
+    ; The tables find the match; the program then runs over it alone for the groups.
+    let found=regex_find(re,text,from) in if !found.found then rx_no_code() else
+    let caps=rx_try(re,text,found.start,found.end,re.groups*2) in if len(caps)>0 then caps else rx_run(re,text,found.start,re.groups*2)
+; regex_captures on the program alone (the two always agree; tests compare them).
+fn regex_captures_program(borrow re:Regex,borrow text:Arr u8 n,from:i64) -> Arr i64 _
+  = if !re.ok || from<0 || from>n then rx_no_code() else rx_run(re,text,from,re.groups*2)
+; The text of group index in the captures regex_captures returned; empty when
+; the group took no part.
+fn regex_group(borrow text:Arr u8 n,borrow captures:Arr i64 m,index:i64) -> Arr u8 _
+  = let start=rx_word(captures,index*2) in let end=rx_word(captures,index*2+1) in
+    if index<0 || index*2+1>=m || start<0 || end<start then "" else str_slice(text,start,end)
+private type RxAll = { at:i64,out:Arr i64 _ }
+; Start and end of every non-overlapping match, in order (two numbers each).
+; After an empty match the search moves on by one byte; an empty match right
+; after another match counts, as in Rust and Python ("a*" in "baac": 0-0, 1-3,
+; 3-3, 4-4).
+fn regex_find_all(borrow re:Regex,borrow text:Arr u8 n) -> Arr i64 _
+  = loop(s=RxAll { at=if re.ok then 0 else n+1,out=rx_no_code() }) while s.at<=n next(
+      let found=regex_find(re,text,s.at) in
+      if !found.found then RxAll { at=n+1,out=s.out } else
+      RxAll { at=if found.end>found.start then found.end else found.end+1,out=push(push(s.out,found.start),found.end) }) yield s.out
+fn regex_count(borrow re:Regex,borrow text:Arr u8 n) -> i64 = len(regex_find_all(re,text))/2
+private fn rx_expand(borrow text:Arr u8 n,borrow captures:Arr i64 m,borrow replacement:Arr u8 k) -> Arr u8 _
+  = loop(i=0,out="") while i<k next(
+      (let b=str_byte(replacement,i) in let d=str_byte(replacement,i+1) in if b==36 && (d>=48 && d<=57 || d==36) then i+2 else i+1),
+      let b=str_byte(replacement,i) in let d=str_byte(replacement,i+1) in
+      if b==36 && d>=48 && d<=57 then concat(out,regex_group(text,captures,d-48)) else
+      if b==36 && d==36 then concat(out,"$") else concat(out,str_slice(replacement,i,i+1))) yield out
+private type RxReplace = { at:i64,out:Arr u8 _,done:bool }
+private fn rx_replace_step(move s:RxReplace,borrow re:Regex,borrow text:Arr u8 n,borrow replacement:Arr u8 k) -> RxReplace
+  = let caps=regex_captures(re,text,s.at) in
+    if len(caps)<2 then RxReplace { at=n,out=concat(s.out,str_slice(text,s.at,n)),done=true } else
+    let start=rx_word(caps,0) in let end=rx_word(caps,1) in
+    let before=concat(s.out,str_slice(text,s.at,start),rx_expand(text,caps,replacement)) in
+    if end>start then RxReplace { at=end,out=before,done=end>=n && false } else
+      RxReplace { at=end+1,out=concat(before,str_slice(text,end,end+1)),done=end>=n }
+; text with every match replaced. In replacement, $0 to $9 stand for the
+; whole match and groups 1 to 9, and $$ for a dollar sign.
+fn regex_replace_all(borrow re:Regex,borrow text:Arr u8 n,borrow replacement:Arr u8 k) -> Arr u8 _
+  = if !re.ok then str_slice(text,0,n) else
+    loop(s=RxReplace { at=0,out="",done=false }) while !s.done && s.at<=n next(rx_replace_step(s,re,text,replacement)) yield
+      if s.done then s.out else s.out

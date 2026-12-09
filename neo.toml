@@ -191,6 +191,125 @@ file="tests/fixtures/fs_mkdir_mode.neo"
 stdout="fs_mkdir_mode OK\n"
 
 [[test]]
+name="net-ipv6-text"
+file="tests/fixtures/net_ipv6.neo"
+stdout="net ipv6 OK\n"
+
+[[test]]
+name="net-ipv6-live"
+file="tests/fixtures/net_ipv6_live.neo"
+stdout="net ipv6 live OK\n"
+
+[[test]]
+name="http-url"
+file="tests/fixtures/http_url.neo"
+stdout="http url OK\n"
+
+[[test]]
+name="http-fetch-live"
+file="tests/fixtures/http_fetch_live.neo"
+stdout="http fetch live OK\n"
+
+[[test]]
+name="regex"
+file="tests/fixtures/regex_basic.neo"
+stdout="regex OK\n"
+
+[[test]]
+name="regex-tables"
+file="tests/fixtures/regex_tables.neo"
+stdout="regex tables OK\n"
+
+[[test]]
+name="log"
+file="tests/fixtures/log_basic.neo"
+stdout="log OK\n"
+
+[[test]]
+name="timezone"
+file="tests/fixtures/timezone_basic.neo"
+stdout="timezone OK\n"
+
+[[test]]
+name="unsigned"
+file="tests/fixtures/unsigned.neo"
+stdout="unsigned OK\n"
+
+[[test]]
+name="try-anywhere"
+file="tests/fixtures/try_anywhere.neo"
+stdout="saw 1\nsaw 2\nsaw 1\ntry anywhere OK\n"
+
+[[test]]
+name="deflate-stream"
+file="tests/fixtures/deflate_stream.neo"
+stdout="deflate stream OK\n"
+
+[[test]]
+name="lambda-format"
+file="tests/fixtures/lambda_format.neo"
+stdout="lambda with an effect\nlambda and format OK 3\n"
+
+[[test]]
+name="unsigned-trap-add"
+file="tests/fixtures/unsigned_traps.neo"
+args=["1"]
+stdout="start\n"
+exit=1
+
+[[test]]
+name="unsigned-trap-subtract"
+file="tests/fixtures/unsigned_traps.neo"
+args=["2"]
+stdout="start\n"
+exit=1
+
+[[test]]
+name="unsigned-trap-multiply"
+file="tests/fixtures/unsigned_traps.neo"
+args=["3"]
+stdout="start\n"
+exit=1
+
+[[test]]
+name="unsigned-trap-divide"
+file="tests/fixtures/unsigned_traps.neo"
+args=["4"]
+stdout="start\n"
+exit=1
+
+[[test]]
+name="unsigned-trap-remainder"
+file="tests/fixtures/unsigned_traps.neo"
+args=["5"]
+stdout="start\n"
+exit=1
+
+[[test]]
+name="unsigned-trap-negative"
+file="tests/fixtures/unsigned_traps.neo"
+args=["6"]
+stdout="start\n"
+exit=1
+
+[[test]]
+name="unsigned-trap-large"
+file="tests/fixtures/unsigned_traps.neo"
+args=["7"]
+stdout="start\n"
+exit=1
+
+[[test]]
+name="async-limits"
+file="tests/fixtures/async_limits.neo"
+stdout="async limits OK\n"
+
+[[test]]
+name="process-options"
+file="tests/fixtures/process_options.neo"
+stdout="process options OK\n"
+
+[[test]]
 name="process-signals"
 file="tests/fixtures/process_signals.neo"
 stdout="process signals OK\n"
@@ -273,3 +392,48 @@ file="tests/fixtures/ownership_with_fields.neo"
 args=["40"]
 stdout="7465552069426175276 2954028180856024613 let:in-place if:in-place both:in-place\n"
 build-env.NEO_ALLOC_STATS="1"
+
+[[test]]
+name="compact-enums"
+file="tests/fixtures/enum_compact.neo"
+stdout="compact enums OK 29000000\n"
+
+[[test]]
+name="unicode-normalisation"
+file="tests/fixtures/unicode_norm.neo"
+stdin-file="tests/vectors/unicode_norm/cases.txt"
+stdout="unicode normalisation OK 731 c832fabf9f64542e8d48f4524c2ae4d217cb32d9fffe30b59578e118673cf246\n"
+
+[[test]]
+name="aes-gcm-sizes"
+file="tests/fixtures/aes_gcm_sizes.neo"
+stdout="AES-GCM sizes OK 128 65e9f0bd2d017d15df798429d4153f23b51ad3c7580e05477babf725cd5dac23\n"
+
+[[test]]
+name="resource-results"
+file="tests/fixtures/resource_result.neo"
+stdout="drop 1\nused 10\nused refused\ndrop 2\nmatched 2\nmatched -7\ndrop 3\nchecked 3\ndrop 4\nchecked even\ndrop 5\nunnamed 1\nunnamed 0\ndrop 6\nchosen 5\ndrop 8\ndrop 7\nnested even\ndrop 9\ndrop 8\nnested 17\ndrop 20\ndrop 21\ndrop 22\nrounds 63\n"
+
+[[test]]
+name="resource-results-std"
+file="tests/fixtures/resource_result_std.neo"
+stdout="resource results OK\n"
+
+[[test]]
+name="interfaces"
+file="tests/fixtures/interfaces.neo"
+stdout="interfaces OK\n"
+
+[[test]]
+name="interfaces-across-modules"
+file="tests/fixtures/interfaces_across.neo"
+stdout="interfaces across modules OK\n"
+
+[[test]]
+name="trap-prints-the-calls-that-led-to-it"
+file="tests/fixtures/trap_trace.neo"
+args=["3000000"]
+exit=1
+stdout=""
+stderr="neo: trap: integer overflow at square:5\n  at square\n  at middle\n  at outer\n  at main\n"
+build-env.NEO_TRACE="1"

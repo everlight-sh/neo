@@ -1,0 +1,186 @@
+import "std:p256"
+import "std:x509"
+import "std:base64"
+
+; The parts of the TLS 1.3 server (RFC 8446) that need no connection: PEM, the
+; server's configuration and the ClientHello. The handshake itself, tls_accept,
+; is in std:tls, beside the record layer and key schedule it shares with the
+; client. Server keys are P-256 only: there is no RSA private-key arithmetic.
+
+; PEM (RFC 7468). pem_decode returns the DER of every block with the given
+; label ("CERTIFICATE", "PRIVATE KEY", "EC PRIVATE KEY"), in order; a block
+; without its END line or with invalid base64 clears `ok`. Text outside the
+; blocks, and blocks with other labels, are skipped.
+type PemBlocks = { ok:bool,at:i64,blocks:Arr Arr u8 _ _ }
+private fn pem_none() -> Arr Arr u8 _ _ = arr(i in 0..0) ""
+private fn pem_body(block:Arr u8 n) -> Arr u8 _
+  = loop(i=0,out="") while i<n next(i+1,
+      let c=str_byte(block,i) in if c==10 || c==13 || c==32 || c==9 then out else concat(out,str_slice(block,i,i+1))) yield out
+private fn pem_step(move state:PemBlocks,text:Arr u8 n,label:Arr u8 m) -> PemBlocks
+  = let head=concat("-----BEGIN ",label,"-----") in let tail=concat("-----END ",label,"-----") in
+    let begin=str_find(str_slice(text,state.at,n),head) in if !begin.present then state with { at=n } else
+    let start=state.at+begin.value+len(head) in let end=str_find(str_slice(text,start,n),tail) in
+    if !end.present then state with { ok=false,at=n } else
+    let der=base64_decode(pem_body(str_slice(text,start,start+end.value))) in
+    PemBlocks { ok=der.ok && len(der.value)>0,at=start+end.value+len(tail),blocks=push(state.blocks,der.value) }
+fn pem_decode(text:Arr u8 n,label:Arr u8 m) -> PemBlocks
+  = loop(state=PemBlocks { ok=true,at=0,blocks=pem_none() }) while state.ok && state.at<n next(pem_step(state,text,label)) yield state
+; One block: base64 in lines of 64 characters.
+fn pem_encode(label:Arr u8 m,der:Arr u8 n) -> Arr u8 _
+  = let body=base64_encode(der) in let size=len(body) in
+    let lines=loop(at=0,out="") while at<size next(at+64,concat(out,str_slice(body,at,if at+64<size then at+64 else size),"\n")) yield out in
+    concat("-----BEGIN ",label,"-----\n",lines,"-----END ",label,"-----\n")
+; A P-256 private scalar from PEM: one "PRIVATE KEY" (PKCS#8) or one
+; "EC PRIVATE KEY" (SEC1) block. Encrypted keys and RSA keys are refused.
+fn p256_private_key_pem(text:Arr u8 n) -> BytesResult
+  = let pkcs8=pem_decode(text,"PRIVATE KEY") in let sec1=pem_decode(text,"EC PRIVATE KEY") in
+    if pkcs8.ok && len(pkcs8.blocks)==1 && len(sec1.blocks)==0 then p256_private_key_pkcs8(check len(pkcs8.blocks)>0 in pkcs8.blocks[0]) else
+    if sec1.ok && len(sec1.blocks)==1 && len(pkcs8.blocks)==0 then p256_private_key_sec1(check len(sec1.blocks)>0 in sec1.blocks[0]) else
+    if str_find(text,"-----BEGIN RSA PRIVATE KEY-----").present then bytes_error(22,"RSA private keys are not supported; use a P-256 key",0) else
+    if str_find(text,"-----BEGIN ENCRYPTED PRIVATE KEY-----").present then bytes_error(22,"encrypted private keys are not supported",0) else
+      bytes_error(22,"expected one PRIVATE KEY or EC PRIVATE KEY PEM block",0)
+
+; What a server presents: its certificate chain as the Certificate message it
+; sends (RFC 8446 4.4.2: an empty request context, each certificate without
+; extensions), the leaf's P-256 signing key, and the ALPN protocols it speaks
+; as a wire list, most preferred first. Built once and used for every
+; connection; `error` says why an invalid one is invalid.
+sealed type TlsServerConfig = { valid:bool,error:Arr u8 _,certificate:Arr u8 _,signer:P256Signer,alpn:Arr u8 _ }
+private fn tls_config_error(message:Arr u8 n) -> TlsServerConfig
+  = TlsServerConfig { valid=false,error=message,certificate="",signer=p256_signer(""),alpn="" }
+private fn tls_config_u24(value:i64) -> Arr u8 _ = arr(i in 0..3) u8(shift_right(value,(2-i)*8))
+private fn tls_config_entries(chain:Arr Arr u8 _ _) -> Arr u8 _
+  = loop(i=0,out="") while i<len(chain) next(i+1,check i>=0 && i<len(chain) in concat(out,tls_config_u24(len(chain[i])),chain[i],"\0\0")) yield out
+private fn tls_config_sized(chain:Arr Arr u8 _ _) -> bool
+  = loop(i=0,valid=true) while valid && i<len(chain) next(i+1,check i>=0 && i<len(chain) in len(chain[i])>=1 && len(chain[i])<=16384) yield valid
+private fn tls_config_alpn(alpn:Arr Arr u8 _ _) -> Arr u8 _
+  = loop(i=0,out="") while i<len(alpn) next(i+1,check i>=0 && i<len(alpn) in concat(out,arr(j in 0..1) u8(len(alpn[i])),alpn[i])) yield out
+private fn tls_config_named(alpn:Arr Arr u8 _ _) -> bool
+  = len(alpn)<=16 && loop(i=0,valid=true) while valid && i<len(alpn) next(i+1,check i>=0 && i<len(alpn) in len(alpn[i])>=1 && len(alpn[i])<=255) yield valid
+; `chain` is DER, leaf first, then each issuer in order (the root may be left
+; out); `key` is the leaf's 32-byte P-256 scalar (p256_private_key_der or
+; p256_private_key_pem); `alpn` may be empty, and then no protocol is negotiated.
+fn tls_server_config(chain:Arr Arr u8 _ _,key:Arr u8 k,alpn:Arr Arr u8 _ _) -> TlsServerConfig
+  = let count=len(chain) in
+    if count<1 || count>8 || !tls_config_sized(chain) then tls_config_error("a chain of 1 to 8 certificates of at most 16 KiB each is required") else
+    if !tls_config_named(alpn) then tls_config_error("at most 16 ALPN protocols of 1 to 255 bytes") else
+    let leaf=x509_parse(check count>0 in chain[0]) in let signer=p256_signer(key) in
+    if !signer.valid then tls_config_error("the private key is not a P-256 scalar") else
+    if !leaf.valid || !crypto_equal(leaf.ec_key,signer.public) then tls_config_error("the private key does not match the leaf certificate (only P-256 keys are supported)") else
+    let entries=tls_config_entries(chain) in if len(entries)>65000 then tls_config_error("the certificate chain exceeds 65,000 bytes") else
+    TlsServerConfig { valid=true,error="",certificate=concat("\x0b",tls_config_u24(len(entries)+4),"\0",tls_config_u24(len(entries)),entries),
+      signer=signer,alpn=tls_config_alpn(alpn) }
+; The same from PEM text: every CERTIFICATE block of `chain`, and the key of p256_private_key_pem.
+fn tls_server_config_pem(chain:Arr u8 n,key:Arr u8 k,alpn:Arr Arr u8 _ _) -> TlsServerConfig
+  = let blocks=pem_decode(chain,"CERTIFICATE") in if !blocks.ok || len(blocks.blocks)==0 then tls_config_error("no CERTIFICATE block, or an invalid one") else
+    let secret=p256_private_key_pem(key) in if !secret.ok then tls_config_error(secret.error.message) else tls_server_config(blocks.blocks,secret.value,alpn)
+
+; A ClientHello (RFC 8446 4.1.2) as far as this server reads it. `alert` is 0
+; for a usable one, else the fatal alert to answer with and `reason`.
+; `share` is the client's X25519 key share, empty when it sent none (the
+; server then asks for one with a HelloRetryRequest); `name` its server name,
+; lower case; `alpn` its protocol list as sent. Extension bits in `seen`:
+; server_name 1, supported_groups 2, signature_algorithms 4, ALPN 8,
+; supported_versions 16, psk_key_exchange_modes 32, key_share 64,
+; pre_shared_key 128.
+type TlsClientHello = { alert:i64,reason:Arr u8 _,random:Arr u8 _,sid:Arr u8 _,suites:Arr u8 _,aes:bool,chacha:bool,
+  seen:i64,count:i64,tls13:bool,x25519:bool,ecdsa:bool,share:Arr u8 _,name:Arr u8 _,alpn:Arr u8 _ }
+private fn tls_ch_u16(bytes:Arr u8 n,at:i64) -> i64 = if at<0 || at>=n-1 then -1 else str_byte(bytes,at)*256+str_byte(bytes,at+1)
+private fn tls_ch_fail(state:TlsClientHello,alert:i64,reason:Arr u8 n) -> TlsClientHello = state with { alert=alert,reason=reason }
+private fn tls_ch_bit(kind:i64) -> i64
+  = if kind==0 then 1 else if kind==10 then 2 else if kind==13 then 4 else if kind==16 then 8 else if kind==43 then 16 else
+    if kind==45 then 32 else if kind==51 then 64 else if kind==41 then 128 else 0
+; Whether the 16-bit values in [at,at+size) include value.
+private fn tls_ch_has(bytes:Arr u8 n,at:i64,size:i64,value:i64) -> bool
+  = loop(i=at,found=false) while !found && i<at+size next(i+2,tls_ch_u16(bytes,i)==value) yield found
+; An extension type this parser keeps no bit for, seen before `at`.
+private fn tls_ch_repeated(bytes:Arr u8 n,start:i64,at:i64,kind:i64) -> bool
+  = loop(i=start,found=false) while !found && i<at next(i+4+tls_ch_u16(bytes,i+2),tls_ch_u16(bytes,i)==kind) yield found
+; A host name as RFC 6066 allows it: ASCII letters, digits, '-', '.' and
+; (seen in practice) '_', without a trailing dot.
+private fn tls_ch_name_valid(bytes:Arr u8 n,at:i64,size:i64) -> bool
+  = size>=1 && size<=253 && str_byte(bytes,at+size-1)!=46 && loop(i=at,valid=true) while valid && i<at+size
+      next(i+1,let c=str_byte(bytes,i) in c>=97 && c<=122 || c>=65 && c<=90 || c>=48 && c<=57 || c==45 || c==46 || c==95) yield valid
+private fn tls_ch_lower(text:Arr u8 n) -> Arr u8 _ = arr(i in 0..n) u8(let c=i64(text[i]) in if c>=65 && c<=90 then c+32 else c)
+; A list of 1..255-byte protocol names filling [at,at+size).
+private fn tls_ch_alpn_valid(bytes:Arr u8 n,at:i64,size:i64) -> bool
+  = size>=2 && loop(i=at,valid=true) while valid && i<at+size
+      next(i+1+(if str_byte(bytes,i)>0 then str_byte(bytes,i) else 0),str_byte(bytes,i)>=1 && i+1+str_byte(bytes,i)<=at+size) yield valid
+; key_share (4.2.8): entries of group, length and key. Only the X25519 entry
+; is kept; it must be 32 bytes and appear once.
+type TlsShareScan = { alert:i64,found:i64 }
+private fn tls_ch_shares(state:TlsClientHello,bytes:Arr u8 n,at:i64,size:i64) -> TlsClientHello
+  = let end=at+size in if size<2 || tls_ch_u16(bytes,at)!=size-2 then tls_ch_fail(state,50,"malformed key_share extension") else
+    let scan=loop(i=at+2,alert=0,found= -1) while alert==0 && i<end
+      next(i+4+(if tls_ch_u16(bytes,i+2)>0 then tls_ch_u16(bytes,i+2) else 0),
+        let width=tls_ch_u16(bytes,i+2) in if width<1 || i+4+width>end then 50 else if tls_ch_u16(bytes,i)==29 && (found>=0 || width!=32) then 47 else 0,
+        if tls_ch_u16(bytes,i)==29 then i+4 else found) yield TlsShareScan { alert=alert,found=found } in
+    if scan.alert!=0 then tls_ch_fail(state,scan.alert,"malformed key_share extension") else
+      state with { share=if scan.found<0 then "" else str_slice(bytes,scan.found,scan.found+32) }
+private fn tls_ch_extension(state:TlsClientHello,bytes:Arr u8 n,at:i64,start:i64) -> TlsClientHello
+  = let kind=tls_ch_u16(bytes,at) in let size=tls_ch_u16(bytes,at+2) in let body=at+4 in let bit=tls_ch_bit(kind) in
+    if kind<0 || size<0 || body+size>n then tls_ch_fail(state,50,"malformed ClientHello extensions") else
+    if state.count>=64 then tls_ch_fail(state,50,"more than 64 ClientHello extensions") else
+    if bit_and(state.seen,128)!=0 then tls_ch_fail(state,47,"pre_shared_key is not the last ClientHello extension") else
+    if (bit!=0 && bit_and(state.seen,bit)!=0) || (bit==0 && tls_ch_repeated(bytes,start,at,kind)) then tls_ch_fail(state,47,"repeated ClientHello extension") else
+    let state=state with { seen=bit_or(state.seen,bit),count=state.count+1 } in
+    if kind==0 then
+      (if size<6 || tls_ch_u16(bytes,body)!=size-2 || str_byte(bytes,body+2)!=0 || tls_ch_u16(bytes,body+3)!=size-5 then tls_ch_fail(state,50,"malformed server_name extension") else
+       if !tls_ch_name_valid(bytes,body+5,size-5) then tls_ch_fail(state,47,"invalid server name") else state with { name=tls_ch_lower(str_slice(bytes,body+5,body+size)) }) else
+    if kind==10 then
+      (if size<4 || size%2!=0 || tls_ch_u16(bytes,body)!=size-2 then tls_ch_fail(state,50,"malformed supported_groups extension") else state with { x25519=tls_ch_has(bytes,body+2,size-2,29) }) else
+    if kind==13 then
+      (if size<4 || size%2!=0 || tls_ch_u16(bytes,body)!=size-2 then tls_ch_fail(state,50,"malformed signature_algorithms extension") else state with { ecdsa=tls_ch_has(bytes,body+2,size-2,1027) }) else
+    if kind==16 then
+      (if size<4 || tls_ch_u16(bytes,body)!=size-2 || !tls_ch_alpn_valid(bytes,body+2,size-2) then tls_ch_fail(state,50,"malformed ALPN extension") else state with { alpn=str_slice(bytes,body+2,body+size) }) else
+    if kind==43 then
+      (if size<3 || size%2!=1 || str_byte(bytes,body)!=size-1 then tls_ch_fail(state,50,"malformed supported_versions extension") else state with { tls13=tls_ch_has(bytes,body+1,size-1,772) }) else
+    if kind==45 then (if size<2 || str_byte(bytes,body)!=size-1 then tls_ch_fail(state,50,"malformed psk_key_exchange_modes extension") else state) else
+    if kind==51 then tls_ch_shares(state,bytes,body,size) else
+    if kind==41 then
+      (let identities=tls_ch_u16(bytes,body) in let binders=tls_ch_u16(bytes,body+2+identities) in
+       if identities<7 || binders<33 || size!=4+identities+binders then tls_ch_fail(state,50,"malformed pre_shared_key extension") else state) else state
+; `bytes` is one whole handshake message, header included. Checks, in order:
+; the layout (decode_error 50, or unexpected_message 10 for another message),
+; every extension's layout and that none repeats (50, illegal_parameter 47),
+; TLS 1.3 in supported_versions (protocol_version 70), legacy version 0x0303
+; and null compression only (47), one of the two suites (handshake_failure
+; 40), the extensions a certificate handshake needs (missing_extension 109),
+; X25519 among the groups and ecdsa_secp256r1_sha256 among the schemes (40).
+; PSKs are parsed and never accepted: every handshake is a full one.
+fn tls_parse_client_hello(bytes:Arr u8 n) -> TlsClientHello
+  = let initial=TlsClientHello { alert=0,reason="",random=str_slice(bytes,6,38),sid="",suites="",aes=false,chacha=false,
+      seen=0,count=0,tls13=false,x25519=false,ecdsa=false,share="",name="",alpn="" } in
+    let sid=str_byte(bytes,38) in let suites_at=39+sid in let suites=tls_ch_u16(bytes,suites_at) in let methods_at=suites_at+2+suites in
+    let methods=str_byte(bytes,methods_at) in let extensions_at=methods_at+1+methods in let extensions=tls_ch_u16(bytes,extensions_at) in let start=extensions_at+2 in
+    if n<4 || str_byte(bytes,0)!=1 then tls_ch_fail(initial,10,"expected a ClientHello") else
+    if str_byte(bytes,1)*65536+str_byte(bytes,2)*256+str_byte(bytes,3)!=n-4 || n<43 || sid<0 || sid>32 || suites<2 || suites%2!=0 || methods<1 then tls_ch_fail(initial,50,"malformed ClientHello") else
+    if extensions_at==n then tls_ch_fail(initial,70,"ClientHello without extensions: the client does not offer TLS 1.3") else
+    if extensions<0 || start+extensions!=n then tls_ch_fail(initial,50,"malformed ClientHello") else
+    let listed=initial with { sid=str_slice(bytes,39,suites_at),suites=str_slice(bytes,suites_at+2,methods_at),
+      aes=tls_ch_has(bytes,suites_at+2,suites,4865),chacha=tls_ch_has(bytes,suites_at+2,suites,4867) } in
+    let state=loop(at=start,state=listed) while state.alert==0 && at<n
+      next(at+4+(if tls_ch_u16(bytes,at+2)>0 then tls_ch_u16(bytes,at+2) else 0),tls_ch_extension(state,bytes,at,start)) yield state in
+    if state.alert!=0 then state else
+    if !state.tls13 then tls_ch_fail(state,70,"the client does not offer TLS 1.3") else
+    if tls_ch_u16(bytes,4)!=771 || methods!=1 || str_byte(bytes,methods_at+1)!=0 then tls_ch_fail(state,47,"invalid legacy version or compression in a TLS 1.3 ClientHello") else
+    if !state.aes && !state.chacha then tls_ch_fail(state,40,"no common cipher suite (TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256)") else
+    if bit_and(state.seen,70)!=70 then tls_ch_fail(state,109,"ClientHello lacks supported_groups, signature_algorithms or key_share") else
+    if bit_and(state.seen,128)!=0 && bit_and(state.seen,32)==0 then tls_ch_fail(state,109,"pre_shared_key without psk_key_exchange_modes") else
+    if !state.x25519 then tls_ch_fail(state,40,"the client does not support X25519") else
+    if !state.ecdsa then tls_ch_fail(state,40,"the client does not accept ecdsa_secp256r1_sha256") else state
+
+; ALPN (RFC 7301): the first of the server's protocols that the client also
+; offers. Both are wire lists of length-prefixed names. With no list on either
+; side nothing is negotiated (ok, no name); two lists without a common
+; protocol are a failure (alert no_application_protocol, 120).
+type TlsAlpnChoice = { ok:bool,name:Arr u8 _ }
+private fn tls_alpn_offered(offered:Arr u8 n,name:Arr u8 m) -> bool
+  = loop(i=0,found=false) while !found && i<n
+      next(i+1+(if str_byte(offered,i)>0 then str_byte(offered,i) else 0),str_byte(offered,i)==m && str_equal(str_slice(offered,i+1,i+1+m),name)) yield found
+fn tls_alpn_select(offered:Arr u8 n,preferred:Arr u8 m) -> TlsAlpnChoice
+  = if n==0 || m==0 then TlsAlpnChoice { ok=true,name="" } else
+    let at=loop(i=0,found= -1) while found<0 && i<m
+      next(i+1+(if str_byte(preferred,i)>0 then str_byte(preferred,i) else 0),
+        if tls_alpn_offered(offered,str_slice(preferred,i+1,i+1+str_byte(preferred,i))) then i else -1) yield found in
+    if at<0 then TlsAlpnChoice { ok=false,name="" } else TlsAlpnChoice { ok=true,name=str_slice(preferred,at+1,at+1+str_byte(preferred,at)) }

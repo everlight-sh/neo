@@ -1,0 +1,38 @@
+import "std:io"
+import "std:regex"
+
+; The table-driven search against the program-only matcher: every match of
+; each pattern in 300 pseudo-random texts must be the same in both.
+
+fn text_of(seed:i64) -> Arr u8 _
+  = let letters="aab bc\n.x" in let size=seed%29 in
+    loop(i=0,s=seed*2654435761%4294967296,out="") while i<size next(i+1,(s*1103515245+12345)%2147483648,
+      let k=s/65536%9 in concat(out,str_slice(letters,k,k+1))) yield out
+fn agree(borrow re:Regex,borrow text:Arr u8 n) -> bool
+  = loop(at=0,same=true) while same && at<=n next(
+      (let fast=regex_find(re,text,at) in if !fast.found then n+1 else if fast.end>fast.start then fast.end else fast.end+1),
+      let fast=regex_find(re,text,at) in let slow=regex_find_program(re,text,at) in
+      fast.found==slow.found && (!fast.found || fast.start==slow.start && fast.end==slow.end)) yield same
+fn same_words(borrow a:Arr i64 n,borrow b:Arr i64 m) -> bool
+  = n==m && loop(i=0,same=true) while same && i<n && i<m next(i+1,check i>=0 in a[i]==b[i]) yield same
+; The groups too, from every starting position.
+fn groups_agree(borrow re:Regex,borrow text:Arr u8 n) -> bool
+  = loop(at=0,same=true) while same && at<=n next(at+1,same_words(regex_captures(re,text,at),regex_captures_program(re,text,at))) yield same
+fn holds(borrow pattern:Arr u8 n) -> bool
+  = let re=regex_compile(pattern) in re.ok && loop(seed=1,same=true) while same && seed<=300 next(seed+1,agree(re,text_of(seed)) && groups_agree(re,text_of(seed))) yield same
+fn tabled(borrow pattern:Arr u8 n) -> bool = regex_compile(pattern).forward.ok
+
+effect fn main() -> unit
+  = check holds("a") && holds("ab|b") && holds("a*") && holds("a+b") && holds("a*?b") && holds("(a|ab)(c|bc)") && holds("[ab]+c") in
+    check holds("^a") && holds("a$") && holds("^$") && holds("^ab|b") && holds("b$|a") && holds("(^a|b)+") && holds("(a$|b)+c?") && holds("^") && holds("$") in
+    check holds(".") && holds(".*b") && holds("a.*?b") && holds("[^a]+") && holds("\\s\\w") && holds("a{2,3}") && holds("(ab|a){1,2}b") && holds("x|") && holds("(a|)+b") in
+    check holds("(?i)A+B") && holds("(?s)a.b") && holds("a\\.") && holds("[a-c]{2}\\n") && holds("(a*)*b") && holds("(a|b)*?c|ab") && holds("a*b*c*") in
+    check holds("\\ba") && holds("a\\b") && holds("(?m)^a|b$") && holds("\\Bb") in
+    check holds("\\b") && holds("\\B") && holds("(?m)^$") && holds("(?m)a$") && holds("(?m)^") && holds("(?m)$") && holds("\\w+\\b") && holds("a\\b.\\bb") && holds("[a-c]+b\\b|x[a-c]+") in
+    check holds("(\\ba|b\\b)+") && holds("(a\\B)*b") && holds("(?m)(^a|b$|\\bc)+") && holds("\\b\\b a") && holds("(?m)\\n^") && holds("\\Ba\\B|\\bb\\b") in
+    ; Patterns that begin with fixed bytes skip ahead to them.
+    check holds("ab[ab]*c") && holds("ab(a|b)c") && holds("b(a+)(b*)") && holds("a b") && holds("bc\\b") && holds("(ab)+") && holds("a(b|c)*?c") && holds("(a)(b)?(c)?") in
+    check tabled("a+b") && tabled("^a|b$") && tabled("\\ba") && tabled("(?m)^a") && !tabled("abc") in
+    ; Too many states for a table: the program alone answers, in linear time.
+    let wide=regex_compile("[ab]*a[ab]{14}") in check wide.ok && !wide.forward.ok && regex_find(wide,"bbabbbbbbbbbbbbbbab",0).end==17 in
+    let done=print_out("regex tables OK\n") in noop()

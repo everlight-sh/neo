@@ -1,0 +1,54 @@
+import "std:io"
+import "std:strings"
+; Alternatives of an enum share storage for payloads of the same type: Shape
+; keeps three floats beside its tag, not six, and a Reply<T,T> one T, not two.
+; The values must round-trip through constructors and matches whatever field
+; they share, and an array of a million Shapes must stay near 32 bytes each
+; (read from /proc/self/statm where it exists).
+; Prints "compact enums OK <checksum>".
+enum Shape { Dot, Circle(f64), Rect(f64,f64), Tri(f64,f64,f64) }
+enum Token { Word(Arr u8 _), Number(i64), Pair(Arr u8 _,Arr u8 _), Flag(bool), Both(i64,Arr u8 _,i64) }
+enum Reply<T,E> { Good(T), Bad(E), Late }
+
+fn area(s:Shape) -> f64
+  = match s { Dot => 0.0, Circle(r) => r*r*3.0, Rect(w,h) => w*h, Tri(a,b,c) => a+b*2.0+c*4.0 }
+fn shape(i:i64) -> Shape
+  = let k=i%4 in let x=f64(i%10) in
+    if k==0 then Dot() else if k==1 then Circle(x) else if k==2 then Rect(x,2.0) else Tri(x,1.0,0.5)
+fn show(t:Token) -> Arr u8 _
+  = match t { Word(w) => w, Number(n) => int_text(n), Pair(a,b) => concat(a,"=",b),
+              Flag(f) => if f then "yes" else "no", Both(a,w,b) => concat(int_text(a),w,int_text(b)) }
+fn swap(r:Reply<Arr u8 _,Arr u8 _>) -> Reply<Arr u8 _,Arr u8 _>
+  = match r { Good(v) => Bad::<Arr u8 _,Arr u8 _>(concat("not ",v)), Bad(e) => Good::<Arr u8 _,Arr u8 _>(concat("un",e)), Late => r }
+fn told(r:Reply<Arr u8 _,Arr u8 _>) -> Arr u8 _ = match r { Good(v) => concat("good:",v), Bad(e) => concat("bad:",e), Late => "late" }
+fn mixed(r:Reply<i64,Arr u8 _>) -> i64 = match r { Good(v) => v, Bad(e) => len(e), Late => -1 }
+
+fn digit_at(borrow text:Arr u8 _, i:i64) -> i64
+  = let byte=if i>=0 && i<len(text) then i64(text[i]) else 0 in if byte>=48 && byte<=57 then byte-48 else -1
+fn statm_field(borrow text:Arr u8 _, field:i64) -> i64
+  = let start=loop (i=0, seen=0) while i<len(text) && seen<field
+      next (i+1,check i>=0 && i<len(text) in if text[i]==u8(32) then seen+1 else seen) yield i in
+    loop (i=start, value=0) while digit_at(text,i)>=0 && value<1000000000
+      next (i+1,value*10+digit_at(text,i)) yield value
+effect(fs) fn resident_pages() -> i64
+  = let opened=file_open("/proc/self/statm",0) in if !opened.ok then -1 else
+    let text=file_read(opened.value,4096) in let closed=file_close(opened.value) in
+    if !text.ok then -1 else statm_field(text.value,1)
+
+effect(fs) fn main() -> unit
+  = let words=concat(show(Word("w")),",",show(Number(-7)),",",show(Pair("k","v")),",",show(Flag(true)),",",show(Both(1,"x",2))) in
+    let replies=concat(told(swap(Good::<Arr u8 _,Arr u8 _>("yet"))),",",told(swap(Bad::<Arr u8 _,Arr u8 _>("done"))),",",
+      told(swap(Late::<Arr u8 _,Arr u8 _>()))) in
+    let numbers=mixed(Good::<i64,Arr u8 _>(40))+mixed(Bad::<i64,Arr u8 _>("xy"))+mixed(Late::<i64,Arr u8 _>()) in
+    let before=resident_pages() in
+    let shapes=arr(i in 0..1000000) shape(i) in
+    let total=loop (i=0, total=0.0) while i<len(shapes) next (i+1,check i>=0 && i<len(shapes) in total+area(shapes[i])) yield total in
+    let after=resident_pages() in
+    let pages=if before<0 || after<0 then 0 else after-before in
+    let problem=if !str_equal(words,"w,-7,k=v,yes,1x2") then concat("tokens ",words)
+      else if !str_equal(replies,"bad:not yet,good:undone,late") then concat("replies ",replies)
+      else if numbers!=41 then concat("numbers ",int_text(numbers))
+      else if pages>9000 then concat("a million shapes took ",int_text(pages)," pages")
+      else "" in
+    let shown=if len(problem)>0 then print_out(concat(problem,"\n"))
+      else print_out(concat("compact enums OK ",int_text(i64(total)),"\n")) in noop()

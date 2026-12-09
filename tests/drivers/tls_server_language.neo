@@ -1,0 +1,187 @@
+; The TLS 1.3 server (tls_accept): tests/fixtures/tls_server.neo against
+; independent clients. openssl s_client (both suites, ALPN, SNI, a
+; HelloRetryRequest, KeyUpdate in both directions), curl, Go's crypto/tls,
+; Neo's own client (tests/fixtures/language_tls.neo), and a TLS 1.3 client
+; written out by hand in tests/fixtures/tls_server_peer.go that sends what no
+; real client does: a corrupted Finished, no common suite, no X25519, broken
+; and oversized ClientHellos, a stalled handshake. Each connection gets a
+; server process of its own; its notes say what the server saw.
+import "std:io"
+import "std:process"
+import "std:time"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/test_process.neo"
+import "../../compiler/src/text.neo"
+
+type TsPaths = { dir:Arr u8 _, server:Arr u8 _, peer:Arr u8 _, client:Arr u8 _ }
+; What the client printed and the server's notes.
+type TsRun = { output:Arr u8 _, notes:Arr u8 _ }
+
+; "|"-separated words; "@name" is dir/name and PORT the server's port.
+fn ts_words(borrow dir:Arr u8 _, borrow line:Arr u8 _, port:i64) -> Arr Arr u8 _ _
+  = let words=nw_split(line,124) in
+    loop (i=0, out=md_words()) while i<len(words)
+      next (i+1,let w=nt_replace(md_word(words,i),"PORT",int_text(port)) in push(out,if str_starts(w,"@") then pt_join(dir,nw_after(w,1)) else w)) yield out
+; The server's arguments: CHAIN KEY MODE ALPN, one connection, its deadline.
+fn ts_server(borrow t:TsPaths, borrow setup:Arr u8 _, ms:i64) -> Arr Arr u8 _ _
+  = push(push(ts_words(t.dir,setup,0),"1"),int_text(ms))
+fn ts_show(borrow name:Arr u8 _, borrow r:TsRun) -> Arr u8 _ = concat(name,": ",tx_repr(r.output,true)," server: ",tx_repr(r.notes,true))
+fn ts_has(borrow r:TsRun, borrow client:Arr u8 _, borrow server:Arr u8 _) -> bool
+  = nw_contains(r.output,client) && nw_contains(r.notes,server) && nw_contains(r.notes,"\ndone\n")
+
+; One connection from a client that runs to its end on its own.
+effect fn ts_run(borrow t:TsPaths, borrow setup:Arr u8 _, ms:i64, borrow tool:Arr u8 _, borrow line:Arr u8 _) -> TsRun
+  = using server=process_start(t.server,ts_server(t,setup,ms),dv_environment(md_words())) in
+    let up=nw_await(server,nw_child(),"\n",10000) in let port=nw_peer_port(up) in
+    let result=nt_process_input(tool,ts_words(t.dir,line,port),dv_environment(md_words()),"",20000,4194304) in
+    let done=nw_await(server,up,"\ndone\n",10000) in
+    TsRun { output=concat(result.output,result.errors), notes=done.output }
+effect fn ts_expect(borrow t:TsPaths, borrow name:Arr u8 _, borrow setup:Arr u8 _, ms:i64, borrow tool:Arr u8 _, borrow line:Arr u8 _,
+                    borrow client:Arr u8 _, borrow server:Arr u8 _) -> unit
+  = let r=ts_run(t,setup,ms,tool,line) in dv_expect(ts_has(r,client,server),ts_show(name,r))
+
+; openssl s_client typing `script` a word at a time: "K" and "k" are its
+; KeyUpdate commands (with and without asking the server for one), any other
+; word is sent as a line once the echo of the one before it has come back.
+effect fn ts_type(client:Process, move c:NwChild, borrow word:Arr u8 _) -> NwChild
+  = let sent=process_try_write(client,concat(word,"\n"),0) in
+    if tx_equal(word,"K") || tx_equal(word,"k") then (let paused=sleep_ms(200) in nw_poll(client,c)) else
+      nw_await(client,c,concat("echo ",word,"\n"),5000)
+effect fn ts_openssl(borrow t:TsPaths, borrow setup:Arr u8 _, borrow options:Arr u8 _, borrow script:Arr u8 _) -> TsRun
+  = using server=process_start(t.server,ts_server(t,setup,8000),dv_environment(md_words())) in
+    let up=nw_await(server,nw_child(),"\n",10000) in let port=nw_peer_port(up) in
+    let args=ts_words(t.dir,concat("s_client|-connect|127.0.0.1:PORT|-CAfile|@ec-ca.pem|-verify_return_error|-tls1_3",if len(options)>0 then "|" else "",options),port) in
+    let words=nw_split(script,124) in
+    let said=(using client=process_start(bd_find_tool("openssl"),args,dv_environment(md_words())) in
+      let ready=nw_await(client,nw_child(),"Verify return code",5000) in
+      let typed=loop (i=0, c=ready) while i<len(words) next (i+1,ts_type(client,c,md_word(words,i))) yield c in
+      let closed=process_close_input(client) in nw_finish(client,typed,5000)) in
+    let done=nw_await(server,up,"\ndone\n",10000) in
+    TsRun { output=concat(said.output,said.errors), notes=done.output }
+effect fn ts_openssl_ok(borrow t:TsPaths, borrow name:Arr u8 _, borrow setup:Arr u8 _, borrow options:Arr u8 _, borrow script:Arr u8 _,
+                        borrow client:Arr u8 _, borrow server:Arr u8 _) -> TsRun
+  = let r=ts_openssl(t,setup,options,script) in
+    let checked=dv_expect(ts_has(r,client,server) && nw_contains(r.output,"Verify return code: 0 (ok)") && nw_contains(r.notes,"\nclosed\n"),ts_show(name,r)) in r
+; How often the server said ServerHello in s_client's -msg trace: twice after a HelloRetryRequest.
+fn ts_count(borrow text:Arr u8 _, borrow needle:Arr u8 _) -> i64
+  = loop (at=0, count=0) while nw_find_from(text,needle,at)>=0 next (nw_find_from(text,needle,at)+len(needle),count+1) yield count
+
+; The hand-written client: `kind` is its -case; it must print `client` and the server note `server`.
+effect fn ts_raw(borrow t:TsPaths, borrow kind:Arr u8 _, borrow client:Arr u8 _, borrow server:Arr u8 _) -> unit
+  = ts_expect(t,concat("raw ",kind),"@ec-leaf.pem|@ec-leaf.key|echo|h2",if tx_equal(kind,"stall") then 600 else 5000,t.peer,concat("-mode|raw|-port|PORT|-case|",kind),client,server)
+; A configuration the server must refuse to start with.
+effect fn ts_config(borrow t:TsPaths, borrow chain:Arr u8 _, borrow key:Arr u8 _, borrow reason:Arr u8 _) -> unit
+  = let result=nt_process_input(t.server,ts_server(t,concat("@",chain,"|@",key,"|echo|-"),1000),dv_environment(md_words()),"",10000,65536) in
+    dv_expect(result.ok && nw_contains(result.output,"configuration rejected: ") && nw_contains(result.output,reason),concat(chain," with ",key,": ",tx_repr(result.output,true)))
+
+effect fn main() -> unit
+  = let tools=dv_tools() in let dir=dv_temp("tls-server") in
+    let t=TsPaths { dir=dir, server=pt_join(dir,"server"), peer=pt_join(dir,"client-peer"), client=pt_join(dir,"neo-client") } in
+    let a=dv_build(tools,pt_join(tools.here,"../fixtures/tls_server.neo"),t.server,md_words()) in
+    let b=dv_build(tools,pt_join(tools.here,"../fixtures/language_tls.neo"),t.client,md_words()) in
+    let c=nw_tool("go",push(push(push(push(push(md_words(),"build"),"-trimpath"),"-o"),t.peer),pt_join(tools.here,"../fixtures/tls_server_peer.go")),
+      push(push(md_words(),"GOWORK=off"),"CGO_ENABLED=0")) in
+    ; nw_certificates' P-256 root and leaf (a PKCS#8 key), the same key in SEC1
+    ; form, and the leaf issued again by a P-256 intermediate.
+    let certificates=nw_certificates(dir) in
+    let d=nw_openssl(dir,"ec|-in|@ec-leaf.key|-out|@ec-leaf-sec1.key") in
+    let e=nw_openssl(dir,"req|-new|-newkey|ec|-pkeyopt|ec_paramgen_curve:P-256|-nodes|-keyout|@ec-middle.key|-out|@ec-middle.csr|-subj|/CN=Neo EC Test Intermediate") in
+    let f=nw_issue(dir,"ec-middle","ec-middle","ec-ca","basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n") in
+    let g=nw_issue(dir,"ec-middle-leaf","ec-leaf","ec-middle",nw_leaf_extensions("DNS:localhost,IP:127.0.0.1")) in
+    let chain=fs_write(pt_join(dir,"ec-chain.pem"),concat(dv_read(pt_join(dir,"ec-middle-leaf.pem")),dv_read(pt_join(dir,"ec-middle.pem")))) in
+    let forms=dv_expect(nw_contains(dv_read(pt_join(dir,"ec-leaf.key")),"-----BEGIN PRIVATE KEY-----") &&
+      nw_contains(dv_read(pt_join(dir,"ec-leaf-sec1.key")),"-----BEGIN EC PRIVATE KEY-----"),"openssl did not write a PKCS#8 and a SEC1 key") in
+    let leaf="@ec-leaf.pem|@ec-leaf.key" in
+
+    ; openssl s_client. Offered both, the server takes AES-128-GCM where the processor has AES instructions
+    ; and ChaCha20-Poly1305 elsewhere; it prefers "h2" in its ALPN list.
+    let both=if aes_hardware() then "4865" else "4867" in
+    let both_name=if aes_hardware() then "TLS_AES_128_GCM_SHA256" else "TLS_CHACHA20_POLY1305_SHA256" in
+    let aes=ts_openssl_ok(t,"s_client, AES-128-GCM",concat(leaf,"|echo|h2,http/1.1"),"-ciphersuites|TLS_AES_128_GCM_SHA256|-servername|LocalHost|-alpn|http/1.1,h2","hello",
+      "Cipher is TLS_AES_128_GCM_SHA256","accepted suite=4865 alpn=h2 sni=localhost\nreceived hello\n") in
+    let named=dv_expect(nw_contains(aes.output,"ALPN protocol: h2\n"),ts_show("s_client ALPN",aes)) in
+    let chacha=ts_openssl_ok(t,"s_client, ChaCha20-Poly1305",concat(leaf,"|echo|http/1.1"),"-ciphersuites|TLS_CHACHA20_POLY1305_SHA256|-noservername|-alpn|h2,http/1.1","hello",
+      "Cipher is TLS_CHACHA20_POLY1305_SHA256","accepted suite=4867 alpn=http/1.1 sni=\nreceived hello\n") in
+    let none=ts_openssl_ok(t,"s_client, no ALPN at the server",concat(leaf,"|echo|-"),"-alpn|h2","hello","No ALPN negotiated",concat("accepted suite=",both," alpn= sni=")) in
+    let retry=ts_openssl_ok(t,"s_client, P-256 share first",concat(leaf,"|echo|-"),"-groups|P-256:X25519|-msg","hello","echo hello\n",concat("accepted suite=",both)) in
+    let retried=dv_expect(ts_count(retry.output,", ServerHello\n")==2 && ts_count(retry.output,", ClientHello\n")==2,ts_show("s_client HelloRetryRequest",retry)) in
+    let update=ts_openssl_ok(t,"s_client KeyUpdate, AES-128-GCM",concat(leaf,"|echo|-"),"-ciphersuites|TLS_AES_128_GCM_SHA256","one|K|two|k|three","echo three\n","received one\nreceived two\nreceived three\n") in
+    let updated=dv_expect(ts_count(update.output,"KEYUPDATE\n")==2 && nw_contains(update.output,"echo two\n"),ts_show("s_client KeyUpdate",update)) in
+    let update2=ts_openssl_ok(t,"s_client KeyUpdate, ChaCha20-Poly1305",concat(leaf,"|echo|-"),"-ciphersuites|TLS_CHACHA20_POLY1305_SHA256","one|K|two|k|three","echo three\n","received one\nreceived two\nreceived three\n") in
+    let chained=ts_openssl_ok(t,"s_client, intermediate chain",concat("@ec-chain.pem|@ec-leaf-sec1.key","|echo|-"),"-servername|localhost","hello","echo hello\n",concat("accepted suite=",both," alpn= sni=localhost\n")) in
+    let p256=ts_openssl(t,concat(leaf,"|echo|-"),"-groups|P-256","") in
+    let refused=dv_expect(nw_contains(p256.output,"handshake failure") && nw_contains(p256.notes,"rejected alert=40 code=71: the client does not support X25519\n"),ts_show("s_client, P-256 only",p256)) in
+    let suite=ts_openssl(t,concat(leaf,"|echo|-"),"-ciphersuites|TLS_AES_256_GCM_SHA384","") in
+    let unsuited=dv_expect(nw_contains(suite.output,"handshake failure") && nw_contains(suite.notes,"rejected alert=40 code=71: no common cipher suite"),ts_show("s_client, AES-256 only",suite)) in
+    let protocol=ts_openssl(t,concat(leaf,"|echo|h2"),"-alpn|spdy/3","") in
+    let unnamed=dv_expect(nw_contains(protocol.output,"no application protocol") && nw_contains(protocol.notes,"rejected alert=120 code=71: no common ALPN protocol\n"),ts_show("s_client, ALPN mismatch",protocol)) in
+    let shown=print_out("PASS openssl s_client: AES-128-GCM and ChaCha20-Poly1305, ALPN by server preference, SNI, HelloRetryRequest, KeyUpdate both ways, intermediate chain; P-256 only, AES-256 only and ALPN mismatch refused\n") in
+
+    ; curl, HTTP/1.1 over each suite (it offers h2 first; the server speaks only http/1.1).
+    let curl=bd_find_tool("curl") in let found=dv_expect(len(curl)>0,"curl is required on PATH") in
+    let web="-sS|--cacert|@ec-ca.pem|--resolve|localhost:PORT:127.0.0.1|-w|%{http_version} %{http_code} %{ssl_verify_result}\n|https://localhost:PORT/hello" in
+    let h=ts_expect(t,"curl, AES-128-GCM",concat(leaf,"|http|http/1.1"),8000,curl,concat("--tls13-ciphers|TLS_AES_128_GCM_SHA256|",web),"hello from Neo over http/1.1\n1.1 200 0\n","accepted suite=4865 alpn=http/1.1 sni=localhost\nreceived GET /hello HTTP/1.1\nclosed\n") in
+    let i=ts_expect(t,"curl, ChaCha20-Poly1305",concat(leaf,"|http|http/1.1"),8000,curl,concat("--tls13-ciphers|TLS_CHACHA20_POLY1305_SHA256|",web),
+      "hello from Neo over http/1.1\n1.1 200 0\n","accepted suite=4867 alpn=http/1.1 sni=localhost\nreceived GET /hello HTTP/1.1\nclosed\n") in
+    let shown=print_out("PASS curl: HTTPS GET over HTTP/1.1 with AES-128-GCM and with ChaCha20-Poly1305\n") in
+
+    ; Go crypto/tls.
+    let go="-mode|client|-port|PORT|-ca|@ec-ca.pem" in
+    let j=ts_expect(t,"Go",concat(leaf,"|echo|h2,http/1.1"),8000,t.peer,concat(go,"|-alpn|http/1.1,h2"),concat("hrr false\nsuite ",both_name,"\nalpn h2\nreply echo Go TLS\n"),
+      concat("accepted suite=",both," alpn=h2 sni=localhost\nreceived Go TLS\nclosed\n")) in
+    let k=ts_expect(t,"Go, 1 MiB mirrored",concat(leaf,"|mirror|-"),15000,t.peer,concat(go,"|-bulk|1048577"),"mirrored 1048577 bytes\n","mirrored 1048577\n") in
+    let l=ts_expect(t,"Go, intermediate chain",concat("@ec-chain.pem|@ec-leaf.key","|echo|-"),8000,t.peer,go,"reply echo Go TLS\n","received Go TLS\nclosed\n") in
+    let m=ts_expect(t,"Go, P-256 only",concat(leaf,"|echo|-"),8000,t.peer,concat(go,"|-curves|p256"),"error remote error: tls: handshake failure\n","rejected alert=40 code=71: the client does not support X25519\n") in
+    let shown=print_out("PASS Go crypto/tls: handshake, ALPN, intermediate chain, 1 MiB mirrored; P-256 only refused\n") in
+
+    ; Neo's own client: prints what it read, or why it rejected the server.
+    let n=ts_expect(t,"Neo client",concat(leaf,"|echo|h2,http/1.1"),8000,t.client,"PORT|@ec-ca.der|localhost","echo Neo TLS\n","alpn=http/1.1 sni=localhost\nreceived Neo TLS\nclosed\n") in
+    let o=ts_expect(t,"Neo client, SEC1 key and intermediate chain","@ec-chain.pem|@ec-leaf-sec1.key|echo|-",8000,t.client,"PORT|@ec-ca.der|localhost","echo Neo TLS\n","received Neo TLS\nclosed\n") in
+    let p=ts_expect(t,"Neo client, another root",concat(leaf,"|echo|-"),8000,t.client,"PORT|@ca.der|localhost","rejected:TLS certificate chain, time or hostname rejected\n","rejected alert=0 code=5: ") in
+    let shown=print_out("PASS Neo client: handshake and echo, SEC1 key, intermediate chain; a server under another root rejected\n") in
+
+    ; The hand-written client. First what must work.
+    let q=ts_raw(t,"ok","certificate verify ok\nfinished ok\nreply echo raw TLS\nclosed\n","accepted suite=4865 alpn= sni=\nreceived raw TLS\nclosed\n") in
+    let r=ts_raw(t,"fragment","finished ok\nreply echo raw TLS\nclosed\n","received raw TLS\nclosed\n") in
+    let s=ts_raw(t,"hrr","hrr\ncertificate verify ok\nfinished ok\nreply echo raw TLS\nclosed\n","received raw TLS\nclosed\n") in
+    let u=ts_raw(t,"keyupdate","finished ok\nkeyupdate answered\nreply echo raw TLS\nclosed\n","received raw TLS\nclosed\n") in
+    ; The client's Finished.
+    let v=ts_raw(t,"finished","finished ok\nalert 51\n","rejected alert=51 code=74: TLS Finished rejected\n") in
+    let w=ts_raw(t,"tag","finished ok\nalert 20\n","rejected alert=20 code=74: TLS record authentication failed\n") in
+    let x=ts_raw(t,"no-finished","finished ok\nalert 10\n","rejected alert=10 code=71: ") in
+    ; Negotiation.
+    let y=ts_raw(t,"nosuite","alert 40\n","rejected alert=40 code=71: no common cipher suite") in
+    let z=ts_raw(t,"nogroup","alert 40\n","rejected alert=40 code=71: the client does not support X25519\n") in
+    let a2=ts_raw(t,"noscheme","alert 40\n","rejected alert=40 code=71: the client does not accept ecdsa_secp256r1_sha256\n") in
+    let b2=ts_raw(t,"notls13","alert 70\n","rejected alert=70 code=71: the client does not offer TLS 1.3\n") in
+    let c2=ts_raw(t,"nosigalgs","alert 109\n","rejected alert=109 code=71: ") in
+    let d2=ts_raw(t,"alpn","alert 120\n","rejected alert=120 code=71: no common ALPN protocol\n") in
+    let e2=ts_raw(t,"hrr-noshare","hrr\nalert 47\n","rejected alert=47 code=71: the second ClientHello does not answer the HelloRetryRequest\n") in
+    let f2=ts_raw(t,"hrr-changed","hrr\nalert 47\n","rejected alert=47 code=71: the second ClientHello does not answer the HelloRetryRequest\n") in
+    ; Malformed ClientHellos.
+    let g2=ts_raw(t,"compression","alert 47\n","rejected alert=47 code=71: ") in
+    let h2=ts_raw(t,"duplicate","alert 47\n","rejected alert=47 code=71: repeated ClientHello extension\n") in
+    let i2=ts_raw(t,"duplicate-unknown","alert 47\n","rejected alert=47 code=71: repeated ClientHello extension\n") in
+    let j2=ts_raw(t,"name","alert 47\n","rejected alert=47 code=71: invalid server name\n") in
+    let k2=ts_raw(t,"psk-first","alert 47\n","rejected alert=47 code=71: pre_shared_key is not the last ClientHello extension\n") in
+    let l2=ts_raw(t,"badshare","alert 47\n","rejected alert=47 code=71: malformed key_share extension\n") in
+    let m2=ts_raw(t,"lowshare","alert 47\n","rejected alert=47 code=71: invalid X25519 key share\n") in
+    let n2=ts_raw(t,"trailing","alert 50\n","rejected alert=50 code=71: malformed ClientHello\n") in
+    let o2=ts_raw(t,"not-hello","alert 10\n","rejected alert=10 code=71: expected a ClientHello\n") in
+    let p2=ts_raw(t,"ccs-first","alert 10\n","rejected alert=10 code=71: unexpected TLS change-cipher-spec\n") in
+    let q2=ts_raw(t,"garbage","alert 10\n","rejected alert=10 code=71: invalid TLS record header\n") in
+    ; Size and time.
+    let r2=ts_raw(t,"oversized","alert 22\n","rejected alert=22 code=27: TLS ClientHello exceeds 16 KiB\n") in
+    let s2=ts_raw(t,"truncated","closed\n","rejected alert=0 code=5: TLS transport closed without an authenticated close\n") in
+    let u2=ts_raw(t,"stall","closed\n","rejected alert=0 code=110: I/O deadline elapsed\n") in
+    let shown=print_out("PASS hand-written client: 29 cases: handshake, fragmented ClientHello, HelloRetryRequest, KeyUpdate; corrupted Finished and tag; no common suite, group, scheme, version or protocol; malformed, oversized and truncated ClientHellos; a stalled client\n") in
+
+    ; Configurations the server must not start with.
+    let v2=ts_config(t,"leaf.pem","leaf.key","not a P-256 key") in
+    let w2=ts_config(t,"ec-leaf.pem","ec-ca.key","does not match the leaf certificate") in
+    let x2=ts_config(t,"ec-leaf.key","ec-leaf.key","no CERTIFICATE block") in
+    let shown=print_out("PASS configuration: an RSA key, a key of another certificate and a missing chain are refused\n") in
+    dv_clean(dir)

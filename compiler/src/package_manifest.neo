@@ -37,10 +37,13 @@ fn pk_version(borrow version:Arr u8 _) -> bool
       loop (i=patch+1, ok=true) while ok && i<len(version)
         next (i+1,let c=tx_byte(version,i) in pk_alpha(c) || pk_digit(c) || c==45 || c==46) yield ok))
 
-type PkSpec = { alias:Arr u8 _, path:Arr u8 _, version:Arr u8 _ }
+; A dependency is a local path, or a git repository at a tag (`git` and `tag`
+; set): that one lives in .neo/git/<alias>-<tag> beside the manifest that asks
+; for it, where `neo pkg fetch` puts it, and is a path dependency from then on.
+type PkSpec = { alias:Arr u8 _, path:Arr u8 _, version:Arr u8 _, git:Arr u8 _, tag:Arr u8 _ }
 type PkMeta = { name:Arr u8 _, version:Arr u8 _, entry:Arr u8 _, has_entry:bool, specs:Arr PkSpec _, error:Arr u8 _ }
 fn pk_meta_empty() -> PkMeta
-  = PkMeta { name="", version="", entry="", has_entry=false, specs=arr(i in 0..0) PkSpec { alias="",path="",version="" }, error="" }
+  = PkMeta { name="", version="", entry="", has_entry=false, specs=arr(i in 0..0) PkSpec { alias="",path="",version="",git="",tag="" }, error="" }
 fn pk_field(borrow fields:Arr TmPackageField _, i:i64) -> TmPackageField
   = if i>=0 && i<len(fields) then fields[i] else TmPackageField { path=tm_words(),value="",kind=0 }
 fn pk_path_prefix(borrow left:Arr Arr u8 _ _, borrow right:Arr Arr u8 _ _) -> bool
@@ -50,18 +53,29 @@ fn pk_path_prefix(borrow left:Arr Arr u8 _ _, borrow right:Arr Arr u8 _ _) -> bo
 fn pk_dep_error(borrow alias:Arr u8 _) -> Arr u8 _
   = concat("dependency ",alias," requires only path and exact version")
 
-type PkSpecRead = { path:Arr u8 _, version:Arr u8 _, has_path:bool, has_version:bool, error:Arr u8 _ }
+type PkSpecRead = { path:Arr u8 _, version:Arr u8 _, has_path:bool, has_version:bool, error:Arr u8 _, git:Arr u8 _, tag:Arr u8 _ }
+; A tag: 1 to 128 letters, digits, dots, underscores, pluses and hyphens, starting with a letter or digit.
+fn pk_tag(borrow tag:Arr u8 _) -> bool
+  = len(tag)>=1 && len(tag)<=128 && (pk_alpha(tx_byte(tag,0)) || pk_digit(tx_byte(tag,0))) && loop (i=0, ok=true) while ok && i<len(tag)
+      next (i+1,let c=tx_byte(tag,i) in pk_alpha(c) || pk_digit(c) || c==45 || c==46 || c==95 || c==43) yield ok
+; A repository address: printable, no spaces, and not something git would read as an option.
+fn pk_git(borrow address:Arr u8 _) -> bool
+  = len(address)>=1 && len(address)<=2048 && tx_byte(address,0)!=45 && loop (i=0, ok=true) while ok && i<len(address)
+      next (i+1,let c=tx_byte(address,i) in c>32 && c<127) yield ok
+fn pk_git_path(borrow alias:Arr u8 _, borrow tag:Arr u8 _) -> Arr u8 _ = concat(".neo/git/",alias,"-",tag)
 fn pk_read_spec(borrow fields:Arr TmPackageField _, borrow alias:Arr u8 _, strict:bool) -> PkSpecRead
-  = loop (i=0, spec=PkSpecRead { path="",version="",has_path=false,has_version=false,error="" })
+  = loop (i=0, spec=PkSpecRead { path="",version="",has_path=false,has_version=false,error="",git="",tag="" })
       while i<len(fields) && len(spec.error)==0
       next (i+1, let field=pk_field(fields,i) in let keys=field.path in
         if len(keys)<2 || !tx_equal(tx_word(keys,0),"dependencies") || !tx_equal(tx_word(keys,1),alias) then spec
         else if len(keys)==2 then
           if field.kind==2 || field.kind==4 then spec else spec with { error=pk_dep_error(alias) }
         else let key=tx_word(keys,2) in
-        if !tx_equal(key,"path") && !tx_equal(key,"version") then
+        if !tx_equal(key,"path") && !tx_equal(key,"version") && !tx_equal(key,"git") && !tx_equal(key,"tag") then
           if strict then spec with { error=pk_dep_error(alias) } else spec
         else if len(keys)!=3 || field.kind!=1 then spec with { error=concat("dependency path and version must be strings: ",alias) }
+        else if tx_equal(key,"git") then spec with { git=field.value }
+        else if tx_equal(key,"tag") then spec with { tag=field.value }
         else if tx_equal(key,"path") then spec with { path=field.value, has_path=true }
         else spec with { version=field.value, has_version=true }) yield spec
 
@@ -104,10 +118,14 @@ effect(fs,unsafe) fn pk_metadata(borrow root:Arr u8 _, strict:bool) -> PkMeta
       next (i+1,let alias=tx_word(data.aliases,i) in let spec=pk_read_spec(fields,alias,strict) in
         if strict && !pk_name(alias) then meta with { error=pk_dep_error(alias) }
         else if len(spec.error)>0 then meta with { error=spec.error }
+        else if len(spec.git)>0 || len(spec.tag)>0 then
+          (if spec.has_path || !spec.has_version then meta with { error=concat("dependency ",alias," requires git, tag and exact version, without path") }
+           else if !pk_git(spec.git) || !pk_tag(spec.tag) then meta with { error=concat("invalid git address or tag: ",alias) }
+           else meta with { specs=push(meta.specs,PkSpec { alias=alias,path=pk_git_path(alias,spec.tag),version=spec.version,git=spec.git,tag=spec.tag }) })
         else if !spec.has_path || !spec.has_version then meta with { error=pk_dep_error(alias) }
         else if tx_has(spec.path,0) then meta with { error=concat("invalid dependency path: ",alias) }
-        else meta with { specs=push(meta.specs,PkSpec { alias=alias,path=spec.path,version=spec.version }) }) yield meta
+        else meta with { specs=push(meta.specs,PkSpec { alias=alias,path=spec.path,version=spec.version,git="",tag="" }) }) yield meta
 
 fn pk_identity(borrow meta:PkMeta) -> Arr u8 _ = concat(meta.name,"@",meta.version)
 fn pk_spec(borrow specs:Arr PkSpec _, i:i64) -> PkSpec
-  = if i>=0 && i<len(specs) then specs[i] else PkSpec { alias="",path="",version="" }
+  = if i>=0 && i<len(specs) then specs[i] else PkSpec { alias="",path="",version="",git="",tag="" }

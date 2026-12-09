@@ -1,0 +1,52 @@
+import "std:aes"
+import "std:io"
+import "std:sha256"
+import "std:strings"
+; AES-128-GCM at every length where the fast path changes how it works: whole
+; steps of sixteen blocks, of eight, single blocks and a partial last block,
+; each with four lengths of associated data. The fast seal must equal the
+; portable one (up to 4200 bytes, which the portable code does in reasonable
+; time), open again both ways, and refuse a flipped bit and other associated
+; data, and the calls that take a prepared key must agree with all of it.
+; The digest of all sealed texts is the one tests/fixtures/aes_gcm_sizes.go
+; prints with Go's crypto/cipher.
+type Sum = { bad:i64, stream:Sha256Stream }
+fn hex(borrow bytes:Arr u8 _) -> Arr u8 _
+  = loop (i=0, out="") while i<len(bytes)
+      next (i+1,let b=str_byte(bytes,i) in concat(out,str_slice("0123456789abcdef",b/16,b/16+1),str_slice("0123456789abcdef",b%16,b%16+1))) yield out
+fn fault(fine:bool) -> i64 = if fine then 0 else 1
+effect(unsafe) fn step(move s:Sum, size:i64, extra:i64, kept:ptr) -> Sum
+  = check size>=0 && extra>=0 in
+    let key=arr(i in 0..16) u8(bit_and(i*7+3,255)) in let nonce=arr(i in 0..12) u8(bit_and(size*5+extra+i,255)) in
+    let aad=arr(i in 0..extra) u8(bit_and(i*13+1,255)) in let text=arr(i in 0..size) u8(bit_and(i*31+size,255)) in
+    let first=aes128_gcm_seal_fast(key,nonce,aad,text) in if !first.ok then s with { bad=s.bad+100 } else
+    let wire=first.value in let slow=if size<=4200 then aes128_gcm_seal(key,nonce,aad,text) else first in
+    let opened=aes128_gcm_open_fast(key,nonce,aad,wire) in
+    let room=byte_uninit(size+16) in let into=aes128_gcm_open_into(key,nonce,aad,wire,data(room)) in
+    let at=(size*7+extra)%(size+16) in
+    let broken=arr(i in 0..len(wire)) u8(bit_xor(str_byte(wire,i),if i==at then 1 else 0)) in
+    let refused=aes128_gcm_open_fast(key,nonce,aad,broken) in let other=aes128_gcm_open_fast(key,nonce,concat(aad,"x"),wire) in
+    ; The same with a prepared key: laid out here for this key, reused by the
+    ; next two calls, then laid out again for another key.
+    let kept_seal=aes128_gcm_seal_kept(kept,key,nonce,aad,text) in let kept_open=aes128_gcm_open_kept(kept,key,nonce,aad,wire) in
+    let room2=byte_uninit(size+16) in let kept_into=aes128_gcm_open_into_kept(kept,key,nonce,aad,wire,data(room2)) in
+    let kept_refused=aes128_gcm_open_kept(kept,key,nonce,aad,broken) in
+    let key2=arr(i in 0..16) u8(bit_and(i*11+size,255)) in
+    let second=aes128_gcm_seal_fast(key2,nonce,aad,text) in let kept_second=aes128_gcm_seal_kept(kept,key2,nonce,aad,text) in
+    let kept_faults=fault(kept_seal.ok && crypto_equal(kept_seal.value,wire))+fault(kept_open.ok && crypto_equal(kept_open.value,text))+
+      fault(kept_into.ok && kept_into.value==size && crypto_equal(str_slice(room2,0,size),text))+
+      fault(!kept_refused.ok && kept_refused.error.code==74)+
+      fault(second.ok && kept_second.ok && crypto_equal(second.value,kept_second.value) && !crypto_equal(second.value,wire)) in
+    let faults=kept_faults+fault(len(wire)==size+16)+fault(slow.ok && crypto_equal(slow.value,wire))+fault(opened.ok && crypto_equal(opened.value,text))+
+      fault(into.ok && into.value==size && crypto_equal(str_slice(room,0,size),text))+
+      fault(!refused.ok && refused.error.code==74)+fault(!other.ok && other.error.code==74) in
+    Sum { bad=s.bad+faults, stream=sha256_stream_add(s.stream,wire) }
+effect(unsafe,fs) fn main() -> unit
+  = let sizes="\x00\x00\x00\x00\x00\x01\x00\x00\x0f\x00\x00\x10\x00\x00\x11\x00\x00\x1f\x00\x00\x7f\x00\x00\x80\x00\x00\x81\x00\x00\xff\x00\x01\x00\x00\x01\x01\x00\x01\xff\x00\x03\xff\x00\x04\x00\x00\x04\x01\x00\x04\x0f\x00\x04\x10\x00\x04\xff\x00\x05\x00\x00\x05\x01\x00\x05\xff\x00\x07\xff\x00\x08\x00\x00\x0f\xff\x00\x10\x00\x00\x10\x11\x00\x40\x00\x00\x40\x01\x00\x40\x11\x00\x4e\x20\x01\x11\x71" in let count=len(sizes)/3 in
+    let kept=arr(i in 0..512) u8(0) in
+    let s=loop (c=0, s=Sum { bad=0, stream=sha256_stream_start() }) while c<count*4
+      next (c+1,let at=c/4*3 in step(s,str_byte(sizes,at)*65536+str_byte(sizes,at+1)*256+str_byte(sizes,at+2),
+        if c%4==0 then 0 else if c%4==1 then 5 else if c%4==2 then 13 else 37,data(kept))) yield s in
+    let alive=len(kept) in
+    let printed=print_out(concat("AES-GCM sizes ",if s.bad==0 then "OK " else concat("FAILED ",int_text(s.bad)," "),
+      int_text(count*4)," ",hex(sha256_stream_finish(s.stream)),"\n")) in noop()

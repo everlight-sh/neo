@@ -2,14 +2,50 @@ import "std:fs"
 import "std:io"
 import "build.neo"
 import "packages.neo"
+import "package_manifest.neo"
+import "package_source.neo"
+import "paths.neo"
+import "project_fs.neo"
+import "test_process.neo"
 import "text.neo"
 
 fn pk_action(borrow action:Arr u8 _) -> bool
-  = tx_equal(action,"lock") || tx_equal(action,"verify") || tx_equal(action,"vendor")
+  = tx_equal(action,"lock") || tx_equal(action,"verify") || tx_equal(action,"vendor") || tx_equal(action,"fetch")
+
+; Clones a repository at a tag into target, through a directory beside it so
+; that a clone cut short leaves nothing that looks fetched. "" or the error.
+effect fn pk_clone(borrow spec:PkSpec, borrow target:Arr u8 _) -> Arr u8 _
+  = let git=bd_find_tool("git") in if len(git)==0 then "git is not on PATH" else
+    let made=pf_mkdirs(pt_parent(target)) in if !made.ok then concat("cannot create ",pt_parent(target)) else
+    let stage=concat(target,".partial") in
+    let cleared=if pf_kind(stage,false)>=0 then pk_remove_stage(stage) else noop() in
+    let arguments=push(push(push(push(push(push(push(push(push(push(md_words(),"-c"),"protocol.ext.allow=never"),"clone"),"--quiet"),"--depth"),"1"),"--branch"),spec.tag),"--"),spec.git) in
+    let ran=nt_process(git,push(arguments,stage),env_list(),600000,65536) in
+    if !ran.ok || ran.code!=0 then
+      let cleared=if pf_kind(stage,false)>=0 then pk_remove_stage(stage) else noop() in
+      concat("cannot fetch ",spec.alias," at ",spec.tag,": ",if ran.timeout then "timed out" else if len(ran.errors)>0 then ran.errors else "git failed")
+    else let moved=fs_rename(stage,target) in if moved.ok then "" else concat("cannot place ",target)
+type PkFetched = { count:i64, error:Arr u8 _ }
+; Fetches the git dependencies of the package in dir, then those of every
+; package it depends on.
+effect fn pk_fetch(borrow dir:Arr u8 _, depth:i64, move done:PkFetched) -> PkFetched
+  = let meta=pk_metadata(dir,true) in if len(meta.error)>0 then done with { error=meta.error } else
+    if depth>32 then done with { error="dependencies nest too deeply" } else
+    loop (i=0, state=done) while i<len(meta.specs) && len(state.error)==0 next (i+1,
+      let spec=pk_spec(meta.specs,i) in let target=pt_join(dir,spec.path) in
+      let missing=len(spec.git)>0 && pf_kind(target,true)!=4 in
+      let cloned=if missing then pk_clone(spec,target) else "" in
+      if len(cloned)>0 then state with { error=cloned } else
+      pk_fetch(pt_realpath(target),depth+1,state with { count=state.count+(if missing then 1 else 0) })) yield state
+effect fn pk_fetch_command(borrow root:Arr u8 _) -> unit
+  = let fetched=pk_fetch(root,0,PkFetched { count=0,error="" }) in
+    if len(fetched.error)>0 then bd_error(fetched.error) else
+    let shown=print_out(concat("{\"action\": \"fetch\", \"ok\": true, \"fetched\": ",int_text(fetched.count),"}\n")) in noop()
 
 effect fn pk_command(borrow action:Arr u8 _, borrow input:Arr u8 _) -> unit
   = let project=pk_root(input) in if !project.ok then bd_error(project.error.message) else
-    let root=project.value in let creating=tx_equal(action,"lock") in let vendoring=tx_equal(action,"vendor") in
+    let root=project.value in if tx_equal(action,"fetch") then pk_fetch_command(root) else
+    let creating=tx_equal(action,"lock") in let vendoring=tx_equal(action,"vendor") in
     let lock=if creating then pk_create(root) else pk_verify(root) in
     let result=if len(lock.error)==0 && vendoring then pk_vendor(root,lock.value) else lock in
     if len(result.error)>0 then bd_error(result.error) else

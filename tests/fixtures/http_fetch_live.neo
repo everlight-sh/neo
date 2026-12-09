@@ -1,0 +1,96 @@
+import "std:io"
+import "std:http_fetch"
+import "std:async"
+import "std:arena"
+
+; http_fetch against a server in this process on 127.0.0.1 and ::1: redirect
+; chains across origins and address families, method changes, credentials
+; dropped across origins, the redirect limit, and gzip and deflate bodies.
+
+fn header_of(borrow request:Arr u8 n,borrow name:Arr u8 m) -> Arr u8 _
+  = let lower=http_lower(request) in let at=str_find(lower,concat("\r\n",name,": ")) in if !at.present then "" else
+    let start=at.value+len(name)+4 in let rest=str_slice(request,start,n) in let end=str_find(rest,"\r\n") in
+    if end.present then str_slice(rest,0,end.value) else rest
+fn reply(status:i64,borrow extra:Arr u8 n,borrow body:Arr u8 m) -> Arr u8 _
+  = concat("HTTP/1.1 ",int_text(status)," X\r\nContent-Length: ",int_text(m),"\r\nConnection: close\r\n",extra,"\r\n",body)
+; The response to one request. six is the port of the IPv6 listener.
+fn respond(borrow request:Arr u8 n,six:i64) -> Arr u8 _
+  = let space=str_find(request," ") in let method=str_slice(request,0,if space.present then space.value else 0) in
+    let rest=str_slice(request,len(method)+1,n) in let stop=str_find(rest," ") in let path=str_slice(rest,0,if stop.present then stop.value else 0) in
+    let head=str_find(request,"\r\n\r\n") in let body=if head.present then str_slice(request,head.value+4,n) else "" in
+    let seen=concat(method," ",path," auth=",header_of(request,"authorization")," type=",header_of(request,"content-type")," host=",header_of(request,"host")," body=",body) in
+    if str_equal(path,"/start") then reply(302,"Location: hop/one?x=1\r\n","") else
+    if str_equal(path,"/hop/one?x=1") then reply(301,concat("Location: http://[::1]:",int_text(six),"/final\r\n"),"") else
+    if str_equal(path,"/final") then let packed=gzip_encode(concat("final ",seen),6) in reply(200,"Content-Encoding: gzip\r\n",packed.value) else
+    if str_equal(path,"/deflate") then let packed=zlib_encode(concat("deflated ",seen),6) in reply(200,"Content-Encoding: deflate\r\n",packed.value) else
+    if str_equal(path,"/post") then reply(303,"Location: /echo\r\n","ignored") else
+    if str_equal(path,"/moved") then reply(301,"Location: /echo\r\n","") else
+    if str_equal(path,"/keep") then reply(307,"Location: /echo\r\n","") else
+    if str_equal(path,"/loop") then reply(302,"Location: /loop\r\n","") else
+    if str_equal(path,"/bad") then reply(200,"Content-Encoding: gzip\r\n","not gzip") else
+    if str_equal(path,"/echo") then reply(200,"",seen) else reply(404,"","none")
+fn complete(borrow request:Arr u8 n) -> bool
+  = let head=str_find(request,"\r\n\r\n") in if !head.present then false else
+    let length=int_parse(header_of(str_slice(request,0,head.value+2),"content-length")) in n>=head.value+4+(if length.ok then length.value else 0)
+effect fn serve_one(listener:Listener,six:i64,deadline:i64) -> i64
+  = using peer=listener_try_accept(listener) in let status=socket_status(peer) in if !status.ok then 0 else
+    let request=loop(text="",failed=false) while !failed && !complete(text) next(
+      let part=socket_read(peer,deadline) in if part.ok && len(part.value)>0 then concat(text,part.value) else text,
+      false) yield text in
+    let sent=socket_write(peer,respond(request,six),deadline) in 1
+; Serves both listeners until cancelled. capture: the two ports "four six".
+private effect(fs,net,env,time,process) fn server(capture:Arr u8 n)->Arr u8 _
+  = let space=str_find(capture," ") in let four=int_parse(str_slice(capture,0,space.value)) in let six=int_parse(str_slice(capture,space.value+1,n)) in
+    let deadline=deadline_after(20000) in
+    using a=tcp_listen("127.0.0.1",four.value,16) in using b=tcp_listen("::1",six.value,16) in
+    let ready=listener_status(a) in let ready6=listener_status(b) in if !ready.ok || !ready6.ok then "listen failed" else
+    loop(served=0) while !async_cancelled() next(
+      let x=serve_one(a,six.value,deadline.value) in let y=serve_one(b,six.value,deadline.value) in
+      let paused=if x+y==0 then sleep_ms(1) else int_ok(0) in served+x+y) yield int_text(served)
+fn show(result:HttpFetch) -> Arr u8 _
+  = if !result.ok then concat("error ",int_text(result.error.code)," hops=",int_text(result.redirects)) else
+    concat(int_text(result.status)," hops=",int_text(result.redirects)," url=",result.url," [",result.body,"]")
+private effect(fs,net,env,time,process) fn client(capture:Arr u8 n)->Arr u8 _
+  = let space=str_find(capture," ") in let four=str_slice(capture,0,space.value) in let six=str_slice(capture,space.value+1,n) in
+    using arena=new_arena(16) in let none=arr(i in 0..0) x509_parse("") in let options=http_fetch_options() with { timeout=5000 } in
+    let base=concat("http://127.0.0.1:",four) in
+    let secret=arr(i in 0..2) if i==0 then HttpHeader { name="Authorization",value="Bearer s3" } else HttpHeader { name="Content-Type",value="text/plain" } in
+    let a=http_fetch(arena,"GET",concat(base,"/start"),"",secret,none,options) in
+    let b=http_fetch(arena,"POST",concat(base,"/post"),"payload",secret,none,options) in
+    let c=http_fetch(arena,"POST",concat(base,"/keep"),"payload",secret,none,options) in
+    let d=http_fetch(arena,"POST",concat(base,"/moved"),"payload",secret,none,options) in
+    let e=http_fetch(arena,"GET",concat(base,"/loop"),"",secret,none,options with { redirects=3 }) in
+    let f=http_fetch(arena,"GET",concat(base,"/start"),"",secret,none,options with { redirects=0 }) in
+    let g=http_fetch(arena,"GET",concat("http://[::1]:",six,"/deflate"),"",secret,none,options) in
+    let h=http_fetch(arena,"GET",concat(base,"/final"),"",secret,none,options with { decode=false }) in
+    let i=http_fetch(arena,"GET",concat(base,"/bad"),"",secret,none,options) in
+    let j=http_get(arena,concat(base,"/echo")) in
+    let k=http_fetch(arena,"GET","gopher://x/","",secret,none,options) in
+    concat(show(a),"\n",show(b),"\n",show(c),"\n",show(d),"\n",show(e),"\n",show(f),"\n",show(g),"\n",
+      if h.ok && h.wire==len(h.body) && len(h.body)>10 && str_byte(h.body,0)==31 then "raw gzip kept" else "raw gzip lost","\n",show(i),"\n",show(j),"\n",show(k),"\n")
+effect fn free_port(borrow host:Arr u8 n) -> i64
+  = using probe=tcp_listen(host,0,1) in let status=listener_status(probe) in if !status.ok then 0-status.error.code else listener_port(probe).value
+
+effect fn main() -> unit
+  = let four=free_port("127.0.0.1") in let six=free_port("::1") in
+    if six<=0 then let skipped=print_out("http fetch live SKIP (no IPv6 loopback)\n") in noop() else
+    check four>0 in let ports=concat(int_text(four)," ",int_text(six)) in let deadline=deadline_after(20000) in
+    using serving=async_bytes(function(server),ports,deadline.value) in
+    using asking=async_bytes(function(client),ports,deadline.value) in
+    let answers=async_bytes_await(asking,deadline.value) in check answers.ok in
+    let stopped=async_bytes_cancel(serving) in
+    let f=int_text(four) in let s=int_text(six) in
+    let want=concat(
+      "200 hops=2 url=http://[::1]:",s,"/final [final GET /final auth= type=text/plain host=[::1]:",s," body=]\n",
+      "200 hops=1 url=http://127.0.0.1:",f,"/echo [GET /echo auth=Bearer s3 type= host=127.0.0.1:",f," body=]\n",
+      "200 hops=1 url=http://127.0.0.1:",f,"/echo [POST /echo auth=Bearer s3 type=text/plain host=127.0.0.1:",f," body=payload]\n",
+      concat("200 hops=1 url=http://127.0.0.1:",f,"/echo [GET /echo auth=Bearer s3 type= host=127.0.0.1:",f," body=]\n",
+      "error 40 hops=3\n",
+      "302 hops=0 url=http://127.0.0.1:",f,"/start []\n",
+      "200 hops=0 url=http://[::1]:",s,"/deflate [deflated GET /deflate auth=Bearer s3 type=text/plain host=[::1]:",s," body=]\n",
+      concat("raw gzip kept\n","error 22 hops=0\n",
+      "200 hops=0 url=http://127.0.0.1:",f,"/echo [GET /echo auth= type= host=127.0.0.1:",f," body=]\n",
+      "error 22 hops=0\n"))) in
+    let shown=if str_equal(answers.value,want) then int_ok(0) else print_error(concat("got:\n",answers.value,"want:\n",want)) in
+    check str_equal(answers.value,want) in
+    let done=print_out("http fetch live OK\n") in noop()

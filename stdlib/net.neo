@@ -17,6 +17,82 @@ fn net_ipv4 (host: Arr u8 n) -> Arr i64 _
         else (str_byte(text, i) >= 48 && str_byte(text, i) <= 57) && digits < 3 && acc * 10 + str_byte(text, i) - 48 <= 255,
         if (i == len(text) || str_byte(text, i) == 46) && part >= 0 && part < 4 then set(result, part, acc) else result)
       yield if valid && part == 4 then result else arr(i in 0..0) i
+private fn net_hex (byte: i64) -> i64
+  = if byte >= 48 && byte <= 57 then byte - 48 else if byte >= 97 && byte <= 102 then byte - 87 else if byte >= 65 && byte <= 70 then byte - 55 else -1
+private type NetGroups = { count: i64, acc: i64, digits: i64, gap: i64, valid: bool, groups: Arr i64 _ }
+private fn net_group_store (move state: NetGroups) -> NetGroups
+  = let at = state.count in if at < 0 || at >= 8 || at >= len(state.groups) then state with { valid = false } else
+    NetGroups { count = at + 1, acc = 0, digits = 0, gap = state.gap, valid = state.valid, groups = set(state.groups, at, state.acc) }
+private fn net_group_step (move state: NetGroups, borrow text: Arr u8 n, i: i64) -> NetGroups
+  = let byte = if i < n then str_byte(text, i) else 58 in
+    if byte != 58 then let digit = net_hex(byte) in
+      if digit < 0 || state.digits >= 4 then state with { valid = false } else state with { acc = state.acc * 16 + digit, digits = state.digits + 1 }
+    else if state.digits > 0 then net_group_store(state)
+    else if i == n then state with { valid = n >= 2 && str_byte(text, n - 1) == 58 && str_byte(text, n - 2) == 58 }
+    else if i == 0 then state with { valid = n >= 2 && str_byte(text, 1) == 58 }
+    else if str_byte(text, i - 1) == 58 && state.gap < 0 then state with { gap = state.count }
+    else state with { valid = false }
+private fn net_hex_group (value: i64) -> Arr u8 _
+  = let digits = "0123456789abcdef" in
+    loop (shift = 12, out = "") while shift >= 0
+      next (shift - 4, let d = bit_and(shift_right(value, shift), 15) in if d == 0 && len(out) == 0 && shift > 0 then out else concat(out, str_slice(digits, d, d + 1))) yield out
+; The 16 bytes of an IPv6 address written as text (RFC 4291: eight groups of up
+; to four hex digits, one "::" for a run of zero groups, an optional dotted
+; IPv4 tail, optional square brackets), or an empty array. No zone identifier.
+fn net_ipv6 (host: Arr u8 n) -> Arr u8 _
+  = let bare = if n >= 2 && str_byte(host, 0) == 91 && str_byte(host, n - 1) == 93 then str_slice(host, 1, n - 1) else host in
+    let size = len(bare) in
+    if size < 2 || size > 45 then "" else
+    let last = loop (i = size - 1) while i >= 0 && str_byte(bare, i) != 58 next (i - 1) yield i in
+    if last < 0 then "" else
+    let tail = str_slice(bare, last + 1, size) in let dotted = str_find(tail, ".").present in
+    let quad = if dotted then net_ipv4(tail) else arr(i in 0..0) i in
+    if dotted && (len(quad) != 4 || str_equal(tail, "localhost")) then "" else
+    let text = if !dotted then bare else check len(quad) == 4 in
+      concat(str_slice(bare, 0, last + 1), net_hex_group(quad[0] * 256 + quad[1]), ":", net_hex_group(quad[2] * 256 + quad[3])) in
+    let m = len(text) in
+    let parsed = loop (i = 0, state = NetGroups { count = 0, acc = 0, digits = 0, gap = -1, valid = true, groups = arr(j in 0..8) 0 }) while state.valid && i <= m
+      next (i + 1, net_group_step(state, text, i)) yield state in
+    let count = parsed.count in let gap = parsed.gap in let groups = parsed.groups in
+    if !parsed.valid || len(groups) != 8 || gap < 0 && count != 8 || gap >= 0 && count >= 8 then "" else
+    check len(groups) == 8 in
+    arr (i in 0..16) let g = i / 2 in
+      let source = if gap < 0 || g < gap then g else if g >= 8 - (count - gap) then g - (8 - count) else -1 in
+      let value = if source >= 0 && source < 8 then groups[source] else 0 in
+      u8(if i % 2 == 0 then value / 256 else value % 256)
+private type NetRun = { start: i64, size: i64, best: i64, most: i64 }
+; An IPv6 address as text in the canonical form of RFC 5952: lower case, no
+; leading zeros, the longest run of two or more zero groups (the first of
+; equals) written "::". Empty unless bytes holds 16.
+fn net_ipv6_text (bytes: Arr u8 n) -> Arr u8 _
+  = if n != 16 then "" else check n == 16 in
+    let run = loop (g = 0, state = NetRun { start = -1, size = 0, best = -1, most = 1 }) while g < 8
+      next (g + 1, let zero = str_byte(bytes, g * 2) == 0 && str_byte(bytes, g * 2 + 1) == 0 in
+        if !zero then state with { start = -1, size = 0 } else
+          let start = if state.size == 0 then g else state.start in let size = state.size + 1 in
+          if size > state.most then NetRun { start = start, size = size, best = start, most = size } else state with { start = start, size = size }) yield state in
+    let from = run.best in let until = if from < 0 then -1 else from + run.most in
+    loop (g = 0, out = "") while g < 8
+      next (if g == from then until else g + 1,
+        if g == from then concat(out, "::") else
+          concat(out, if len(out) > 0 && g != until then ":" else "", net_hex_group(str_byte(bytes, g * 2) * 256 + str_byte(bytes, g * 2 + 1)))) yield out
+; The address a literal names: 4 bytes for dotted IPv4 (and "localhost"), 16
+; for IPv6, or empty when host is neither.
+fn net_address (host: Arr u8 n) -> Arr u8 _
+  = let quad = net_ipv4(host) in if len(quad) == 4 then check len(quad) == 4 in arr (i in 0..4) u8(quad[i]) else net_ipv6(host)
+; The text of a 4-byte or 16-byte address; empty for any other size.
+fn net_address_text (bytes: Arr u8 n) -> Arr u8 _
+  = if n == 16 then net_ipv6_text(bytes) else if n != 4 then "" else check n == 4 in
+    concat(int_text(i64(bytes[0])), ".", int_text(i64(bytes[1])), ".", int_text(i64(bytes[2])), ".", int_text(i64(bytes[3])))
+; Fills a socket address for a 4-byte or 16-byte address at p (32 bytes or
+; more) and gives its size, 16 or 28; -1 for any other address size.
+effect(net) fn net_socket_address (p: ptr, borrow address: Arr u8 n, port: i64) -> i64
+  = if n != 4 && n != 16 || port < 0 || port > 65535 then -1 else
+    let clear = memset(p, i32(0), 32) in let family = if n == 4 then rt_address(p) else rt_address6(p) in
+    let high = store_u8(p, 2, u8(port / 256)) in let low = store_u8(p, 3, u8(port % 256)) in
+    let base = if n == 4 then 4 else 8 in
+    let copied = loop (i = 0) while i < n next (check i >= 0 && i < n in let stored = store_u8(p, base + i, address[i]) in i + 1) yield i in
+    if n == 4 then 16 else 28
 effect(time) fn net_remaining (deadline: i64) -> i64
   = let yielded=rt_fiber_checkpoint() in if rt_fiber_cancelled() then 0 else deadline_remaining(deadline)
 effect(net,time) fn net_wait_once(fd:i64,mask:i64,deadline:i64) -> IntResult

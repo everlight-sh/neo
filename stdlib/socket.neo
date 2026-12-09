@@ -1,17 +1,20 @@
 import "std:net"
 import "std:cancel"
+import "std:result"
 
 resource type Socket = { token:i64 } drop socket_release
 
 effect(net,time) fn tcp_connect_ipv4_key(host:Arr u8 n,port:i64,deadline:i64,identity:i64) -> Socket
-  = if net_is_cancelled(identity) then Socket { token= -125 } else let ip=net_ipv4(host) in
-    if len(ip)!=4 || port<1 || port>65535 then Socket { token=-22 } else
-      let fd=rt_socket(2,1,0) in if fd<0 then Socket { token=0-i64(load_i32(rt_errno(),0)) } else
+  = let ip=net_ipv4(host) in if len(ip)!=4 then Socket { token= -22 } else check len(ip)==4 in
+    tcp_connect_address_key(arr(i in 0..4) u8(ip[i]),port,deadline,identity)
+; Connects to a 4-byte (IPv4) or 16-byte (IPv6) address, as dns_lookup_any gives.
+effect(net,time) fn tcp_connect_address_key(address:Arr u8 n,port:i64,deadline:i64,identity:i64) -> Socket
+  = if net_is_cancelled(identity) then Socket { token= -125 } else
+    if n!=4 && n!=16 || port<1 || port>65535 then Socket { token=-22 } else
+      let fd=rt_socket(if n==4 then 2 else rt_ipv6_family(),1,0) in if fd<0 then Socket { token=0-i64(load_i32(rt_errno(),0)) } else
       let nonblocking=rt_nonblock(fd) in
-      let address=stack_alloc(32) in let clear=memset(address,i32(0),32) in let family=rt_address(address) in
-      let high=store_u8(address,2,u8(port/256)) in let low=store_u8(address,3,u8(port%256)) in
-      let copied=loop(i=0) while i<4 next(check i>=0 && i<len(ip) in let stored=store_u8(address,4+i,u8(ip[i])) in i+1) yield i in
-      let connected=if nonblocking<0 then -1 else rt_connect(fd,address) in
+      let target=stack_alloc(32) in let size=net_socket_address(target,address,port) in
+      let connected=if nonblocking<0 || size<0 then -1 else rt_connect_size(fd,target,size) in
       let waited=if connected==0 then int_ok(1) else net_wait_cancel(fd,4,deadline,identity) in let ready=waited.ok in let error=if ready then rt_socket_error(fd) else waited.error.code in
       if !ready || error!=0 then let closed=rt_close(fd) in Socket { token=0-(if error>0 then error else 5) } else
         ; TCP_NODELAY (IPPROTO_TCP 6, option 1): a small write after a small write,
@@ -22,6 +25,13 @@ effect(net,time) fn tcp_connect_ipv4_key(host:Arr u8 n,port:i64,deadline:i64,ide
 effect(net) fn socket_status(socket:Socket) -> IntResult
   = if socket.token<0 then int_error(0-socket.token,"socket connection failed",0) else
     let fd=rt_handle_fd(socket.token,2) in if fd<0 then int_error(9,"socket owner is no longer live",0) else int_ok(0)
+; A connection as a Result: the socket, or the error of the attempt.
+effect(net,time) fn try_tcp_connect(host:Arr u8 n,port:i64,deadline:i64) -> Result<Socket,Error>
+  = using socket=tcp_connect(host,port,deadline) in let status=socket_status(socket) in
+    if status.ok then Ok::<Socket,Error>(socket) else Err::<Socket,Error>(status.error)
+effect(net) fn try_tcp_listen(host:Arr u8 n,port:i64,backlog:i64) -> Result<Listener,Error>
+  = using listener=tcp_listen(host,port,backlog) in let status=listener_status(listener) in
+    if status.ok then Ok::<Listener,Error>(listener) else Err::<Listener,Error>(status.error)
 fn socket_identity(socket:Socket) -> i64 = socket.token
 private effect(net) fn socket_release(socket:Socket) -> unit = rt_handle_drop(socket.token,2)
 effect(net,time) fn socket_write(socket:Socket,bytes:Arr u8 n,deadline:i64) -> IntResult
@@ -49,19 +59,38 @@ effect(net) fn socket_wait_ready(socket:Socket,events:i64,milliseconds:i64) -> I
       let result=rt_wait_ready(fd,events,milliseconds) in if result<0 then int_error(i64(load_i32(rt_errno(),0)),"socket wait failed",0) else int_ok(result)
 
 effect(net,time) fn tcp_connect_ipv4(host:Arr u8 n,port:i64,deadline:i64) -> Socket = tcp_connect_ipv4_key(host,port,deadline,0)
+; Connects to an address literal of either family: dotted IPv4, "localhost",
+; or IPv6 text with or without square brackets. A host name is error 22;
+; resolve it with dns_lookup_any and connect with tcp_connect_address.
+effect(net,time) fn tcp_connect(host:Arr u8 n,port:i64,deadline:i64) -> Socket = tcp_connect_address_key(net_address(host),port,deadline,0)
+effect(net,time) fn tcp_connect_cancel(host:Arr u8 n,port:i64,deadline:i64,cancellation:Cancellation) -> Socket
+  = tcp_connect_address_key(net_address(host),port,deadline,cancellation_identity(cancellation))
+effect(net,time) fn tcp_connect_address(address:Arr u8 n,port:i64,deadline:i64) -> Socket = tcp_connect_address_key(address,port,deadline,0)
+effect(net,time) fn tcp_connect_address_cancel(address:Arr u8 n,port:i64,deadline:i64,cancellation:Cancellation) -> Socket
+  = tcp_connect_address_key(address,port,deadline,cancellation_identity(cancellation))
 effect(net,time) fn tcp_connect_ipv4_cancel(host:Arr u8 n,port:i64,deadline:i64,cancellation:Cancellation) -> Socket
   = tcp_connect_ipv4_key(host,port,deadline,cancellation_identity(cancellation))
 
 resource type Listener = { token:i64 } drop listener_release
 effect(net) fn tcp_listen_ipv4(host:Arr u8 n,port:i64,backlog:i64) -> Listener
-  = let ip=net_ipv4(host) in if len(ip)!=4 || port<0 || port>65535 || backlog<1 || backlog>4096 then Listener { token= -22 } else
-    let fd=rt_socket(2,1,0) in if fd<0 then Listener { token=0-i64(load_i32(rt_errno(),0)) } else
-    let address=stack_alloc(32) in let clear=memset(address,i32(0),32) in let family=rt_address(address) in
-    let high=store_u8(address,2,u8(port/256)) in let low=store_u8(address,3,u8(port%256)) in
-    let copied=loop(i=0) while i<4 next(check i>=0 && i<len(ip) in let saved=store_u8(address,4+i,u8(ip[i])) in i+1) yield i in
+  = if len(net_ipv4(host))!=4 then Listener { token= -22 } else tcp_listen(host,port,backlog)
+; Listens on an address literal of either family ("0.0.0.0", "::", "::1", ...).
+; An IPv6 listener accepts IPv6 connections only (IPV6_V6ONLY), on every
+; system; listen on both families with two listeners.
+effect(net) fn tcp_listen(host:Arr u8 n,port:i64,backlog:i64) -> Listener
+  = let ip=net_address(host) in let size=len(ip) in if size!=4 && size!=16 || port<0 || port>65535 || backlog<1 || backlog>4096 then Listener { token= -22 } else
+    let fd=rt_socket(if size==4 then 2 else rt_ipv6_family(),1,0) in if fd<0 then Listener { token=0-i64(load_i32(rt_errno(),0)) } else
+    let address=stack_alloc(32) in let length=net_socket_address(address,ip,port) in
     let option=stack_alloc(8) in let set=store_i32(option,0,i32(1)) in let reuse=rt_setsockopt(fd,rt_socket_level(),rt_reuseaddr(),option,4) in
-    let bound=rt_bind(fd,address,16) in let listen=if bound<0 then -1 else rt_listen(fd,backlog) in let nonblocking=if listen<0 then -1 else rt_nonblock(fd) in
+    let only=if size==4 then 0 else rt_setsockopt(fd,41,rt_ipv6_only(),option,4) in
+    let bound=if length<0 || only<0 then -1 else rt_bind(fd,address,length) in let listen=if bound<0 then -1 else rt_listen(fd,backlog) in let nonblocking=if listen<0 then -1 else rt_nonblock(fd) in
     if nonblocking<0 then let error=i64(load_i32(rt_errno(),0)) in let closed=rt_close(fd) in Listener { token=0-error } else Listener { token=rt_handle_new(fd,3) }
+; The port a listener is bound to (useful after listening on port 0).
+effect(net) fn listener_port(listener:Listener) -> IntResult
+  = let fd=rt_handle_fd(listener.token,3) in if fd<0 then int_error(9,"listener closed",0) else
+    let address=stack_alloc(32) in let size=stack_alloc(8) in let initialized=store_i32(size,0,i32(32)) in
+    let result=rt_socket_name(fd,address,size) in if result<0 then int_error(i64(load_i32(rt_errno(),0)),"listener address failed",0) else
+      int_ok(i64(load_u8(address,2))*256+i64(load_u8(address,3)))
 private effect(net) fn listener_release(listener:Listener) -> unit = rt_handle_drop(listener.token,3)
 fn listener_identity(listener:Listener) -> i64 = listener.token
 effect(net) fn listener_status(listener:Listener) -> IntResult

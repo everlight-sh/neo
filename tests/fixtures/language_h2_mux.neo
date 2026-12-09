@@ -1,0 +1,115 @@
+import "std:https_client"
+import "std:io"
+import "std:time"
+import "std:sha256"
+
+; Several HTTP/2 requests in flight on one TLS connection (std:http2):
+;   language_h2_mux PORT CA MODE TIMEOUT LIMIT TOTAL STEP...
+; CA is a DER root certificate file, TIMEOUT the milliseconds the whole run may
+; take, LIMIT the most bytes of one response body and TOTAL of a batch's bodies.
+; A STEP is METHOD:PATH, or METHOD:PATH:SIZE to send a body of SIZE bytes (byte i
+; is i mod 251), or "then": the steps before it are one group, which is finished
+; before the next group starts on the same connection.
+; MODE events starts a group with http2_start and prints what http2_next reports:
+;   start K stream=ID            (or: start K error CODE retry=BOOL MESSAGE)
+;   headers ID STATUS
+;   end ID body=LENGTH sha256=HEX ms=ELAPSED
+;   reset ID error=CODE code=PEER retry=BOOL MESSAGE
+;   goaway last=ID code=CODE
+;   failed CODE MESSAGE
+;   idle ms=ELAPSED order=ID,ID,... switches=N
+; where order lists the streams as they ended and switches counts body pieces that
+; came from another stream than the piece before. MODE batch runs each group with
+; http2_exchange_all and prints, for request K,
+;   K stream=ID -> STATUS body=LENGTH sha256=HEX     (or: K stream=ID -> error CODE retry=BOOL MESSAGE)
+; then "batch reusable=BOOL ms=ELAPSED".
+type Step = { method:Arr u8 _,path:Arr u8 _,size:i64,pause:bool }
+type Log = { conn:Http2,out:Arr u8 _,ids:Arr i64 _,bodies:Arr Arr u8 _ _,order:Arr u8 _,last:i64,switches:i64,over:bool }
+type Run = { conn:Http2,out:Arr u8 _ }
+
+fn hex(bytes:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..n*2) u8(check i/2>=0 && i/2<n in let b=i64(bytes[i/2]) in let d=if i%2==0 then shift_right(b,4) else bit_and(b,15) in if d<10 then 48+d else 87+d)
+fn upload(size:i64) -> Arr u8 _ = if size<=0 then "" else arr(i in 0..size) u8(i%251)
+fn flag(value:bool) -> Arr u8 _ = if value then "true" else "false"
+fn no_headers() -> Arr HttpHeader _ = arr(i in 0..0) HttpHeader { name="",value="" }
+fn parse_step(spec:Arr u8 k) -> Step
+  = if str_equal(spec,"then") then Step { method="",path="",size=0,pause=true } else
+    let first=str_find(spec,":") in let method=if first.present then str_slice(spec,0,first.value) else spec in
+    let rest=if first.present then str_slice(spec,first.value+1,k) else "/" in
+    let second=str_find(rest,":") in
+    let size=if second.present then int_parse(str_slice(rest,second.value+1,len(rest))) else int_parse("0") in
+    Step { method=method,path=if second.present then str_slice(rest,0,second.value) else rest,size=if size.ok then size.value else 0,pause=false }
+effect(env) fn steps() -> Arr Step _
+  = loop(i=7,out=arr(j in 0..0) parse_step("then")) while cli_arg(i).present next(i+1,push(out,parse_step(cli_arg(i).value))) yield out
+; The end of the group that starts at from: the next "then", or the end.
+fn group_end(borrow all:Arr Step n,from:i64) -> i64
+  = loop(i=from) while i<n && (check i>=0 && i<n in !all[i].pause) next(i+1) yield i
+effect(time) fn since(start:i64) -> i64 = let now=monotonic_ms() in now.value-start
+
+fn index_of(borrow ids:Arr i64 n,id:i64) -> i64
+  = loop(i=0,found=-1) while found<0 && i<n next(i+1,check i>=0 && i<n in if ids[i]==id then i else -1) yield found
+fn begin(move log:Log,step:Step,authority:Arr u8 h,limit:i64) -> Log
+  = let conn=log.conn in let k=len(log.ids) in
+    let started=http2_start(conn,step.method,step.path,authority,upload(step.size),limit,no_headers()) in
+    let line=if started.ok then concat("start ",int_text(k)," stream=",int_text(started.stream),"\n") else
+      concat("start ",int_text(k)," error ",int_text(started.error.code)," retry=",flag(started.retry)," ",started.error.message,"\n") in
+    let ids=log.ids in let bodies=log.bodies in let out=log.out in
+    log with { conn=started.conn,ids=push(ids,started.stream),bodies=push(bodies,""),out=concat(out,line) }
+effect(net,time,process) fn pump<C>(io:HttpIO<C>,move log:Log,deadline:i64,start:i64) -> Log
+  = let conn=log.conn in let e=http2_next(io,conn,deadline) in let kind=e.kind in let ms=since(start) in let out=log.out in
+    if kind==http2_event_idle() then
+      log with { conn=e.conn,over=true,out=concat(out,"idle ms=",int_text(ms)," order=",log.order," switches=",int_text(log.switches),"\n") } else
+    if kind==http2_event_failed() then log with { conn=e.conn,over=true,out=concat(out,"failed ",int_text(e.error.code)," ",e.error.message,"\n") } else
+    if kind==http2_event_goaway() then log with { conn=e.conn,out=concat(out,"goaway last=",int_text(e.stream)," code=",int_text(e.code),"\n") } else
+    if kind==http2_event_headers() then log with { conn=e.conn,out=concat(out,"headers ",int_text(e.stream)," ",int_text(e.status),"\n") } else
+    if kind==http2_event_reset() then log with { conn=e.conn,out=concat(out,"reset ",int_text(e.stream)," error=",int_text(e.error.code)," code=",int_text(e.code),
+      " retry=",flag(e.retry)," ",e.error.message,"\n") } else
+    let at=index_of(log.ids,e.stream) in let bodies=log.bodies in
+    if at<0 || at>=len(bodies) then log with { conn=e.conn,bodies=bodies,out=out } else
+    let body=bodies[at] in
+    if kind==http2_event_data() then (let cleared=set(bodies,at,"") in
+      log with { conn=e.conn,out=out,bodies=set(cleared,at,concat(body,e.data)),last=e.stream,switches=if log.last!=0 && log.last!=e.stream then log.switches+1 else log.switches }) else
+    let order=log.order in
+    log with { conn=e.conn,bodies=bodies,order=concat(order,if len(order)>0 then "," else "",int_text(e.stream)),
+      out=concat(out,"end ",int_text(e.stream)," body=",int_text(len(body))," sha256=",hex(sha256(body))," ms=",int_text(ms),"\n") }
+effect(net,time,process) fn events<C>(io:HttpIO<C>,move conn:Http2,borrow all:Arr Step n,from:i64,to:i64,authority:Arr u8 h,deadline:i64,limit:i64,start:i64) -> Run
+  = let fresh=Log { conn=conn,out="",ids=arr(i in 0..0) 0,bodies=arr(i in 0..0) "",order="",last=0,switches=0,over=false } in
+    let begun=loop(i=from,log=fresh) while i<to && i<n next(i+1,check i>=0 && i<n in begin(log,all[i],authority,limit)) yield log in
+    let log=loop(log=begun) while !log.over next(pump(io,log,deadline,start)) yield log in
+    Run { conn=log.conn,out=log.out }
+
+fn shown(borrow responses:Arr Http2Response n) -> Arr u8 _
+  = loop(i=0,out="") while i<n next(i+1,check i>=0 && i<n in
+      if responses[i].response.ok then concat(out,int_text(i)," stream=",int_text(responses[i].stream)," -> ",int_text(responses[i].response.status),
+        " body=",int_text(len(responses[i].response.body))," sha256=",hex(sha256(responses[i].response.body)),"\n") else
+      concat(out,int_text(i)," stream=",int_text(responses[i].stream)," -> error ",int_text(responses[i].response.error.code)," retry=",flag(responses[i].retry),
+        " ",responses[i].response.error.message,"\n")) yield out
+effect(net,time,process) fn batch<C>(io:HttpIO<C>,move conn:Http2,borrow all:Arr Step n,from:i64,to:i64,authority:Arr u8 h,deadline:i64,limit:i64,total:i64,start:i64) -> Run
+  = let count=if to>n then n-from else to-from in
+    let requests=check count>=0 in arr(i in 0..count) check from+i>=0 && from+i<n in
+      Http2Request { method=all[from+i].method,path=all[from+i].path,body=upload(all[from+i].size),headers=no_headers() } in
+    let done=http2_exchange_all(io,conn,authority,requests,deadline,limit,total) in
+    Run { conn=done.conn,out=concat(shown(done.responses),"batch reusable=",flag(done.reusable)," ms=",int_text(since(start)),"\n") }
+
+effect(net,time,process) fn groups<C>(io:HttpIO<C>,borrow all:Arr Step n,batched:bool,authority:Arr u8 h,deadline:i64,limit:i64,total:i64) -> Arr u8 _
+  = let begun=monotonic_ms() in let start=begun.value in
+    let run=loop(from=0,run=Run { conn=http2_connection(),out="" }) while from<n
+      next(group_end(all,from)+1,let to=group_end(all,from) in let out=run.out in
+        let next_run=if batched then batch(io,run.conn,all,from,to,authority,deadline,limit,total,start) else events(io,run.conn,all,from,to,authority,deadline,limit,start) in
+        next_run with { out=concat(out,next_run.out) }) yield run in
+    run.out
+
+effect(fs,net,time,process,env) fn main() -> unit
+  = let port=int_parse(cli_arg(1).value) in let trust=cli_arg(2) in let mode=cli_arg(3) in
+    let timeout=int_parse(cli_arg(4).value) in let limit=int_parse(cli_arg(5).value) in let total=int_parse(cli_arg(6).value) in
+    check port.ok && trust.present && mode.present && timeout.ok && limit.ok && total.ok in
+    let der=fs_read(trust.value) in let roots=arr(i in 0..1) x509_parse(if der.ok then der.value else "") in
+    let timer=deadline_after(timeout.value) in let deadline=timer.value in let all=steps() in
+    let out=using arena=new_arena(8) in
+      using socket=tcp_connect("127.0.0.1",port.value,deadline) in let connected=socket_status(socket) in let socket_ref=adopt(socket,arena) in
+      if !connected.ok then concat("connect failed: ",connected.error.message,"\n") else
+      using session=tls_connect_h2(borrow_ref(socket_ref),"localhost",roots,deadline,tls_no_ticket()) in
+      let secured=tls_status(session) in let h2=secured.ok && str_equal(tls_alpn(session),"h2") in let session_ref=adopt(session,arena) in
+      if !h2 then concat("no HTTP/2 over TLS: ",secured.error.message,"\n") else
+      groups(http_tls_transport(socket_ref,session_ref),all,str_equal(mode.value,"batch"),concat("localhost:",int_text(port.value)),deadline,limit.value,total.value) in
+    let printed=print_out(out) in noop()

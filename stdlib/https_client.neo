@@ -50,7 +50,7 @@ fn http_client(host:Arr u8 n,port:i64) -> HttpClient
       socket=None::<Ref<Socket>>(),session=None::<Ref<TlsSession>>(),connections=0,ticket=tls_no_ticket(),resumptions=0,h2=http2_connection() }
 ; HTTPS to host:port, trusting roots.
 fn https_client(host:Arr u8 n,port:i64,roots:Arr Certificate m) -> HttpClient = http_client(host,port) with { tls=true,roots=roots }
-; Connects to an IPv4 address instead of resolving the host, which still names
+; Connects to an IPv4 or IPv6 address instead of resolving the host, which still names
 ; the server in Host and to TLS.
 fn http_client_at(move client:HttpClient,address:Arr u8 n) -> HttpClient = client with { address=address }
 
@@ -70,16 +70,17 @@ effect(fs,net,process) fn http_client_disconnect(move client:HttpClient) -> Http
 private fn http_replayable(method:Arr u8 n) -> bool = str_equal(method,"GET") || str_equal(method,"HEAD") || str_equal(method,"OPTIONS")
 
 private effect(fs,net,time,process) fn http_client_connect(arena:Arena,move client:HttpClient,deadline:i64) -> HttpConnect
-  = let address=if len(client.address)>0 then bytes_ok(client.address) else
-      let found=dns_lookup(client.host,deadline) in if found.ok then bytes_ok(dns_address(found.value)) else found in
+  = let address=if len(client.address)>0 then
+        let literal=net_address(client.address) in if len(literal)>0 then bytes_ok(literal) else bytes_error(22,"invalid connection address",0)
+      else dns_lookup_any(http_bare_host(client.host),deadline) in
     if !address.ok then HttpConnect { client=client,ok=false,error=address.error } else
-    using socket=tcp_connect_ipv4(address.value,client.port,deadline) in
+    using socket=tcp_connect_address(address.value,client.port,deadline) in
     let connected=socket_status(socket) in let socket_ref=adopt(socket,arena) in
     let client=client with { socket=Some::<Ref<Socket>>(socket_ref),connections=client.connections+1 } in
     if !connected.ok then HttpConnect { client=http_client_disconnect(client),ok=false,error=connected.error } else
     if !client.tls then HttpConnect { client=client,ok=true,error=no_error() } else
     ; The ticket is offered once, whether or not the server accepts it.
-    using session=tls_connect_h2(borrow_ref(socket_ref),client.host,client.roots,deadline,client.ticket) in
+    using session=tls_connect_h2(borrow_ref(socket_ref),http_bare_host(client.host),client.roots,deadline,client.ticket) in
     let secured=tls_status(session) in let resumed=secured.ok && tls_resumed(session) in
     let h2=secured.ok && str_equal(tls_alpn(session),"h2") in let session_ref=adopt(session,arena) in
     let client=client with { session=Some::<Ref<TlsSession>>(session_ref),ticket=tls_no_ticket(),resumptions=if resumed then client.resumptions+1 else client.resumptions,
@@ -115,7 +116,7 @@ private effect(net,time,process) fn http2_outcome<C>(io:HttpIO<C>,conn:Http2,met
   = let result=http2_exchange_headers(io,conn,method,path,host,body,deadline,limit,headers) in
     HttpOutcome { response=result.response,headers=result.headers,reusable=result.reusable,retry=result.retry,unprocessed=result.unprocessed,h2=result.conn }
 private effect(net,time,process) fn http_client_exchange(client:HttpClient,method:Arr u8 m,path:Arr u8 k,body:Arr u8 q,deadline:i64,limit:i64,headers:Arr HttpHeader count) -> HttpOutcome
-  = let host=concat(client.host,":",int_text(client.port)) in
+  = let host=http_authority(client.host,client.port) in
     match client.socket {
       None => HttpOutcome { response=net_error(9,"HTTP client is not connected"),headers=http_no_fields(),reusable=false,retry=false,unprocessed=false,h2=client.h2 },
       Some(socket) => match client.session {

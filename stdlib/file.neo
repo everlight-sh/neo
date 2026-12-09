@@ -1,4 +1,5 @@
 import "std:io"
+import "std:result"
 
 resource type File = { token: i64 } drop file_release
 
@@ -9,6 +10,13 @@ effect(fs) fn open_file(path:Arr u8 n,mode:i64) -> File
 effect(fs) fn file_status(file:File) -> IntResult
   = if file.token < 0 then int_error(0 - file.token,"file open failed",0) else
     let fd = rt_handle_fd(file.token,1) in if fd < 0 then int_error(9,"file owner is no longer live",0) else int_ok(0)
+
+; The open as a Result: the file itself, or why there is none. Take it apart
+; where it is produced, with match or `let file=try_open_file(...)? in`.
+effect(fs) fn try_open_file(path:Arr u8 n,mode:i64) -> Result<File,Error>
+  = if mode<0 || mode>3 then Err::<File,Error>(Error { code=22, message="invalid open mode", position=0 }) else
+    let opened=file_open(path,mode) in
+    if opened.ok then Ok::<File,Error>(File { token=rt_handle_new(opened.value,1) }) else Err::<File,Error>(opened.error)
 
 private effect(fs) fn file_release(file:File) -> unit = rt_handle_drop(file.token,1)
 

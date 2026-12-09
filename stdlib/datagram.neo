@@ -2,16 +2,24 @@ import "std:socket"
 
 resource type Datagram = { token:i64 } drop datagram_release
 type DatagramRead = { ok:bool,bytes:Arr u8 _,host:Arr u8 _,port:i64,error:Error }
-private effect(net) fn datagram_address(host:Arr u8 _,port:i64,p:ptr) -> bool
-  = let ip=net_ipv4(host) in if len(ip)!=4 || port<0 || port>65535 then false else
-    let clear=memset(p,i32(0),32) in let family=rt_address(p) in let high=store_u8(p,2,u8(port/256)) in let low=store_u8(p,3,u8(port%256)) in
-    let copied=loop(i=0) while i<4 next(check i>=0 && i<len(ip) in let byte=store_u8(p,4+i,u8(ip[i])) in i+1) yield i in true
-private effect(net) fn datagram_host(p:ptr) -> Arr u8 _
-  = concat(int_text(i64(load_u8(p,4))),".",int_text(i64(load_u8(p,5))),".",int_text(i64(load_u8(p,6))),".",int_text(i64(load_u8(p,7))))
+; Fills the socket address for an address literal of either family; its size
+; (16 or 28), or -1.
+private effect(net) fn datagram_address(host:Arr u8 _,port:i64,p:ptr) -> i64
+  = let ip=net_address(host) in net_socket_address(p,ip,port)
+; The sender's address as text. size is the address size the kernel reported:
+; 28 for IPv6, whose 16 address bytes start at offset 8.
+private effect(net) fn datagram_host(p:ptr,size:i64) -> Arr u8 _
+  = if size>=28 then net_ipv6_text(bytes_ok(view(ptr_add(p,8),16)).value) else
+    concat(int_text(i64(load_u8(p,4))),".",int_text(i64(load_u8(p,5))),".",int_text(i64(load_u8(p,6))),".",int_text(i64(load_u8(p,7))))
 effect(net) fn udp_bind_ipv4(host:Arr u8 _,port:i64) -> Datagram
-  = let address=stack_alloc(32) in if !datagram_address(host,port,address) then Datagram { token= -22 } else
-    let fd=rt_socket(2,2,0) in if fd<0 then Datagram { token=0-i64(load_i32(rt_errno(),0)) } else
-    let bound=rt_bind(fd,address,16) in let mode=if bound<0 then -1 else rt_nonblock(fd) in
+  = if len(net_ipv4(host))!=4 then Datagram { token= -22 } else udp_bind(host,port)
+; Binds a UDP socket to an address literal of either family. An IPv6 socket
+; carries IPv6 datagrams only (IPV6_V6ONLY).
+effect(net) fn udp_bind(host:Arr u8 _,port:i64) -> Datagram
+  = let address=stack_alloc(32) in let size=datagram_address(host,port,address) in if size<0 then Datagram { token= -22 } else
+    let fd=rt_socket(if size==16 then 2 else rt_ipv6_family(),2,0) in if fd<0 then Datagram { token=0-i64(load_i32(rt_errno(),0)) } else
+    let option=stack_alloc(8) in let set=store_i32(option,0,i32(1)) in let only=if size==16 then 0 else rt_setsockopt(fd,41,rt_ipv6_only(),option,4) in
+    let bound=if only<0 then -1 else rt_bind(fd,address,size) in let mode=if bound<0 then -1 else rt_nonblock(fd) in
     if mode<0 then let error=i64(load_i32(rt_errno(),0)) in let closed=rt_close(fd) in Datagram { token=0-error } else Datagram { token=rt_handle_new(fd,2) }
 private effect(net) fn datagram_release(socket:Datagram) -> unit = rt_handle_drop(socket.token,2)
 fn datagram_identity(socket:Datagram) -> i64 = socket.token
@@ -26,8 +34,9 @@ effect(net) fn datagram_local_port(socket:Datagram) -> IntResult
 effect(net) fn datagram_try_send(socket:Datagram,host:Arr u8 _,port:i64,bytes:Arr u8 n) -> IntResult
   = let fd=rt_handle_fd(socket.token,2) in let address=stack_alloc(32) in
     if fd<0 then int_error(9,"datagram owner closed",0) else
-    if port<1 || !datagram_address(host,port,address) || n>65507 then int_error(22,"invalid datagram destination or size",0) else
-    let result=rt_sendto(fd,data(bytes),n,address,16) in if result<0 then int_error(i64(load_i32(rt_errno(),0)),"datagram send failed",0) else
+    let size=if port<1 then -1 else datagram_address(host,port,address) in
+    if size<0 || n>65507 then int_error(22,"invalid datagram destination or size",0) else
+    let result=rt_sendto(fd,data(bytes),n,address,size) in if result<0 then int_error(i64(load_i32(rt_errno(),0)),"datagram send failed",0) else
     if result!=n then int_error(5,"partial datagram send",result) else int_ok(result)
 private fn datagram_error(code:i64,message:Arr u8 _) -> DatagramRead
   = DatagramRead { ok=false,bytes="",host="",port=0,error=Error { code=code,message=message,position=0 } }
@@ -38,7 +47,7 @@ effect(net) fn datagram_try_receive(socket:Datagram,limit:i64) -> DatagramRead
     let count=rt_recvfrom(fd,buffer,65536,address,size) in
     let result=if count<0 then datagram_error(i64(load_i32(rt_errno(),0)),"datagram receive failed") else
       if count>limit then datagram_error(90,"datagram exceeds receive limit") else
-        check count>=0 && count<=65536 in DatagramRead { ok=true,bytes=bytes_ok(view(buffer,count)).value,host=datagram_host(address),port=i64(load_u8(address,2))*256+i64(load_u8(address,3)),error=no_error() } in
+        check count>=0 && count<=65536 in DatagramRead { ok=true,bytes=bytes_ok(view(buffer,count)).value,host=datagram_host(address,i64(load_i32(size,0))),port=i64(load_u8(address,2))*256+i64(load_u8(address,3)),error=no_error() } in
     let freed=ax_release(buffer) in result
 effect(net,time) fn datagram_receive(socket:Datagram,limit:i64,deadline:i64,cancellation:Cancellation) -> DatagramRead
   = let fd=rt_handle_fd(socket.token,2) in if fd<0 then datagram_error(9,"datagram owner closed") else

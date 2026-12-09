@@ -1,0 +1,22 @@
+import "std:io"
+import "std:strings"
+import "std:aes"
+; AES-128-GCM over records of the size given first, rounds times; mode 0 seals,
+; mode 1 opens one sealed record again and again. Prints the bytes produced and
+; a byte of the last result. Modes 2 and 3 are seal and open with a prepared
+; key, as std:tls keeps one; modes 0 and 1 lay the key out for every record.
+effect(unsafe,fs,env) fn main() -> unit
+  = let size=int_parse(cli_arg(1).value) in let rounds=int_parse(cli_arg(2).value) in let mode=int_parse(cli_arg(3).value) in
+    check size.ok && rounds.ok && mode.ok && size.value>0 && size.value<=16777216 in
+    let key="0123456789abcdef" in let aad="\x17\x03\x03\x40\x11" in
+    let text=arr(i in 0..size.value) u8(bit_and(i*31+7,255)) in
+    let wire=aes128_gcm_seal_fast(key,"\0\0\0\0\0\0\0\0\0\0\0\0",aad,text) in check wire.ok in
+    let kept=arr(i in 0..512) u8(0) in
+    let total=loop (r=0, total=0) while r<rounds.value
+      next (r+1,
+        let out=if mode.value==0 then aes128_gcm_seal_fast(key,concat("\0\0\0\0",str_slice(int_text(100000000+r),1,9)),aad,text)
+          else if mode.value==1 then aes128_gcm_open_fast(key,"\0\0\0\0\0\0\0\0\0\0\0\0",aad,wire.value)
+          else if mode.value==2 then aes128_gcm_seal_kept(data(kept),key,concat("\0\0\0\0",str_slice(int_text(100000000+r),1,9)),aad,text)
+          else aes128_gcm_open_kept(data(kept),key,"\0\0\0\0\0\0\0\0\0\0\0\0",aad,wire.value) in
+        check out.ok in (total/256+len(out.value))*256+bit_xor(total%256,str_byte(out.value,r%size.value))) yield total in
+    let alive=len(kept) in let printed=print_out(concat(int_text(total/256)," ",int_text(total%256),"\n")) in noop()

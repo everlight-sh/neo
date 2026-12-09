@@ -90,15 +90,19 @@ fn aes128_gcm_open(key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,wire:Arr u8 s) -> By
 ; is true. An AES block is two little-endian i64 halves. A GHASH value is the
 ; block read big-endian, high half first. Eight counter blocks are encrypted
 ; together, and their GHASH products (Karatsuba) share one reduction. Blocks
-; are combined with block_xor, which keeps them in vector registers.
+; are combined with block_xor, which keeps them in vector registers. Where
+; aes_wide_hardware() is true (x86-64 with AVX-512, VAES and VPCLMULQDQ), a
+; text of 1024 bytes or more goes sixteen blocks a step through aes_gcm_wide
+; first, four blocks to a register, and the rest as above.
 type AesBlock = { low:i64,high:i64 }
 type AesKeys = { k0:AesBlock,k1:AesBlock,k2:AesBlock,k3:AesBlock,k4:AesBlock,k5:AesBlock,k6:AesBlock,k7:AesBlock,k8:AesBlock,k9:AesBlock,k10:AesBlock }
 type Aes8 = { b0:AesBlock,b1:AesBlock,b2:AesBlock,b3:AesBlock,b4:AesBlock,b5:AesBlock,b6:AesBlock,b7:AesBlock }
 type Gf128 = { hi:i64,lo:i64 }
 type GhashPower = { hi:i64,lo:i64,mid:i64 }
-type GhashKey = { p1:GhashPower,p2:GhashPower,p3:GhashPower,p4:GhashPower,p5:GhashPower,p6:GhashPower,p7:GhashPower,p8:GhashPower }
+type GhashKey = { p1:GhashPower,p2:GhashPower,p3:GhashPower,p4:GhashPower,p5:GhashPower,p6:GhashPower,p7:GhashPower,p8:GhashPower,top:Gf128 }
+type GcmWide = { done:i64,y:Gf128 }
 type GhashSum = { low:Gf128,mid:Gf128,high:Gf128 }
-type GcmContext = { keys:AesKeys,hash:GhashKey,n0:i64,n2:i64 }
+type GcmContext = { keys:AesKeys,h:Gf128,p1:GhashPower,n0:i64,n2:i64 }
 
 private inline effect fn ani_round(s:AesBlock,k:AesBlock) -> AesBlock
   = AesBlock { low=aes_round_low(s.low,s.high,k.low,k.high),high=aes_round_high(s.low,s.high,k.low,k.high) }
@@ -191,10 +195,15 @@ private inline effect fn gh_reduce(s:GhashSum) -> Gf128
     let t=gh_xor(Gf128 { hi=low.lo,lo=low.hi },gh_clmul(low.lo,-4467570830351532032)) in
     gh_xor(high,gh_xor(Gf128 { hi=t.lo,lo=t.hi },gh_clmul(t.lo,-4467570830351532032)))
 private inline effect fn gh_multiply(a:Gf128,p:GhashPower) -> Gf128 = gh_reduce(gh_product(a,p))
+; H^1..H^8. Each product starts from H^2 or H^4, so no power waits on more than two others.
 private effect fn gh_key(h:Gf128) -> GhashKey
-  = let p1=gh_power(h) in let h2=gh_multiply(h,p1) in let h3=gh_multiply(h2,p1) in let h4=gh_multiply(h3,p1) in
-    let h5=gh_multiply(h4,p1) in let h6=gh_multiply(h5,p1) in let h7=gh_multiply(h6,p1) in let h8=gh_multiply(h7,p1) in
-    GhashKey { p1=p1,p2=gh_power(h2),p3=gh_power(h3),p4=gh_power(h4),p5=gh_power(h5),p6=gh_power(h6),p7=gh_power(h7),p8=gh_power(h8) }
+  = let p1=gh_power(h) in let h2=gh_multiply(h,p1) in let p2=gh_power(h2) in
+    let h3=gh_multiply(h2,p1) in let h4=gh_multiply(h2,p2) in let p3=gh_power(h3) in let p4=gh_power(h4) in
+    let h5=gh_multiply(h4,p1) in let h6=gh_multiply(h4,p2) in let h7=gh_multiply(h4,p3) in let h8=gh_multiply(h4,p4) in
+    GhashKey { p1=p1,p2=p2,p3=p3,p4=p4,p5=gh_power(h5),p6=gh_power(h6),p7=gh_power(h7),p8=gh_power(h8),top=h8 }
+; For a text under 128 bytes, which uses H alone.
+private inline fn gh_key_one(h:Gf128) -> GhashKey
+  = let p1=gh_power(h) in GhashKey { p1=p1,p2=p1,p3=p1,p4=p1,p5=p1,p6=p1,p7=p1,p8=p1,top=h }
 ; Y = (Y xor c0)H^8 xor c1 H^7 xor ... xor c7 H.
 private inline effect fn gh_eight(y:Gf128,k:GhashKey,c:Aes8) -> Gf128
   = let s=gh_product(gh_xor(y,gh_block(c.b0)),k.p8) in let s=gh_add(s,gh_product(gh_block(c.b1),k.p7)) in
@@ -204,38 +213,113 @@ private inline effect fn gh_eight(y:Gf128,k:GhashKey,c:Aes8) -> Gf128
 
 private effect fn gcm_context(key:Arr u8 n,nonce:Arr u8 m) -> GcmContext
   = check n==16 && m==12 in let keys=ani_keys(key) in
-    GcmContext { keys=keys,hash=gh_key(gh_block(ani_encrypt(keys,AesBlock { low=0,high=0 }))),n0=byte_read_le(nonce,0,8),n2=byte_read_le(nonce,8,4) }
+    let h=gh_block(ani_encrypt(keys,AesBlock { low=0,high=0 })) in
+    GcmContext { keys=keys,h=h,p1=gh_power(h),n0=byte_read_le(nonce,0,8),n2=byte_read_le(nonce,8,4) }
+private inline effect fn gcm_store_power(dst:ptr,at:i64,p:GhashPower) -> unit = let low=store_i64(dst,at,p.lo) in store_i64(dst,at+8,p.hi)
+; The key's part of the state aes_gcm_wide reads: the round keys (0) and
+; H^16..H^1, each times x^-1, low half first (176..432).
+private effect fn gcm_fill(st:ptr,k:AesKeys,g:GhashKey) -> unit
+  = let a=gcm_store(st,0,k.k0) in let a=gcm_store(st,16,k.k1) in let a=gcm_store(st,32,k.k2) in let a=gcm_store(st,48,k.k3) in
+    let a=gcm_store(st,64,k.k4) in let a=gcm_store(st,80,k.k5) in let a=gcm_store(st,96,k.k6) in let a=gcm_store(st,112,k.k7) in
+    let a=gcm_store(st,128,k.k8) in let a=gcm_store(st,144,k.k9) in let a=gcm_store(st,160,k.k10) in
+    let h9=gh_multiply(g.top,g.p1) in let h10=gh_multiply(g.top,g.p2) in let h11=gh_multiply(g.top,g.p3) in let h12=gh_multiply(g.top,g.p4) in
+    let h13=gh_multiply(g.top,g.p5) in let h14=gh_multiply(g.top,g.p6) in let h15=gh_multiply(g.top,g.p7) in let h16=gh_multiply(g.top,g.p8) in
+    let a=gcm_store_power(st,176,gh_power(h16)) in let a=gcm_store_power(st,192,gh_power(h15)) in
+    let a=gcm_store_power(st,208,gh_power(h14)) in let a=gcm_store_power(st,224,gh_power(h13)) in
+    let a=gcm_store_power(st,240,gh_power(h12)) in let a=gcm_store_power(st,256,gh_power(h11)) in
+    let a=gcm_store_power(st,272,gh_power(h10)) in let a=gcm_store_power(st,288,gh_power(h9)) in
+    let a=gcm_store_power(st,304,g.p8) in let a=gcm_store_power(st,320,g.p7) in let a=gcm_store_power(st,336,g.p6) in
+    let a=gcm_store_power(st,352,g.p5) in let a=gcm_store_power(st,368,g.p4) in let a=gcm_store_power(st,384,g.p3) in
+    let a=gcm_store_power(st,400,g.p2) in gcm_store_power(st,416,g.p1)
+; The text's part of that state: the counter block of the first block
+; (counter 2, in native order, 432), y (448) and whether this seals (464).
+private inline effect fn gcm_wide_set(st:ptr,c:GcmContext,y:Gf128,seal:bool) -> unit
+  = let a=store_i64(st,432,c.n0) in let a=store_i64(st,440,bit_or(bit_and(c.n2,4294967295),shift_left(2,32))) in
+    let a=store_i64(st,448,y.lo) in let a=store_i64(st,456,y.hi) in store_i64(st,464,if seal then 1 else 0)
+; The whole 256-byte steps of text, through aes_gcm_wide: the bytes done and
+; the GHASH value after them. This one lays the state out for one text.
+private effect fn gcm_wide(c:GcmContext,g:GhashKey,y:Gf128,text:Arr u8 m,count:i64,dst:ptr,seal:bool) -> GcmWide
+  = check count>=0 && count<=m in
+    let state=byte_uninit(480) in let st=data(state) in let filled=gcm_fill(st,c.keys,g) in let set=gcm_wide_set(st,c,y,seal) in
+    let done=aes_gcm_wide(ptr_to_i64(st),ptr_to_i64(data(text)),ptr_to_i64(dst),count) in
+    GcmWide { done=if done>0 && done<=count then done else 0,y=Gf128 { hi=byte_read_le(state,456,8),lo=byte_read_le(state,448,8) } }
+; The same over a prepared key, whose state is already laid out.
+private effect fn gcm_wide_kept(st:ptr,c:GcmContext,y:Gf128,text:Arr u8 m,count:i64,dst:ptr,seal:bool) -> GcmWide
+  = check count>=0 && count<=m in let set=gcm_wide_set(st,c,y,seal) in
+    let done=aes_gcm_wide(ptr_to_i64(st),ptr_to_i64(data(text)),ptr_to_i64(dst),count) in
+    GcmWide { done=if done>0 && done<=count then done else 0,y=Gf128 { hi=load_i64(st,456),lo=load_i64(st,448) } }
+; A prepared key is 512 bytes the caller keeps: the state above (0..472), a
+; mark that it is laid out (472), the key it was laid out for (480) and H (496).
+private inline effect fn gcm_peek(st:ptr,at:i64) -> AesBlock = AesBlock { low=load_i64(st,at),high=load_i64(st,at+8) }
+private inline effect fn gh_peek(st:ptr,at:i64) -> GhashPower
+  = let lo=load_i64(st,at) in let hi=load_i64(st,at+8) in GhashPower { hi=hi,lo=lo,mid=bit_xor(hi,lo) }
+private inline effect fn gh_key_kept(st:ptr) -> GhashKey
+  = GhashKey { p1=gh_peek(st,416),p2=gh_peek(st,400),p3=gh_peek(st,384),p4=gh_peek(st,368),p5=gh_peek(st,352),p6=gh_peek(st,336),
+               p7=gh_peek(st,320),p8=gh_peek(st,304),top=Gf128 { hi=load_i64(st,504),lo=load_i64(st,496) } }
+private cold effect fn gcm_prepare(st:ptr,key:Arr u8 n) -> unit
+  = check n==16 in let keys=ani_keys(key) in let h=gh_block(ani_encrypt(keys,AesBlock { low=0,high=0 })) in
+    let filled=gcm_fill(st,keys,gh_key(h)) in let a=store_i64(st,496,h.lo) in let a=store_i64(st,504,h.hi) in
+    let a=store_i64(st,480,byte_read_le(key,0,8)) in let a=store_i64(st,488,byte_read_le(key,8,8)) in store_i64(st,472,5642809484339531079)
+; The context of one text from a prepared key, which is laid out first when
+; it is new or was laid out for another key.
+private inline effect fn gcm_context_kept(st:ptr,key:Arr u8 n,nonce:Arr u8 m) -> GcmContext
+  = check n==16 && m==12 in
+    let fresh=load_i64(st,472)==5642809484339531079 && load_i64(st,480)==byte_read_le(key,0,8) && load_i64(st,488)==byte_read_le(key,8,8) in
+    let ready=if fresh then noop() else gcm_prepare(st,key) in
+    GcmContext { keys=AesKeys { k0=gcm_peek(st,0),k1=gcm_peek(st,16),k2=gcm_peek(st,32),k3=gcm_peek(st,48),k4=gcm_peek(st,64),k5=gcm_peek(st,80),
+                                k6=gcm_peek(st,96),k7=gcm_peek(st,112),k8=gcm_peek(st,128),k9=gcm_peek(st,144),k10=gcm_peek(st,160) },
+                 h=Gf128 { hi=load_i64(st,504),lo=load_i64(st,496) },p1=gh_peek(st,416),n0=byte_read_le(nonce,0,8),n2=byte_read_le(nonce,8,4) }
 ; One block of count (1..16) bytes; a partial block is zero-padded for GHASH.
-private inline effect fn gcm_one(c:GcmContext,y:Gf128,text:Arr u8 m,at:i64,counter:i64,count:i64,dst:ptr,seal:bool) -> Gf128
+; It is written to dst, and its ciphertext is returned as a GHASH value.
+private inline effect fn gcm_part(c:GcmContext,text:Arr u8 m,at:i64,counter:i64,count:i64,dst:ptr,seal:bool) -> Gf128
   = let input=gcm_load_part(text,at,count) in
     let output=ani_and(ani_xor(input,ani_encrypt(c.keys,ani_counter(c,counter))),gcm_mask(count)) in
-    let stored=gcm_store_part(dst,at,output,count) in gh_multiply(gh_xor(y,gh_block(if seal then output else input)),c.hash.p1)
+    let stored=gcm_store_part(dst,at,output,count) in gh_block(if seal then output else input)
+private inline effect fn gcm_one(c:GcmContext,y:Gf128,text:Arr u8 m,at:i64,counter:i64,count:i64,dst:ptr,seal:bool) -> Gf128
+  = gh_multiply(gh_xor(y,gcm_part(c,text,at,counter,count,dst,seal)),c.p1)
+private inline fn gh_pick(k:GhashKey,i:i64) -> GhashPower
+  = if i<=1 then k.p1 else if i==2 then k.p2 else if i==3 then k.p3 else if i==4 then k.p4 else if i==5 then k.p5 else if i==6 then k.p6 else if i==7 then k.p7 else k.p8
 ; CTR from counter 2 over text[0..count), written to dst[0..count), and the tag
 ; over aad and the ciphertext. dst may be text itself, but no other part of it.
-private inline effect fn gcm_crypt(c:GcmContext,aad:Arr u8 a,text:Arr u8 m,count:i64,dst:ptr,seal:bool) -> AesBlock
+private inline effect fn gcm_crypt(c:GcmContext,aad:Arr u8 a,text:Arr u8 m,count:i64,dst:ptr,seal:bool,kept:ptr,held:bool) -> AesBlock
   = check count>=0 && count<=m && count<=16777216 && a<=16777216 in
     let y=loop(i=0,y=Gf128 { hi=0,lo=0 }) while i<a
-      next(i+16,gh_multiply(gh_xor(y,gh_block(gcm_load_part(aad,i,if a-i<16 then a-i else 16))),c.hash.p1)) yield y in
-    ; Eight blocks a step. GHASH takes the ciphertext: the output when sealing,
-    ; the input when opening.
-    let y=loop(at:i64{at>=0}=0,y=y) while at+128<=count
+      next(i+16,gh_multiply(gh_xor(y,gh_block(gcm_load_part(aad,i,if a-i<16 then a-i else 16))),c.p1)) yield y in
+    ; Sixteen blocks a step where the processor can, then eight. GHASH takes
+    ; the ciphertext: the output when sealing, the input when opening.
+    ; A prepared key (held) has its powers and the wide state ready, so the
+    ; wide steps pay from 256 bytes; without one, laying them out pays from 1024.
+    let powers=if held then gh_key_kept(kept) else if count>=128 then gh_key(c.h) else gh_key_one(c.h) in
+    let wide=if held && count>=256 && aes_wide_hardware() then gcm_wide_kept(kept,c,y,text,count,dst,seal)
+      else if !held && count>=1024 && aes_wide_hardware() then gcm_wide(c,powers,y,text,count,dst,seal) else GcmWide { done=0,y=y } in
+    let start=wide.done in let start=if start>0 then start else 0 in
+    let y=loop(at:i64{at>=0}=start,y=wide.y) while at+128<=count
       next(at+128,let input=gcm_load8(text,at) in let output=ani_xor8(input,ani_stream8(c,2+shift_right(at,4))) in
-        let stored=gcm_store8(dst,at,output) in gh_eight(y,c.hash,if seal then output else input)) yield y in
-    let y=loop(at=count/128*128,y=y) while at<count next(at+16,gcm_one(c,y,text,at,2+at/16,if count-at<16 then count-at else 16,dst,seal)) yield y in
-    let y=gh_multiply(gh_xor(y,Gf128 { hi=a*8,lo=count*8 }),c.hash.p1) in let mask=ani_encrypt(c.keys,ani_counter(c,1)) in
+        let stored=gcm_store8(dst,at,output) in gh_eight(y,powers,if seal then output else input)) yield y in
+    ; The last blocks, at most eight. With the powers at hand their products
+    ; share one reduction: (y xor c0)H^k xor c1 H^(k-1) xor ... Otherwise one at a time.
+    let tail=count/128*128 in let blocks=(count-tail+15)/16 in
+    let y=if blocks<=0 then y else if !held && count<128 then
+        loop(at=tail,y=y) while at<count next(at+16,gcm_one(c,y,text,at,2+at/16,if count-at<16 then count-at else 16,dst,seal)) yield y else
+      let none=Gf128 { hi=0,lo=0 } in
+      let acc=loop(at=tail,acc=GhashSum { low=none,mid=none,high=none }) while at<count
+        next(at+16,let x=gcm_part(c,text,at,2+at/16,if count-at<16 then count-at else 16,dst,seal) in
+          gh_add(acc,gh_product(if at==tail then gh_xor(y,x) else x,gh_pick(powers,blocks-(at-tail)/16)))) yield acc in
+      gh_reduce(acc) in
+    let y=gh_multiply(gh_xor(y,Gf128 { hi=a*8,lo=count*8 }),c.p1) in let mask=ani_encrypt(c.keys,ani_counter(c,1)) in
     AesBlock { low=bit_xor(mask.low,byte_swap64(y.hi)),high=bit_xor(mask.high,byte_swap64(y.lo)) }
-private cold effect fn gcm_seal_kernel(c:GcmContext,aad:Arr u8 a,text:Arr u8 m,dst:ptr) -> AesBlock = gcm_crypt(c,aad,text,m,dst,true)
-private cold effect fn gcm_open_kernel(c:GcmContext,aad:Arr u8 a,text:Arr u8 m,count:i64,dst:ptr) -> AesBlock = gcm_crypt(c,aad,text,count,dst,false)
+private cold effect fn gcm_seal_kernel(c:GcmContext,aad:Arr u8 a,text:Arr u8 m,dst:ptr,kept:ptr,held:bool) -> AesBlock = gcm_crypt(c,aad,text,m,dst,true,kept,held)
+private cold effect fn gcm_open_kernel(c:GcmContext,aad:Arr u8 a,text:Arr u8 m,count:i64,dst:ptr,kept:ptr,held:bool) -> AesBlock = gcm_crypt(c,aad,text,count,dst,false,kept,held)
 private inline fn gcm_tag_equal(a:AesBlock,b:AesBlock) -> bool = bit_or(bit_xor(a.low,b.low),bit_xor(a.high,b.high))==0
 effect() fn aes128_gcm_seal_fast(key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,plaintext:Arr u8 p) -> BytesResult
   = if !aes_hardware() then aes128_gcm_seal(key,nonce,aad,plaintext) else
     if n!=16 || m!=12 || a>16777216 || p>16777216 then bytes_error(22,"invalid AES-GCM input",0) else
-    let out=byte_uninit(p+16) in let tag=gcm_seal_kernel(gcm_context(key,nonce),aad,plaintext,data(out)) in
+    let out=byte_uninit(p+16) in let tag=gcm_seal_kernel(gcm_context(key,nonce),aad,plaintext,data(out),data(out),false) in
     let stored=gcm_store(data(out),p,tag) in bytes_ok(out)
 effect() fn aes128_gcm_open_fast(key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,wire:Arr u8 s) -> BytesResult
   = if !aes_hardware() then aes128_gcm_open(key,nonce,aad,wire) else
     if n!=16 || m!=12 || a>16777216 || s<16 || s>16777232 then bytes_error(22,"invalid AES-GCM input",0) else
-    let out=byte_uninit(s-16) in let tag=gcm_open_kernel(gcm_context(key,nonce),aad,wire,s-16,data(out)) in
+    let out=byte_uninit(s-16) in let tag=gcm_open_kernel(gcm_context(key,nonce),aad,wire,s-16,data(out),data(out),false) in
     if !gcm_tag_equal(tag,gcm_load(wire,s-16)) then bytes_error(74,"AES-GCM authentication failed",0) else bytes_ok(out)
 ; aes128_gcm_open_fast, with the plaintext written to dst[0..len(wire)-16)
 ; instead of a new array; the count, or an error. When authentication fails,
@@ -245,5 +329,28 @@ effect() fn aes128_gcm_open_into(key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,wire:A
       if !opened.ok then int_error(opened.error.code,opened.error.message,0) else
       let plaintext=opened.value in let copied=memcpy(dst,data(plaintext),len(plaintext)) in int_ok(len(plaintext)) else
     if n!=16 || m!=12 || a>16777216 || s<16 || s>16777232 then int_error(22,"invalid AES-GCM input",0) else
-    let tag=gcm_open_kernel(gcm_context(key,nonce),aad,wire,s-16,dst) in
+    let tag=gcm_open_kernel(gcm_context(key,nonce),aad,wire,s-16,dst,dst,false) in
+    if !gcm_tag_equal(tag,gcm_load(wire,s-16)) then int_error(74,"AES-GCM authentication failed",0) else int_ok(s-16)
+
+; The three calls above with a prepared key: kept points at 512 bytes
+; (aes128_gcm_kept_size) that the caller owns, zero before their first use and
+; used by one call at a time. The first call with a key lays out its round
+; keys and GHASH powers there, later calls with that key reuse them, and a
+; call with another key lays them out again. They hold the key: clear them
+; when the key is retired. Results are those of the calls above.
+fn aes128_gcm_kept_size() -> i64 = 512
+effect() fn aes128_gcm_seal_kept(kept:ptr,key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,plaintext:Arr u8 p) -> BytesResult
+  = if !aes_hardware() then aes128_gcm_seal(key,nonce,aad,plaintext) else
+    if n!=16 || m!=12 || a>16777216 || p>16777216 then bytes_error(22,"invalid AES-GCM input",0) else
+    let out=byte_uninit(p+16) in let tag=gcm_seal_kernel(gcm_context_kept(kept,key,nonce),aad,plaintext,data(out),kept,true) in
+    let stored=gcm_store(data(out),p,tag) in bytes_ok(out)
+effect() fn aes128_gcm_open_kept(kept:ptr,key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,wire:Arr u8 s) -> BytesResult
+  = if !aes_hardware() then aes128_gcm_open(key,nonce,aad,wire) else
+    if n!=16 || m!=12 || a>16777216 || s<16 || s>16777232 then bytes_error(22,"invalid AES-GCM input",0) else
+    let out=byte_uninit(s-16) in let tag=gcm_open_kernel(gcm_context_kept(kept,key,nonce),aad,wire,s-16,data(out),kept,true) in
+    if !gcm_tag_equal(tag,gcm_load(wire,s-16)) then bytes_error(74,"AES-GCM authentication failed",0) else bytes_ok(out)
+effect() fn aes128_gcm_open_into_kept(kept:ptr,key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,wire:Arr u8 s,dst:ptr) -> IntResult
+  = if !aes_hardware() then aes128_gcm_open_into(key,nonce,aad,wire,dst) else
+    if n!=16 || m!=12 || a>16777216 || s<16 || s>16777232 then int_error(22,"invalid AES-GCM input",0) else
+    let tag=gcm_open_kernel(gcm_context_kept(kept,key,nonce),aad,wire,s-16,dst,kept,true) in
     if !gcm_tag_equal(tag,gcm_load(wire,s-16)) then int_error(74,"AES-GCM authentication failed",0) else int_ok(s-16)

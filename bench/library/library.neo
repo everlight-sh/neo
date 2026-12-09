@@ -1,0 +1,65 @@
+import "std:io"
+import "std:time"
+import "std:log"
+import "std:timezone"
+import "std:unsigned"
+import "std:numbers"
+import "std:process"
+import "std:async"
+import "std:strings"
+
+; One line per measurement: "name result milliseconds". The result is a
+; checksum the Go and Rust programs beside this file print too.
+
+effect fn report(borrow name:Arr u8 n,result:i64,start:i64) -> unit
+  = let end=monotonic_ns() in let took=end.value-start in
+    let shown=print_out(concat(name," ",int_text(result)," ",int_text(took/1000000),".",int_text(took/100000%10),"\n")) in noop()
+
+; 300,000 structured log lines, four fields each, as JSON and as text.
+fn log_lines(json:bool,count:i64) -> i64
+  = loop(i=0,total=0) while i<count next(i+1,
+      let fields=arr(k in 0..4) if k==0 then log_text("user","anna") else if k==1 then log_int("request",i) else if k==2 then log_bool("cached",i%2==0) else log_text("path","/api/items/list all") in
+      total+len(log_format(json,1765200000000+i*37,1,"request served",fields))) yield total
+
+; The offset from UTC in Paris at 2,000,000 moments from 1970 to 2033.
+fn zone_offsets(borrow zone:TimeZone,count:i64) -> i64
+  = loop(i=0,total=0) while i<count next(i+1,total+tz_offset(zone,i*997)) yield total
+
+; A 64-bit unsigned recurrence with a remainder at every step.
+fn unsigned_steps(count:i64) -> i64
+  = let m=u64(4294967291) in i64(loop(i=0,x=u64(12345)) while i<count next(i+1,(x*x+u64(i)+u64(7))%m) yield x)
+
+; 1,000,000 lines through a format string.
+fn formatted(count:i64) -> i64
+  = let name="orders" in loop(i=0,total=0) while i<count next(i+1,
+      total+len(f"user {i} scored {i*7%1000} in {name}: {i%3==0}")) yield total
+
+; Runs /bin/true to its end, count times.
+effect fn once() -> i64
+  = using child=process_start_inherit("/bin/true",arr(k in 0..1) "true",arr(k in 0..0) "") in
+    let status=process_join(child) in if status.ok && !status.running && status.exit_code==0 then 1 else 0
+effect fn spawned(count:i64) -> i64 = loop(i=0,total=0) while i<count next(i+1,total+once()) yield total
+
+private effect(fs,net,env,time,process) fn work(capture:Arr u8 n)->Arr u8 _
+  = let yielded=async_yield() in capture
+; Starts count tasks that are all live at once, then collects them.
+effect fn chain(index:i64,count:i64,deadline:i64)->i64
+  = if index==count then 0 else
+    using task=async_bytes(function(work),"x",deadline) in
+    let rest=chain(index+1,count,deadline) in
+    let result=async_bytes_await(task,deadline) in if result.ok then rest+len(result.value) else rest
+effect fn tasks(rounds:i64) -> i64
+  = let far=deadline_after(3600000) in check far.ok in
+    loop(i=0,total=0) while i<rounds next(i+1,total+chain(0,2000,far.value)) yield total
+
+effect fn main() -> unit
+  = let only=cli_arg(1) in
+    if only.present && str_equal(only.value,"tasks") then (let g=monotonic_ns() in let done=tasks(1000) in report("tasks",done,g.value)) else
+    let a=monotonic_ns() in let lines=log_lines(true,300000) in let shown=report("log-json",lines,a.value) in
+    let b=monotonic_ns() in let plain=log_lines(false,300000) in let shown=report("log-text",plain,b.value) in
+    let zone=tz_load("Europe/Paris") in check zone.ok in
+    let c=monotonic_ns() in let offsets=zone_offsets(zone,2000000) in let shown=report("timezone",offsets,c.value) in
+    let d=monotonic_ns() in let steps=unsigned_steps(50000000) in let shown=report("u64",steps,d.value) in
+    let e=monotonic_ns() in let text=formatted(1000000) in let shown=report("format",text,e.value) in
+    let f=monotonic_ns() in let children=spawned(1000) in let shown=report("spawn",children,f.value) in
+    let g=monotonic_ns() in let done=tasks(100) in report("tasks",done,g.value)

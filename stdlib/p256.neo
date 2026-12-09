@@ -243,12 +243,36 @@ private fn p256_montgomery(value:P4,mod:P256Mod) -> P4 = p256_multiply(value,mod
 private fn p256_normal(value:P4,mod:P256Mod) -> P4 = p256_multiply(value,p4_small(1),mod)
 private fn p4_limb(a:P4,index:i64) -> i64 = if index==0 then a.l0 else if index==1 then a.l1 else if index==2 then a.l2 else a.l3
 private fn p4_bit(a:P4,index:i64) -> i64 = bit_and(shift_right(p4_limb(a,index/64),index%64),1)
-; value^(modulus-2) in Montgomery form. The exponent is public, so the
-; sequence of operations does not depend on value.
-private fn p256_inverse(value:P4,mod:P256Mod) -> P4
-  = let exponent=p4_sub_borrow(mod.modulus,p4_small(2)).value in
-    loop(i=255,out=mod.one) while i>=0 next(i-1,
-      let square=p256_square(out,mod) in if p4_bit(exponent,i)==1 then p256_multiply(square,value,mod) else square) yield out
+private fn p256_square_times(value:P4,count:i64,mod:P256Mod) -> P4
+  = loop(i=0,out=value) while i<count next(i+1,p256_square(out,mod)) yield out
+; value^(p-2) for the field prime. From the top, p-2 is 32 ones, 31 zeros, a
+; one, 96 zeros, 94 ones, a zero and a one: 255 squarings and 13 products,
+; with runs of ones built by doubling their length (x2 is value^(2^2-1)).
+private fn p256_field_inverse(a:P4) -> P4
+  = let mod=p4_field() in
+    let x2=p256_multiply(p256_square(a,mod),a,mod) in let x4=p256_multiply(p256_square_times(x2,2,mod),x2,mod) in
+    let x8=p256_multiply(p256_square_times(x4,4,mod),x4,mod) in let x16=p256_multiply(p256_square_times(x8,8,mod),x8,mod) in
+    let x32=p256_multiply(p256_square_times(x16,16,mod),x16,mod) in
+    let t=p256_multiply(p256_square_times(x32,32,mod),a,mod) in let t=p256_multiply(p256_square_times(t,128,mod),x32,mod) in
+    let t=p256_multiply(p256_square_times(t,32,mod),x32,mod) in let t=p256_multiply(p256_square_times(t,16,mod),x16,mod) in
+    let t=p256_multiply(p256_square_times(t,8,mod),x8,mod) in let t=p256_multiply(p256_square_times(t,4,mod),x4,mod) in
+    let t=p256_multiply(p256_square_times(t,2,mod),x2,mod) in p256_multiply(p256_square_times(t,2,mod),a,mod)
+; value^(n-2) for the group order. The top 128 bits of n-2 are 32 ones, 32
+; zeros and 64 ones; the low 128 are taken four at a time against the first
+; 15 powers of value. About 255 squarings and 55 products.
+private fn p256_order_power(a:P4) -> P4
+  = let mod=p4_order() in let exponent=p4_sub_borrow(mod.modulus,p4_small(2)).value in
+    let powers=loop(k=1,out=push(arr(i in 0..0) p4_zero(),mod.one)) while k<16
+      next(k+1,check len(out)>0 in push(out,p256_multiply(out[len(out)-1],a,mod))) yield out in
+    check len(powers)==16 in let x2=powers[3] in let x4=powers[15] in
+    let x8=p256_multiply(p256_square_times(x4,4,mod),x4,mod) in let x16=p256_multiply(p256_square_times(x8,8,mod),x8,mod) in
+    let x32=p256_multiply(p256_square_times(x16,16,mod),x16,mod) in
+    let t=p256_multiply(p256_square_times(x32,64,mod),x32,mod) in let t=p256_multiply(p256_square_times(t,32,mod),x32,mod) in
+    loop(w=31,t=t) while w>=0 next(w-1,let digit=p256_digit(exponent,w) in let raised=p256_square_times(t,4,mod) in
+      if digit==0 then raised else check digit>=0 && digit<len(powers) in p256_multiply(raised,powers[digit],mod)) yield t
+; value^(modulus-2) in Montgomery form. The exponents are public and fixed, so
+; the sequence of operations does not depend on value.
+private fn p256_inverse(value:P4,mod:P256Mod) -> P4 = if mod.inverse==1 then p256_field_inverse(value) else p256_order_power(value)
 
 sealed type P256Point = { x:P4,y:P4,z:P4 }
 private fn p256_infinity(mod:P256Mod) -> P256Point = P256Point { x=p4_zero(),y=mod.one,z=p4_zero() }
@@ -473,23 +497,156 @@ fn ecdsa_p256_verify_digest32(public:Arr u8 n,digest:Arr u8 d,signature:Arr u8 k
     !total.empty && p256_x_matches(total.point,r,field,order)
 fn ecdsa_p256_verify_sha256(public:Arr u8 n,message:Arr u8 m,signature:Arr u8 k) -> bool
   = ecdsa_p256_verify_digest32(public,sha256(message),signature)
-private fn p256_sign_candidate(secret:P4,digest:P4,nonce:Arr u8 n,order:P256Mod,field:P256Mod) -> Arr u8 _
+
+; The generator's multiples for signing: entry (j,d), for a window j in 0..63
+; and a digit d in 1..15, is d*16^j*G in affine form, 64 bytes at
+; (j*15+d-1)*64: x then y, each four little-endian Montgomery limbs. With it
+; k*G is 64 additions and no doubling. It depends on nothing secret; a signer
+; computes it once (about 960 point additions and one inversion shared by all
+; the entries) instead of carrying 61 KiB of constants in every program.
+type P256Row = { out:Arr P256Point _,acc:P256Point }
+; Appends B, 2B, .. 15B; `acc` ends as 16B, the next window's B.
+private fn p256_table_row(move out:Arr P256Point _,base:P256Point) -> P256Row
+  = loop(k=1,state=P256Row { out=out,acc=base }) while k<=15
+      next(k+1,P256Row { out=push(state.out,state.acc),acc=if k==1 then p256_double_call(base) else p256_add_distinct_call(state.acc,base) }) yield state
+type P256Prefix = { before:Arr P4 _,total:P4 }
+private fn p256_table_store(move out:Arr u8 _,at:i64,point:P256Point,inverse:P4,mod:P256Mod) -> Arr u8 _
+  = let square=p256_square(inverse,mod) in let x=p256_multiply(point.x,square,mod) in let y=p256_multiply(p256_multiply(point.y,square,mod),inverse,mod) in
+    let out=byte_write_le(out,at,x.l0,8) in let out=byte_write_le(out,at+8,x.l1,8) in let out=byte_write_le(out,at+16,x.l2,8) in let out=byte_write_le(out,at+24,x.l3,8) in
+    let out=byte_write_le(out,at+32,y.l0,8) in let out=byte_write_le(out,at+40,y.l1,8) in let out=byte_write_le(out,at+48,y.l2,8) in byte_write_le(out,at+56,y.l3,8)
+; Affine forms with one inversion (Montgomery's trick): before[i] is the
+; product of the z before point i, so 1/z_i is the inverse of the product up
+; to i times before[i]. No z is zero: no entry is the point at infinity.
+private fn p256_table_bytes(points:Arr P256Point n,mod:P256Mod) -> Arr u8 _
+  = let prefix=loop(i=0,total=mod.one,before=arr(k in 0..0) p4_zero()) while i<n
+      next(i+1,check i>=0 && i<n in p256_multiply(total,points[i].z,mod),push(before,total)) yield P256Prefix { before=before,total=total } in
+    let before=prefix.before in check len(before)==n in
+    loop(i=n-1,inverse=p256_inverse(prefix.total,mod),out=arr(k in 0..n*64) u8(0)) while i>=0
+      next(i-1,check i>=0 && i<n in p256_multiply(inverse,points[i].z,mod),
+        check i>=0 && i<n && i<len(before) in p256_table_store(out,i*64,points[i],p256_multiply(inverse,before[i],mod),mod)) yield out
+private cold fn p256_generator_table() -> Arr u8 _
+  = let mod=p256_mod(false) in
+    let rows=loop(j=0,state=P256Row { out=arr(i in 0..0) p256_infinity(mod),acc=p256_generator(mod) }) while j<64
+      next(j+1,p256_table_row(state.out,state.acc)) yield state in
+    p256_table_bytes(rows.out,mod)
+private fn p4_or_masked(a:P4,borrow table:Arr u8 t,at:i64,mask:i64) -> P4
+  = P4 { l0=bit_or(a.l0,bit_and(byte_read_le(table,at,8),mask)),l1=bit_or(a.l1,bit_and(byte_read_le(table,at+8,8),mask)),
+      l2=bit_or(a.l2,bit_and(byte_read_le(table,at+16,8),mask)),l3=bit_or(a.l3,bit_and(byte_read_le(table,at+24,8),mask)) }
+; Entry (window,digit), or zeros for digit 0. All 15 entries of the window are
+; read; the secret digit only drives the masks.
+private fn p256_table_pick(borrow table:Arr u8 t,window:i64,digit:i64) -> P4Affine
+  = loop(d=1,x=p4_zero(),y=p4_zero()) while d<=15
+      next(d+1,p4_or_masked(x,table,(window*15+d-1)*64,0-p256_digit_is(digit,d)),p4_or_masked(y,table,(window*15+d-1)*64+32,0-p256_digit_is(digit,d)))
+      yield P4Affine { x=x,y=y }
+; a + b for an affine b, where a may be infinity and `present` (0 or 1) says
+; whether b is added at all; both are handled by masks. Not for a = +-b.
+private fn p256_add_table(a:P256Point,b:P4Affine,present:i64) -> P256Point
+  = let mod=p4_field() in let p=mod.modulus in let zz=p256_square(a.z,mod) in
+    let u2=p256_multiply(b.x,zz,mod) in let s2=p256_multiply(p256_multiply(b.y,a.z,mod),zz,mod) in
+    let h=p256_sub(u2,a.x,p) in let r=p256_sub(s2,a.y,p) in let hh=p256_square(h,mod) in let hhh=p256_multiply(h,hh,mod) in let v=p256_multiply(a.x,hh,mod) in
+    let x=p256_sub(p256_sub(p256_square(r,mod),hhh,p),p256_add(v,v,p),p) in
+    let y=p256_sub(p256_multiply(r,p256_sub(v,x,p),mod),p256_multiply(a.y,hhh,mod),p) in let z=p256_multiply(h,a.z,mod) in
+    let total=p256_point_select(P256Point { x=x,y=y,z=z },P256Point { x=b.x,y=b.y,z=mod.one },p256_is_zero(a.z)) in
+    p256_point_select(a,total,present)
+; k*G for k in [1,n-1] from the table: one masked addition for each of the 64
+; digits, the same work for every k. The running sum is s*G for s the digits
+; so far, s < 16^j <= d*16^j <= k < n, so it never equals +-(d*16^j*G) and the
+; addition never meets the doubling case.
+private cold fn p256_base_scalar(borrow table:Arr u8 t,scalar:P4,mod:P256Mod) -> P256Point
+  = loop(j=0,out=p256_infinity(mod)) while j<64 next(j+1,let digit=p256_digit(scalar,j) in
+      p256_add_table(out,p256_table_pick(table,j,digit),1-p256_digit_is(digit,0))) yield out
+; `table` is the generator table, or empty to multiply with the general window.
+private fn p256_sign_candidate(secret:P4,digest:P4,nonce:Arr u8 n,borrow table:Arr u8 t,order:P256Mod,field:P256Mod) -> Arr u8 _
   = check n==32 in let scalar=p256_words(nonce) in if !p256_scalar_valid(scalar,order) then "" else
-    let point=p256_affine(p256_scalar(p256_generator(field),scalar,field),field) in let r=p256_reduce(p256_normal(point.x,field),order.modulus) in
+    let multiple=if t==61440 then p256_base_scalar(table,scalar,field) else p256_scalar(p256_generator(field),scalar,field) in
+    let point=p256_affine(multiple,field) in let r=p256_reduce(p256_normal(point.x,field),order.modulus) in
     let mixed=p256_add(p256_montgomery(digest,order),p256_multiply(p256_montgomery(r,order),p256_montgomery(secret,order),order),order.modulus) in
     let s=p256_normal(p256_multiply(p256_inverse(p256_montgomery(scalar,order),order),mixed,order),order) in
     if p256_is_zero(r)==1 || p256_is_zero(s)==1 then "" else
     let integers=concat(p256_der_encode(p256_bytes(r)),p256_der_encode(p256_bytes(s))) in concat("\x30",arr(i in 0..1) u8(len(integers)),integers)
-fn ecdsa_p256_sign_sha256(secret:Arr u8 n,message:Arr u8 m) -> BytesResult
-  = if n!=32 then bytes_error(22,"P-256 private key requires 32 bytes",0) else
+; One turn of the RFC 6979 generator (3.2 h): T = HMAC(K,V) is the candidate;
+; after a refusal K = HMAC(K,T||0) and V = HMAC(K,T).
+type P256Nonce = { key:Arr u8 _,value:Arr u8 _,signature:Arr u8 _ }
+private fn p256_sign_turn(state:P256Nonce,scalar:P4,digest:P4,borrow table:Arr u8 t,order:P256Mod,field:P256Mod) -> P256Nonce
+  = let candidate=hmac_sha256(state.key,state.value) in let made=p256_sign_candidate(scalar,digest,candidate,table,order,field) in
+    if len(made)>0 then state with { signature=made } else
+    let key=hmac_sha256(state.key,concat(candidate,"\x00")) in P256Nonce { key=key,value=hmac_sha256(key,candidate),signature="" }
+; The nonce is RFC 6979's HMAC-SHA256 generator over the key and the digest:
+; the same key and digest always give the same signature, and no randomness is
+; read. A candidate outside [1,n-1], or one giving r = 0 or s = 0, is replaced
+; by the generator's next one; with a real key that has probability about 2^-32
+; (n is that close to 2^256), and says nothing about the candidate that is used.
+; What does not depend on the key or the nonce other than through that: the
+; scalar multiplication (fixed windows, masked table reads), both inversions
+; (fixed exponents), the Montgomery arithmetic and the HMACs. What is public
+; and branches freely: the DER encoding of r and s. Whether the machine code
+; clang emits keeps the masked selections branch-free has not been audited,
+; and the SHA-256 code reads its input, the key included, through ordinary
+; array loads.
+private fn p256_sign_with(borrow table:Arr u8 t,secret:Arr u8 n,hash:Arr u8 d) -> BytesResult
+  = if n!=32 then bytes_error(22,"P-256 private key requires 32 bytes",0) else if d!=32 then bytes_error(22,"ECDSA P-256 digest requires 32 bytes",0) else
     let scalar=p256_words(secret) in let order=p256_mod(true) in
     if !p256_scalar_valid(scalar,order) then bytes_error(22,"invalid P-256 private scalar",0) else
-    let digest=p256_reduce(p256_words(sha256(message)),order.modulus) in let context=concat(secret,p256_bytes(digest)) in
+    let digest=p256_reduce(p256_words(hash),order.modulus) in let context=concat(secret,p256_bytes(digest)) in
     let zeros=arr(i in 0..32) u8(0) in let ones=arr(i in 0..32) u8(1) in
     let key=hmac_sha256(zeros,concat(ones,"\x00",context)) in let value=hmac_sha256(key,ones) in
     let key=hmac_sha256(key,concat(value,"\x01",context)) in let value=hmac_sha256(key,value) in let field=p256_mod(false) in
-    let result=loop(i=0,key=key,value=value,signature="") while i<16 && len(signature)==0 next(i+1,
-      hmac_sha256(key,concat(hmac_sha256(key,value),"\x00")),
-      let next_key=hmac_sha256(key,concat(hmac_sha256(key,value),"\x00")) in hmac_sha256(next_key,hmac_sha256(key,value)),
-      p256_sign_candidate(scalar,digest,hmac_sha256(key,value),order,field)) yield signature in
+    let result=loop(i=0,state=P256Nonce { key=key,value=value,signature="" }) while i<16 && len(state.signature)==0
+      next(i+1,p256_sign_turn(state,scalar,digest,table,order,field)) yield state.signature in
     if len(result)==0 then bytes_error(74,"P-256 deterministic nonce retry limit",0) else bytes_ok(result)
+; ECDSA over a 32-byte digest (SHA-256, or the leftmost 256 bits of a longer
+; one), DER encoded.
+fn ecdsa_p256_sign_digest32(secret:Arr u8 n,hash:Arr u8 d) -> BytesResult = p256_sign_with("",secret,hash)
+fn ecdsa_p256_sign_sha256(secret:Arr u8 n,message:Arr u8 m) -> BytesResult = ecdsa_p256_sign_digest32(secret,sha256(message))
+
+; A signing key prepared once and used for many signatures: the scalar, its
+; public point and the generator table (p256_generator_table), which makes
+; each signature several times cheaper than ecdsa_p256_sign_digest32. Only
+; p256_signer builds one, so a valid signer always holds a scalar in [1,n-1].
+; Building one takes about a millisecond. The signatures are the same bytes
+; either way.
+sealed type P256Signer = { valid:bool,secret:Arr u8 _,public:Arr u8 _,table:Arr u8 _ }
+fn p256_signer(secret:Arr u8 n) -> P256Signer
+  = let public=p256_public(secret) in if !public.ok then P256Signer { valid=false,secret="",public="",table="" } else
+    P256Signer { valid=true,secret=secret,public=public.value,table=p256_generator_table() }
+fn ecdsa_p256_signer_digest32(signer:P256Signer,digest:Arr u8 d) -> BytesResult
+  = if !signer.valid then bytes_error(22,"invalid P-256 signing key",0) else p256_sign_with(signer.table,signer.secret,digest)
+fn ecdsa_p256_signer_sha256(signer:P256Signer,message:Arr u8 m) -> BytesResult = ecdsa_p256_signer_digest32(signer,sha256(message))
+
+; Private keys from DER. The scalar must lie in [1,n-1]; a public point stored
+; beside it must be the scalar's own.
+private fn p256_key_checked(secret:Arr u8 n,public:Arr u8 m) -> BytesResult
+  = let own=p256_public(secret) in if !own.ok then bytes_error(22,"invalid P-256 private scalar",0) else
+    if m>0 && !crypto_equal(own.value,public) then bytes_error(22,"P-256 private key does not match its public key",0) else bytes_ok(secret)
+; SEC1 ECPrivateKey (RFC 5915): SEQUENCE { INTEGER 1, OCTET STRING key,
+; [0] curve OID, [1] BIT STRING public point }, the last two optional.
+; `named` says whether a [0] is required (a bare key) or the curve is already
+; known (inside PKCS#8, where it may be left out).
+private fn p256_sec1(der:Arr u8 n,named:bool) -> BytesResult
+  = let seq=der_node(der,0,n) in let version=der_node(der,seq.body,seq.end) in let key=der_node(der,version.end,seq.end) in
+    let number=der_integer(der,version,1) in
+    if !seq.ok || seq.tag!=48 || seq.end!=n || !number.ok || number.value!=1 || !key.ok || key.tag!=4 then bytes_error(22,"invalid EC private key",0) else
+    let a=der_node(der,key.end,seq.end) in let curved=key.end<seq.end && a.ok && a.tag==160 in let after=if curved then a.end else key.end in
+    let b=der_node(der,after,seq.end) in let pointed=after<seq.end && b.ok && b.tag==161 in let end=if pointed then b.end else after in
+    let oid=der_node(der,a.body,a.end) in let bits=der_node(der,b.body,b.end) in
+    if end!=seq.end || (pointed && (!bits.ok || bits.tag!=3 || bits.end!=b.end || str_byte(der,bits.body)!=0)) || (curved && (!oid.ok || oid.tag!=6 || oid.end!=a.end)) then bytes_error(22,"invalid EC private key",0) else
+    if (curved && !der_oid(der,oid,"\x2a\x86\x48\xce\x3d\x03\x01\x07")) || (!curved && named) || key.end-key.body!=32 then bytes_error(22,"EC private key is not a named P-256 key",0) else
+    p256_key_checked(der_value(der,key),if pointed then str_slice(der,bits.body+1,bits.end) else "")
+fn p256_private_key_sec1(der:Arr u8 n) -> BytesResult = p256_sec1(der,true)
+; PKCS#8 PrivateKeyInfo (RFC 5208, RFC 5958): SEQUENCE { INTEGER 0 or 1,
+; SEQUENCE { id-ecPublicKey, prime256v1 }, OCTET STRING ECPrivateKey,
+; [0] attributes, [1] public key }, the last two optional and not read.
+fn p256_private_key_pkcs8(der:Arr u8 n) -> BytesResult
+  = let seq=der_node(der,0,n) in let version=der_node(der,seq.body,seq.end) in let algorithm=der_node(der,version.end,seq.end) in
+    let key=der_node(der,algorithm.end,seq.end) in let number=der_integer(der,version,1) in
+    let kind=der_node(der,algorithm.body,algorithm.end) in let curve=der_node(der,kind.end,algorithm.end) in
+    if !seq.ok || seq.tag!=48 || seq.end!=n || !number.ok || !algorithm.ok || algorithm.tag!=48 || !kind.ok || kind.tag!=6 || !key.ok || key.tag!=4 then bytes_error(22,"invalid PKCS#8 private key",0) else
+    if !der_oid(der,kind,"\x2a\x86\x48\xce\x3d\x02\x01") || !der_oid(der,curve,"\x2a\x86\x48\xce\x3d\x03\x01\x07") || curve.end!=algorithm.end then
+      bytes_error(22,"PKCS#8 private key is not a P-256 key (RSA and other curves are not supported)",0) else
+    let a=der_node(der,key.end,seq.end) in let attributed=key.end<seq.end && a.ok && a.tag==160 in let after=if attributed then a.end else key.end in
+    let b=der_node(der,after,seq.end) in let pointed=after<seq.end && b.ok && b.tag==129 && number.value==1 in
+    if (if pointed then b.end else after)!=seq.end then bytes_error(22,"invalid PKCS#8 private key",0) else p256_sec1(der_value(der,key),false)
+; Either form: PKCS#8 has a SEQUENCE after its version, SEC1 an OCTET STRING.
+fn p256_private_key_der(der:Arr u8 n) -> BytesResult
+  = let seq=der_node(der,0,n) in let version=der_node(der,seq.body,seq.end) in let second=der_node(der,version.end,seq.end) in
+    if seq.ok && version.ok && second.ok && second.tag==4 then p256_private_key_sec1(der) else p256_private_key_pkcs8(der)

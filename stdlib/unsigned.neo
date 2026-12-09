@@ -1,0 +1,25 @@
+import "std:strings"
+
+; Helpers for the unsigned integer types. u32 is a storage type: convert with
+; u32(x) (the low 32 bits) and i64(x), and compare. u64 has checked
+; arithmetic of its own: + - * trap on overflow, / and % on a zero divisor,
+; u64(x) on a negative x and i64(x) on a value past the largest i64.
+
+private fn u64_half() -> u64 = u64(4611686018427387904)*u64(2)
+; The u64 with the same 64 bits as an i64 (-1 gives the largest u64), and back.
+fn u64_from_bits(bits:i64) -> u64 = if bits>=0 then u64(bits) else u64(bit_and(bits,9223372036854775807))+u64_half()
+fn u64_bits(value:u64) -> i64 = if value<u64_half() then i64(value) else bit_or(i64(value-u64_half()),wrapping_sub(-9223372036854775807,1))
+fn u64_max() -> u64 = u64_from_bits(-1)
+fn u64_text(value:u64) -> Arr u8 _
+  = if value<u64_half() then int_text(i64(value)) else
+    let low=int_text(i64(value%u64(10000000000))) in
+    concat(int_text(i64(value/u64(10000000000))),str_slice("0000000000",0,10-len(low)),low)
+fn u32_text(value:u32) -> Arr u8 _ = int_text(i64(value))
+type U64Result = { ok:bool,value:u64 }
+; Decimal digits only, up to 18446744073709551615.
+fn u64_parse(text:Arr u8 n) -> U64Result
+  = if n==0 || n>20 then U64Result { ok=false,value=u64(0) } else
+    let most=u64_max() in
+    loop(i=0,value=u64(0),ok=true) while ok && i<n next(i+1,
+      (let d=str_byte(text,i)-48 in if d<0 || d>9 || value>(most-u64(d))/u64(10) then value else value*u64(10)+u64(d)),
+      let d=str_byte(text,i)-48 in d>=0 && d<=9 && value<=(most-u64(d))/u64(10)) yield U64Result { ok=ok,value=if ok then value else u64(0) }

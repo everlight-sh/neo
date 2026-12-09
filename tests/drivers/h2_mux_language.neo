@@ -1,0 +1,180 @@
+; Multiplexed HTTP/2 streams (std:http2's http2_start, http2_next and
+; http2_exchange_all) with tests/fixtures/language_h2_mux.neo against
+; tests/fixtures/h2_mux_peer.go over TLS: Go's net/http for requests answered in
+; reverse order, large bodies both ways at once, SETTINGS_MAX_CONCURRENT_STREAMS,
+; a stream reset mid-body, GOAWAY mid-flight, a stalled stream and the body
+; limits; and the peer's scripted frames (-raw) for interleaved frames with
+; padding, priority and CONTINUATION, RST_STREAM, GOAWAY with a last stream id,
+; send windows, malformed responses and connection errors.
+import "std:io"
+import "std:process"
+import "std:sha256"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/test_process.neo"
+import "../../compiler/src/text.neo"
+
+type Mx = { dir:Arr u8 _, client:Arr u8 _, peer:Arr u8 _ }
+; The client's output (after a newline, so that "\nline" finds a line) and the peer's notes.
+type MxOut = { output:Arr u8 _, notes:Arr u8 _, ok:bool }
+
+fn mx_blob(n:i64, seed:i64) -> Arr u8 _ = arr(i in 0..(if n<0 then 0 else n)) u8(bit_and((i+seed)%251,255))
+fn mx_add(borrow words:Arr Arr u8 _ _, borrow text:Arr u8 _, separator:i64) -> Arr Arr u8 _ _
+  = let more=nw_split(text,separator) in
+    loop (i=0, out=words) while i<len(more) next (i+1,let word=md_word(more,i) in if len(word)>0 then push(out,word) else out) yield out
+
+; The client in mode ("events" or "batch") against a fresh peer started with the
+; "|"-separated peer arguments, with "|"-separated steps.
+effect fn mx_run(borrow t:Mx, borrow peer_args:Arr u8 _, borrow mode:Arr u8 _, timeout:i64, limit:i64, total:i64, borrow steps:Arr u8 _) -> MxOut
+  = let args=mx_add(push(push(push(push(md_words(),"-cert"),pt_join(t.dir,"leaf.pem")),"-key"),pt_join(t.dir,"leaf.key")),peer_args,124) in
+    using peer=process_start(t.peer,args,dv_environment(md_words())) in
+    let up=nw_await(peer,nw_child(),"\n",10000) in let port=nw_peer_port(up) in
+    if port<=0 then MxOut { output=concat("the peer did not start: ",up.errors,"\n"), notes=tx_empty(), ok=false } else
+    let client=mx_add(push(push(push(push(push(push(md_words(),int_text(port)),pt_join(t.dir,"ca.der")),mode),int_text(timeout)),int_text(limit)),int_text(total)),steps,124) in
+    let result=dv_run(t.client,client,md_words(),"",60000,16777216) in
+    let done=nw_peer_finish(peer,up) in
+    let ok=result.ok && result.code==0 && !nw_contains(done.output,"\nerror ") && nw_contains(done.output,"\ndone\n") in
+    MxOut { output=if result.ok && result.code==0 then concat("\n",result.output) else concat("client failed: ",nt_diagnostic(result),"\n"), notes=pt_slice(done.output,0,len(done.output)), ok=ok }
+
+; Whether a line of the client starts with line, or holds it when it starts with a space.
+fn mx_has(borrow out:MxOut, borrow line:Arr u8 _) -> bool = nw_contains(out.output,if str_starts(line," ") then pt_slice(line,0,len(line)) else concat("\n",line))
+; Lines of the client: a stream's end with its body, and a batch's response.
+fn mx_end(stream:i64, borrow body:Arr u8 _) -> Arr u8 _
+  = concat("end ",int_text(stream)," body=",int_text(len(body))," sha256=",dv_hex(sha256(body))," ms=","\n")
+fn mx_got(k:i64, stream:i64, borrow body:Arr u8 _) -> Arr u8 _
+  = concat(int_text(k)," stream=",int_text(stream)," -> 200 body=",int_text(len(body))," sha256=",dv_hex(sha256(body)),"\n")
+fn mx_count(borrow out:MxOut, borrow needle:Arr u8 _) -> i64
+  = loop (at=nw_find_from(out.output,needle,0), count=0) while at>=0 next (nw_find_from(out.output,needle,at+1),count+1) yield count
+; The number that follows the first "key" in the output, or -1.
+fn mx_number(borrow out:MxOut, borrow key:Arr u8 _) -> i64
+  = let at=nw_find_from(out.output,key,0) in if at<0 then -1 else
+    let from=at+len(key) in
+    let end=loop (i=from) while i<len(out.output) && tx_byte(out.output,i)>=48 && tx_byte(out.output,i)<=57 next (i+1) yield i in
+    nw_int(pt_slice(out.output,from,end))
+; What is wrong with a run: the peer's complaints and each wanted line (one per
+; line of wanted, see mx_has) that the client did not print.
+fn mx_check(borrow out:MxOut, borrow wanted:Arr u8 _) -> Arr u8 _
+  = let lines=nw_split(wanted,10) in
+    let missing=loop (i=0, missing=tx_empty()) while i<len(lines)
+      next (i+1,let line=md_word(lines,i) in if len(line)==0 || mx_has(out,line) then missing else concat(missing,"  missing: ",line,"\n")) yield missing in
+    if out.ok && len(missing)==0 then tx_empty() else
+      concat(missing,if len(out.output)>4000 then pt_slice(out.output,0,4000) else out.output,"\npeer: ",tx_repr(out.notes,true),"\n")
+; Prints PASS line when problems is empty.
+effect fn mx_pass(borrow problems:Arr u8 _, borrow line:Arr u8 _) -> Arr u8 _
+  = if len(problems)>0 then concat(line,":\n",problems) else (let shown=print_out(concat("PASS ",line,"\n")) in tx_empty())
+
+; ---- Go net/http ---------------------------------------------------------
+
+effect fn mx_reverse(borrow t:Mx) -> Arr u8 _
+  = let steps=loop (k=0, out=tx_empty()) while k<8 next (k+1,concat(out,if k>0 then "|" else "","GET:/delay?ms=",int_text((8-k)*60),"&tag=t",int_text(k))) yield out in
+    let out=mx_run(t,"","events",20000,8388608,8388608,steps) in
+    let wanted=loop (k=0, lines=tx_empty()) while k<8 next (k+1,concat(lines,mx_end(2*k+1,concat("t",int_text(k))))) yield lines in
+    let ms=mx_number(out,"\nidle ms=") in
+    mx_pass(concat(mx_check(out,concat(wanted,"idle ms=",int_text(ms)," order=15,13,11,9,7,5,3,1 switches=")),
+      if ms>=480 && ms<1200 then "" else concat("  8 delays of 60 to 480 ms took ",int_text(ms)," ms\n")),
+      "8 requests in flight: answered in reverse order, in the time of the slowest")
+
+fn mx_big_steps() -> Arr u8 _ = "GET:/blob?size=3000000&seed=1|GET:/blob?size=3000000&seed=2|GET:/stream?size=1000000&seed=3|POST:/echo:2000000|POST:/sum:3000000|POST:/echo:1500000"
+fn mx_sum(size:i64) -> Arr u8 _ = concat(int_text(size)," ",dv_hex(sha256(mx_blob(size,0))))
+effect fn mx_big(borrow t:Mx) -> Arr u8 _
+  = let out=mx_run(t,"","events",30000,8388608,8388608,mx_big_steps()) in
+    let wanted=concat(mx_end(1,mx_blob(3000000,1)),mx_end(3,mx_blob(3000000,2)),mx_end(5,mx_blob(1000000,3)),mx_end(7,mx_blob(2000000,0)),
+      mx_end(9,mx_sum(3000000)),mx_end(11,mx_blob(1500000,0))) in
+    let switches=mx_number(out," switches=") in
+    let a=mx_pass(concat(mx_check(out,wanted),if switches>=8 then "" else concat("  body pieces changed stream only ",int_text(switches)," times\n")),
+      "3 MB downloads, a streamed body and 1.5 to 3 MB uploads at once, their DATA interleaved") in
+    let all=mx_run(t,"","batch",30000,8388608,67108864,mx_big_steps()) in
+    let got=concat(mx_got(0,1,mx_blob(3000000,1)),mx_got(1,3,mx_blob(3000000,2)),mx_got(2,5,mx_blob(1000000,3)),mx_got(3,7,mx_blob(2000000,0)),
+      mx_got(4,9,mx_sum(3000000)),mx_got(5,11,mx_blob(1500000,0)),"batch reusable=true") in
+    concat(a,mx_pass(mx_check(all,got),"http2_exchange_all: the same six as a batch"))
+
+effect fn mx_max(borrow t:Mx) -> Arr u8 _
+  = let steps=loop (k=0, out=tx_empty()) while k<20 next (k+1,concat(out,"GET:/delay?ms=30&tag=r",int_text(k),"|")) yield out in
+    let out=mx_run(t,"-max|4","batch",20000,8388608,8388608,concat(steps,"then|GET:/peak")) in
+    let wanted=loop (k=0, lines=tx_empty()) while k<20 next (k+1,concat(lines,mx_got(k,2*k+1,concat("r",int_text(k))))) yield lines in
+    mx_pass(mx_check(out,concat(wanted,mx_got(0,41,"4"))),"20 requests with SETTINGS_MAX_CONCURRENT_STREAMS 4: none refused, 4 at a time")
+
+effect fn mx_reset(borrow t:Mx) -> Arr u8 _
+  = let out=mx_run(t,"","events",20000,8388608,8388608,"GET:/blob?size=2000000&seed=5|GET:/reset?after=50000|GET:/delay?ms=200&tag=late|then|GET:/delay?ms=1&tag=again") in
+    mx_pass(mx_check(out,concat(mx_end(1,mx_blob(2000000,5)),"reset 3 error=104 code=2 retry=false\n",mx_end(5,"late"),mx_end(7,"again"))),
+      "a stream reset by the server mid-body: the others complete and the connection goes on")
+
+; /goaway is the last of the four streams the server allows at once, so that it has
+; seen all four when it sends GOAWAY: its last stream id is then 7.
+effect fn mx_goaway(borrow t:Mx) -> Arr u8 _
+  = let out=mx_run(t,"-max|4","events",20000,8388608,8388608,
+      "GET:/delay?ms=300&tag=a|GET:/delay?ms=300&tag=b|GET:/delay?ms=300&tag=c|GET:/goaway|GET:/delay?ms=10&tag=x|GET:/delay?ms=10&tag=y|then|GET:/delay?ms=1&tag=z") in
+    mx_pass(mx_check(out,concat("goaway last=7 code=0\n",mx_end(1,"a"),mx_end(3,"b"),mx_end(5,"c"),mx_end(7,"bye"),
+      "reset 9 error=11 code=-1 retry=true\nreset 11 error=11 code=-1 retry=true\nstart 0 error 11 retry=true\n")),
+      "GOAWAY mid-flight: streams up to its last id complete, queued ones are unprocessed (retry), no new stream starts")
+
+effect fn mx_stall(borrow t:Mx) -> Arr u8 _
+  = let steps="GET:/delay?ms=50&tag=q|GET:/stall|GET:/delay?ms=100&tag=r" in
+    let out=mx_run(t,"","events",1500,8388608,8388608,steps) in
+    let a=mx_check(out,concat(mx_end(1,"q"),mx_end(5,"r"),"failed 110 ")) in
+    let all=mx_run(t,"","batch",1500,8388608,8388608,steps) in
+    mx_pass(concat(a,mx_check(all,concat(mx_got(0,1,"q"),"1 stream=3 -> error 110 retry=false\n",mx_got(2,5,"r"),"batch reusable=false"))),
+      "a stream the server never answers: the others complete, then the deadline ends the connection")
+
+effect fn mx_limits(borrow t:Mx) -> Arr u8 _
+  = let out=mx_run(t,"","events",20000,100000,8388608,"GET:/blob?size=50000&seed=1|GET:/blob?size=500000&seed=2|GET:/delay?ms=100&tag=ok|then|GET:/delay?ms=1&tag=on") in
+    let a=mx_check(out,concat(mx_end(1,mx_blob(50000,1)),"reset 3 error=27 code=-1 retry=false\n",mx_end(5,"ok"),mx_end(7,"on"))) in
+    let all=mx_run(t,"","batch",20000,8388608,120000,"GET:/blob?size=50000&seed=1|GET:/blob?size=50000&seed=1|GET:/blob?size=50000&seed=1") in
+    let counted=mx_count(all,concat(" -> 200 body=50000 sha256=",dv_hex(sha256(mx_blob(50000,1))),"\n"))==2 && mx_count(all," -> error 27 retry=false ")==1 in
+    mx_pass(concat(a,mx_check(all,"batch reusable=true"),if counted then "" else concat("  not two responses and one over the total:\n",all.output)),
+      "a body over its limit, and a batch over its total: that stream is cancelled, the others complete")
+
+; ---- Scripted frames -------------------------------------------------------
+
+effect fn mx_raw(borrow t:Mx) -> Arr u8 _
+  = let three="GET:/a|GET:/b|GET:/c" in
+    let a=mx_run(t,"-raw|interleave","events",10000,8388608,8388608,concat(three,"|then|GET:/d")) in
+    let pa=mx_pass(mx_check(a,concat(mx_end(5,"five-afive-b"),mx_end(1,"one-aone-b"),mx_end(3,"three")," order=5,1,3 switches=4\n",mx_end(7,"plain"))),
+      "interleaved frames of three responses with padding, priority, CONTINUATION and PING") in
+    let b=mx_run(t,"-raw|rst","events",10000,8388608,8388608,concat(three,"|then|GET:/d")) in
+    let c=mx_run(t,"-raw|rst","batch",10000,8388608,8388608,concat(three,"|then|GET:/d")) in
+    let pb=mx_pass(concat(mx_check(b,concat("reset 3 error=104 code=2 retry=false\n",mx_end(5,"five"),mx_end(1,"one-more"),mx_end(7,"plain"))),
+      mx_check(c,concat(mx_got(0,1,"one-more"),"1 stream=3 -> error 104 retry=false\n",mx_got(2,5,"five"),"batch reusable=true\n",mx_got(0,7,"plain")))),
+      "RST_STREAM on one of three streams: an error for it alone") in
+    let d=mx_run(t,"-raw|goaway","events",10000,8388608,8388608,concat(three,"|GET:/d")) in
+    let e=mx_run(t,"-raw|goaway","batch",10000,8388608,8388608,concat(three,"|GET:/d")) in
+    let pd=mx_pass(concat(mx_check(d,concat("goaway last=3 code=0\nreset 5 error=11 code=-1 retry=true\nreset 7 error=11 code=-1 retry=true\n",mx_end(1,"one"),mx_end(3,"three"))),
+      mx_check(e,concat(mx_got(0,1,"one"),mx_got(1,3,"three"),"2 stream=5 -> error 11 retry=true\n3 stream=7 -> error 11 retry=true\nbatch reusable=false"))),
+      "GOAWAY with last stream 3 of 1, 3, 5, 7: two complete, two are unprocessed (retry)") in
+    let f=mx_run(t,"-raw|window","events",10000,8388608,8388608,"GET:/a|then|POST:/a:3000|POST:/b:3000") in
+    let pf=mx_pass(mx_check(f,concat(mx_end(1,"first"),mx_end(5,"five:3000"),mx_end(3,"three:3000")," order=5,3 switches=")),
+      "send windows: a body waits for WINDOW_UPDATE while another stream completes; SETTINGS moves the window") in
+    let g=mx_run(t,"-raw|max","events",10000,8388608,8388608,concat(three,"|",three)) in
+    let pg=mx_pass(mx_check(g,concat(mx_end(1,"s1"),mx_end(3,"s3"),mx_end(5,"s5"),mx_end(7,"s7"),mx_end(9,"s9"),mx_end(11,"s11"))),
+      "never more streams open than SETTINGS_MAX_CONCURRENT_STREAMS 2") in
+    let h=mx_run(t,"-raw|uppercase","events",10000,8388608,8388608,"GET:/a|GET:/b|then|GET:/c") in
+    let i=mx_run(t,"-raw|length","events",10000,8388608,8388608,"GET:/a|GET:/b|then|GET:/c") in
+    let ph=mx_pass(concat(mx_check(h,concat("reset 1 error=71 code=-1 retry=false malformed\n",mx_end(3,"three"),mx_end(5,"plain"))),
+      mx_check(i,concat("reset 1 error=71 code=-1 retry=false HTTP/2 body does not match\n",mx_end(3,"three"),mx_end(5,"plain")))),
+      "a malformed response (uppercase field name, wrong content-length) fails its stream only, with RST_STREAM") in
+    concat(pa,pb,pd,pf,pg,ph)
+
+effect fn mx_broken(borrow t:Mx) -> Arr u8 _
+  = let names=nw_split("bad-window|idle-data|big-frame|interrupted|bad-hpack",124) in
+    let problems=loop (k=0, problems=tx_empty()) while k<len(names) next (k+1,
+      let out=mx_run(t,concat("-raw|",md_word(names,k)),"events",10000,8388608,8388608,"GET:/a|GET:/b") in
+      let found=mx_check(out,"failed 71 ") in if len(found)==0 then problems else concat(problems,md_word(names,k),":\n",found)) yield problems in
+    let a=mx_pass(problems,"connection errors (WINDOW_UPDATE of 0, DATA on an idle stream, oversized frame, interrupted header block, bad HPACK)") in
+    let cut=mx_run(t,"-raw|cut","events",10000,8388608,8388608,"GET:/a|GET:/b") in
+    let all=mx_run(t,"-raw|cut","batch",10000,8388608,8388608,"GET:/a|GET:/b") in
+    concat(a,mx_pass(concat(mx_check(cut,"failed "),mx_check(all,"0 stream=1 -> error \n1 stream=3 -> error \nbatch reusable=false")),
+      "a connection closed mid-response fails every stream in flight"))
+
+effect fn main() -> unit
+  = let tools=dv_tools() in let dir=dv_temp("h2mux") in let client=pt_join(dir,"h2mux") in
+    let built=dv_build(tools,pt_join(tools.here,"../fixtures/language_h2_mux.neo"),client,md_words()) in
+    let certificates=nw_certificates(dir) in
+    let peer=pt_join(dir,"h2-mux-peer") in
+    let go=nw_tool("go",push(push(push(push(push(md_words(),"build"),"-trimpath"),"-o"),peer),pt_join(tools.here,"../fixtures/h2_mux_peer.go")),
+      push(push(md_words(),"GOWORK=off"),"CGO_ENABLED=0")) in
+    let t=Mx { dir=dir, client=client, peer=peer } in
+    let problems=concat(mx_reverse(t),mx_big(t),mx_max(t),mx_reset(t),mx_goaway(t),mx_stall(t),mx_limits(t),mx_raw(t),mx_broken(t)) in
+    let checked=dv_expect(len(problems)==0,problems) in
+    dv_clean(dir)

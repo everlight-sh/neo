@@ -1,0 +1,27 @@
+import "std:io"
+import "std:deflate"
+import "std:time"
+
+; Reads the file named by the first argument, then times decompressing it in
+; 32 KiB pieces and compressing it in 64 KiB pieces (level 6), best of five.
+; Prints "name bytes milliseconds".
+
+type Fed = { state:Inflater,size:i64,at:i64 }
+fn unpack(borrow packed:Arr u8 n) -> i64
+  = loop(f=Fed { state=inflater(4294967296),size=0,at=0 }) while f.at<n next(
+      let end=if f.at+32768<n then f.at+32768 else n in
+      let part=inflate_part(f.state,str_slice(packed,f.at,end)) in
+      Fed { state=part.state,size=f.size+len(part.bytes),at=end }) yield f.size
+fn pack(borrow data:Arr u8 n) -> i64
+  = loop(at=0,size=0) while at<n next(if at+65536<n then at+65536 else n,
+      let end=if at+65536<n then at+65536 else n in let part=deflate_part(str_slice(data,at,end),6) in size+len(part.value)) yield size+len(deflate_last())
+effect fn main() -> unit
+  = let path=cli_arg(1) in let file=fs_read(path.value) in check file.ok in let data=file.value in
+    let packed=deflate_raw(data,6) in check packed.ok in
+    let a=loop(i=0,best= -1,size=0) while i<5 next(i+1,
+      let start=monotonic_ns() in let got=unpack(packed.value) in let end=monotonic_ns() in let took=end.value-start.value in if best<0 || took<best then took else best,unpack(packed.value)) yield best in
+    let size=unpack(packed.value) in
+    let shown=print_out(concat("inflate-stream ",int_text(size)," ",int_text(a/1000000),".",int_text(a/100000%10),"\n")) in
+    let b=loop(i=0,best= -1) while i<5 next(i+1,
+      let start=monotonic_ns() in let got=pack(data) in let end=monotonic_ns() in let took=end.value-start.value in if best<0 || took<best then took else best) yield best in
+    let shown=print_out(concat("deflate-stream ",int_text(pack(data))," ",int_text(b/1000000),".",int_text(b/100000%10),"\n")) in noop()

@@ -1,0 +1,48 @@
+import "std:io"
+import "std:deflate"
+import "std:strings"
+
+; Compression and decompression in pieces.
+
+fn sample(size:i64) -> Arr u8 _
+  = check size>=0 in arr(i in 0..size) u8(if i%97<60 then 97+i%7*3+i/1000%5 else if i%13==0 then 10 else 48+bit_and(i*2654435761,63))
+type Fed = { state:Inflater,out:Arr u8 _,at:i64 }
+; Feeds packed to an inflater `step` bytes at a time.
+fn fed(borrow packed:Arr u8 n,step:i64,limit:i64) -> Fed
+  = check step>0 in loop(f=Fed { state=inflater(limit),out="",at=0 }) while f.at<n next(
+      let end=if f.at+step<n then f.at+step else n in
+      let part=inflate_part(f.state,str_slice(packed,f.at,end)) in
+      Fed { state=part.state,out=concat(f.out,part.bytes),at=end }) yield f
+fn whole(borrow packed:Arr u8 n,borrow data:Arr u8 m,step:i64) -> bool
+  = let f=fed(packed,step,1073741824) in inflate_done(f.state) && inflate_error(f.state).code==0 && str_equal(f.out,data)
+effect fn main() -> unit
+  = let data=sample(300000) in
+    let packed=deflate_raw(data,6) in check packed.ok in
+    ; One stream, cut at every size.
+    check whole(packed.value,data,1) && whole(packed.value,data,7) && whole(packed.value,data,1000) && whole(packed.value,data,70000) && whole(packed.value,data,len(packed.value)) in
+    let stored=deflate_raw(data,0) in let fast=deflate_raw(data,1) in check stored.ok && fast.ok && whole(stored.value,data,4093) && whole(fast.value,data,333) in
+    let small=deflate_raw("hello hello hello hello",9) in check small.ok && whole(small.value,"hello hello hello hello",1) in
+    let empty=deflate_raw("",6) in check empty.ok && whole(empty.value,"",1) in
+    ; Cut short: no error, not done, and what was whole came out.
+    let half=fed(str_slice(packed.value,0,len(packed.value)/2),5000,1073741824) in
+    check !inflate_done(half.state) && inflate_error(half.state).code==0 && len(half.out)<=len(data) && str_equal(half.out,str_slice(data,0,len(half.out))) in
+    ; The output limit, a damaged stream, and bytes after the end.
+    let capped=fed(packed.value,5000,1000) in check !inflate_done(capped.state) && inflate_error(capped.state).code==27 in
+    let damaged=fed("\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",16,1000) in check !inflate_done(damaged.state) && inflate_error(damaged.state).code==22 in
+    let followed=fed(concat(small.value,"TRAILER!"),3,1000) in check inflate_done(followed.state) && str_equal(followed.out,"hello hello hello hello") && str_equal(inflate_rest(followed.state),"TRAILER!") in
+    ; Written in pieces.
+    let a=deflate_part(str_slice(data,0,100000),6) in let b=deflate_part(str_slice(data,100000,100001),6) in let c=deflate_part("",6) in let d=deflate_part(str_slice(data,100001,300000),1) in
+    check a.ok && b.ok && c.ok && d.ok in
+    let joined=concat(a.value,b.value,c.value,d.value,deflate_last()) in
+    let back=inflate_raw(joined,1073741824) in check back.ok && str_equal(back.value,data) && whole(joined,data,4096) in
+    ; Each piece can be read as soon as it is written.
+    let early=inflate_part(inflater(1073741824),a.value) in check str_equal(early.bytes,str_slice(data,0,100000)) && !inflate_done(early.state) in
+    let refused=deflate_part("x",12) in check !refused.ok && refused.error.code==22 in
+    ; A gzip member in pieces.
+    let w=gzip_writer(6) in let head=gzip_first(w) in
+    let p1=gzip_part(w,str_slice(data,0,150000)) in check p1.result.ok in
+    let p2=gzip_part(p1.writer,str_slice(data,150000,300000)) in check p2.result.ok in
+    let member=concat(head,p1.result.value,p2.result.value,gzip_last(p2.writer)) in
+    let read=gzip_decode(member,1073741824) in check read.ok && str_equal(read.value,data) in
+    let start=gzip_body_start(member) in check start.ok && start.value==10 in
+    let printed=print_out("deflate stream OK\n") in noop()

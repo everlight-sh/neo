@@ -1,0 +1,157 @@
+import "std:https_client"
+import "std:deflate"
+
+; A whole request by URL: http and https, IPv4 and IPv6, redirects followed and
+; compressed bodies decoded. std:https_client stays the lower layer (one origin,
+; one connection, no redirects).
+
+; ---- URLs ---------------------------------------------------------------------
+
+; An http or https URL. host is a name, an IPv4 address or an IPv6 address
+; without its square brackets; path is the request target (path and query,
+; dot segments removed, characters a target may not carry percent-encoded).
+; Fragments are dropped and userinfo is ignored.
+type HttpUrl = { ok:bool,secure:bool,host:Arr u8 _,port:i64,path:Arr u8 _,error:Arr u8 _ }
+private type HttpUrlSegments = { at:i64,out:Arr Arr u8 _ _,trailing:bool }
+private fn http_url_failure(message:Arr u8 n) -> HttpUrl = HttpUrl { ok=false,secure=false,host="",port=0,path="",error=message }
+private fn http_url_find(borrow text:Arr u8 n,from:i64,b:i64) -> i64
+  = loop(i=if from<0 then 0 else from) while i<n && str_byte(text,i)!=b next(i+1) yield i
+private fn http_url_escape(borrow text:Arr u8 n) -> Arr u8 _
+  = loop(i=0,out="") while i<n next(i+1,
+      let c=str_byte(text,i) in if c<=32 || c>=127 || c==34 || c==60 || c==62 || c==96 || c==123 || c==125 then
+        concat(out,"%",str_slice("0123456789ABCDEF",c/16,c/16+1),str_slice("0123456789ABCDEF",c%16,c%16+1)) else concat(out,str_slice(text,i,i+1))) yield out
+; The scheme's length when the text starts with one, else -1.
+private fn http_url_scheme_end(borrow text:Arr u8 n) -> i64
+  = let first=str_byte(text,0) in if !(first>=65 && first<=90 || first>=97 && first<=122) then -1 else
+    let end=loop(i=1) while i<n && (let c=str_byte(text,i) in c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==43 || c==45 || c==46) next(i+1) yield i in
+    if str_byte(text,end)==58 then end else -1
+private fn http_url_dots_step(move state:HttpUrlSegments,borrow path:Arr u8 n) -> HttpUrlSegments
+  = let end=http_url_find(path,state.at,47) in let segment=str_slice(path,state.at,end) in
+    let dots=str_equal(segment,".") || str_equal(segment,"..") in
+    let kept=len(state.out) in
+    let out=if str_equal(segment,"..") then (if kept==0 then state.out else arr(i in 0..kept-1) check i>=0 && i<len(state.out) in state.out[i])
+      else if str_equal(segment,".") then state.out else push(state.out,segment) in
+    HttpUrlSegments { at=end+1,out=out,trailing=dots && end>=n }
+; "/a/b/../c/./d" -> "/a/c/d". The path starts with '/'.
+private fn http_url_remove_dots(borrow path:Arr u8 n) -> Arr u8 _
+  = let done=loop(state=HttpUrlSegments { at=1,out=arr(i in 0..0) "",trailing=false }) while state.at<=n next(http_url_dots_step(state,path)) yield state in
+    let joined=loop(i=0,out="") while i<len(done.out) next(i+1,check i>=0 && i<len(done.out) in concat(out,"/",done.out[i])) yield out in
+    if len(joined)==0 then "/" else if done.trailing then concat(joined,"/") else joined
+fn http_url_parse(text:Arr u8 n) -> HttpUrl
+  = let source=str_trim(text) in let lower=http_lower(source) in
+    let secure=str_starts(lower,"https://") in
+    if len(source)>8192 then http_url_failure("URL exceeds 8192 bytes") else
+    if !secure && !str_starts(lower,"http://") then http_url_failure("only http and https URLs are supported") else
+    let rest=str_slice(source,if secure then 8 else 7,len(source)) in
+    let fragment=http_url_find(rest,0,35) in let rest=str_slice(rest,0,fragment) in
+    let slash=http_url_find(rest,0,47) in let question=http_url_find(rest,0,63) in let end=if question<slash then question else slash in
+    let authority=str_slice(rest,0,end) in
+    let at=loop(i=len(authority)-1,found= -1) while found<0 && i>=0 next(i-1,if str_byte(authority,i)==64 then i else -1) yield found in
+    let hostport=str_slice(authority,at+1,len(authority)) in
+    let bracketed=str_byte(hostport,0)==91 in let close=if bracketed then http_url_find(hostport,0,93) else -1 in
+    if bracketed && close>=len(hostport) then http_url_failure("unterminated IPv6 literal in URL") else
+    let colon=if bracketed then (if str_byte(hostport,close+1)==58 then close+1 else len(hostport)) else http_url_find(hostport,0,58) in
+    if bracketed && colon!=close+1 && close+1!=len(hostport) then http_url_failure("invalid URL authority") else
+    let host=http_lower(if bracketed then str_slice(hostport,1,close) else str_slice(hostport,0,colon)) in
+    let port=if colon>=len(hostport) || colon==len(hostport)-1 then int_ok(if secure then 443 else 80) else int_parse(str_slice(hostport,colon+1,len(hostport))) in
+    let path=str_slice(rest,end,len(rest)) in
+    if bracketed && len(net_ipv6(host))!=16 then http_url_failure("invalid IPv6 literal in URL") else
+    if !bracketed && (len(host)==0 || len(host)>253 || len(net_ipv4(host))!=4 && !dns_hostname(dns_normalize(host))) then http_url_failure("missing or invalid URL host") else
+    if !port.ok || port.value<1 || port.value>65535 then http_url_failure("invalid URL port") else
+      let target=if len(path)==0 then "/" else if str_byte(path,0)==63 then concat("/",path) else path in
+      let query=http_url_find(target,0,63) in
+      HttpUrl { ok=true,secure=secure,host=host,port=port.value,
+        path=http_url_escape(concat(http_url_remove_dots(str_slice(target,0,query)),str_slice(target,query,len(target)))),error="" }
+; Scheme, host and port; the port only when it is not the scheme's default, and
+; an IPv6 host in square brackets.
+fn http_url_origin(url:HttpUrl) -> Arr u8 _
+  = concat(if url.secure then "https://" else "http://",if str_find(url.host,":").present then concat("[",url.host,"]") else url.host,
+      if url.secure && url.port==443 || !url.secure && url.port==80 then "" else concat(":",int_text(url.port)))
+fn http_url_text(url:HttpUrl) -> Arr u8 _ = concat(http_url_origin(url),url.path)
+; A reference (absolute URL, "//host/path", "/path", "path", "?query") resolved
+; against a base, as RFC 3986 section 5 describes.
+fn http_url_resolve(base:HttpUrl,reference:Arr u8 n) -> HttpUrl
+  = let fragment=http_url_find(reference,0,35) in let text=str_trim(str_slice(reference,0,fragment)) in
+    if len(text)==0 then base else
+    if http_url_scheme_end(text)>0 then http_url_parse(text) else
+    if str_starts(text,"//") then http_url_parse(concat(if base.secure then "https:" else "http:",text)) else
+    let query=http_url_find(text,0,63) in let path=str_slice(text,0,query) in let search=str_slice(text,query,len(text)) in
+    let base_query=http_url_find(base.path,0,63) in let base_path=str_slice(base.path,0,base_query) in
+    let directory=str_slice(base_path,0,loop(i=len(base_path)-1,found= -1) while found<0 && i>=0 next(i-1,if str_byte(base_path,i)==47 then i else -1) yield found+1) in
+    let merged=if len(path)==0 then base_path else if str_byte(path,0)==47 then path else concat(directory,path) in
+    base with { path=http_url_escape(concat(http_url_remove_dots(if len(merged)==0 then "/" else merged),
+      if len(path)==0 && len(search)==0 then str_slice(base.path,base_query,len(base.path)) else search)) }
+
+; ---- Fetch --------------------------------------------------------------------
+
+; timeout: milliseconds for the whole fetch, every redirect included.
+; limit: the largest body accepted, on the wire and after decoding.
+; redirects: how many to follow (0 returns the redirect response itself).
+; decode: ask for gzip or deflate and return the decoded body.
+type HttpFetchOptions = { timeout:i64,limit:i64,redirects:i64,decode:bool }
+fn http_fetch_options() -> HttpFetchOptions = HttpFetchOptions { timeout=30000,limit=16777216,redirects=10,decode=true }
+; url: the URL that answered, after redirects. headers: that response's
+; fields, names in lower case. wire: the body's size as it was received.
+; error.code 40: more redirects than allowed.
+type HttpFetch = { ok:bool,status:i64,body:Arr u8 _,headers:Arr HttpHeader _,url:Arr u8 _,redirects:i64,protocol:Arr u8 _,wire:i64,error:Error }
+private type HttpFetchState = { client:HttpClient,url:HttpUrl,method:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader _,roots:Arr Certificate _,result:HttpFetch,done:bool }
+private fn http_fetch_no_headers() -> Arr HttpHeader _ = arr(i in 0..0) HttpHeader { name="",value="" }
+private fn http_fetch_failure(code:i64,message:Arr u8 n,url:Arr u8 m,redirects:i64) -> HttpFetch
+  = HttpFetch { ok=false,status=0,body="",headers=http_fetch_no_headers(),url=url,redirects=redirects,protocol="",wire=0,error=Error { code=code,message=message,position=0 } }
+private fn http_fetch_header(borrow headers:Arr HttpHeader n,borrow name:Arr u8 m) -> Arr u8 _
+  = loop(i=0,value="") while i<n next(i+1,check i>=0 && i<n in if len(value)==0 && str_equal(http_lower(headers[i].name),name) then headers[i].value else value) yield value
+private fn http_fetch_has(borrow headers:Arr HttpHeader n,borrow name:Arr u8 m) -> bool
+  = loop(i=0,found=false) while !found && i<n next(i+1,check i>=0 && i<n in str_equal(http_lower(headers[i].name),name)) yield found
+; The request headers for the next hop: credentials are not carried to another
+; origin, and the fields describing a body go when the body does.
+private fn http_fetch_carry(borrow headers:Arr HttpHeader n,cross:bool,bodiless:bool) -> Arr HttpHeader _
+  = loop(i=0,out=http_fetch_no_headers()) while i<n next(i+1,check i>=0 && i<n in
+      let name=http_lower(headers[i].name) in
+      if cross && (str_equal(name,"authorization") || str_equal(name,"cookie") || str_equal(name,"proxy-authorization")) then out else
+      if bodiless && (str_equal(name,"content-type") || str_equal(name,"content-length") || str_equal(name,"content-encoding")) then out else push(out,headers[i])) yield out
+private fn http_fetch_redirect(status:i64) -> bool = status==301 || status==302 || status==303 || status==307 || status==308
+private fn http_fetch_same_origin(a:HttpUrl,b:HttpUrl) -> bool = a.secure==b.secure && a.port==b.port && str_equal(a.host,b.host)
+private effect(fs,net,time,process) fn http_fetch_step(arena:Arena,move state:HttpFetchState,options:HttpFetchOptions,deadline:i64) -> HttpFetchState
+  = let left=deadline_remaining(deadline) in let hops=state.result.redirects in let here=http_url_text(state.url) in
+    if left<=0 then state with { done=true,result=http_fetch_failure(110,"fetch deadline elapsed",here,hops) } else
+    let sent=http_send_headers(arena,state.client,state.method,state.url.path,state.body,left,options.limit,state.headers) in
+    if !sent.response.ok then HttpFetchState { client=sent.client,url=state.url,method=state.method,body=state.body,headers=state.headers,roots=state.roots,done=true,
+      result=http_fetch_failure(sent.response.error.code,sent.response.error.message,here,hops) } else
+    let status=sent.response.status in let location=http_fetch_header(sent.headers,"location") in
+    if !http_fetch_redirect(status) || len(location)==0 || options.redirects==0 then
+      let coding=http_fetch_header(sent.headers,"content-encoding") in
+      let decoded=if !options.decode || len(coding)==0 || str_equal(state.method,"HEAD") then bytes_ok(sent.response.body) else http_content_decode(coding,sent.response.body,options.limit) in
+      HttpFetchState { client=sent.client,url=state.url,method=state.method,body=state.body,headers=state.headers,roots=state.roots,done=true,
+        result=if !decoded.ok then http_fetch_failure(decoded.error.code,concat("content decoding: ",decoded.error.message),here,hops) else
+          HttpFetch { ok=true,status=status,body=decoded.value,headers=sent.headers,url=here,redirects=hops,protocol=sent.protocol,wire=len(sent.response.body),error=no_error() } } else
+    if hops>=options.redirects then HttpFetchState { client=sent.client,url=state.url,method=state.method,body=state.body,headers=state.headers,roots=state.roots,done=true,
+      result=http_fetch_failure(40,"too many redirects",here,hops) } else
+    let target=http_url_resolve(state.url,location) in
+    if !target.ok then HttpFetchState { client=sent.client,url=state.url,method=state.method,body=state.body,headers=state.headers,roots=state.roots,done=true,
+      result=http_fetch_failure(22,concat("redirect: ",target.error),here,hops) } else
+    ; 303 always becomes a GET; 301 and 302 do for a POST, as browsers and curl do;
+    ; 307 and 308 repeat the request as it was.
+    let to_get=!str_equal(state.method,"HEAD") && (status==303 || (status==301 || status==302) && str_equal(state.method,"POST")) in
+    let same=http_fetch_same_origin(state.url,target) in
+    let roots=if target.secure && len(state.roots)==0 then tls_system_roots() else state.roots in
+    let client=if same then sent.client else
+      let closed=http_client_close(sent.client) in if target.secure then https_client(target.host,target.port,roots) else http_client(target.host,target.port) in
+    HttpFetchState { client=client,url=target,method=if to_get then "GET" else state.method,body=if to_get then "" else state.body,
+      headers=http_fetch_carry(state.headers,!same,to_get),roots=roots,done=false,result=state.result with { redirects=hops+1 } }
+; One request to a URL, following redirects. method is GET, HEAD, POST, PUT,
+; PATCH, DELETE or OPTIONS. roots are the trusted certificate authorities for
+; https; when empty the system trust store is read. Connections are made in
+; arena and closed before returning.
+effect(fs,net,time,process) fn http_fetch(arena:Arena,method:Arr u8 m,url:Arr u8 n,body:Arr u8 q,headers:Arr HttpHeader h,roots:Arr Certificate r,options:HttpFetchOptions) -> HttpFetch
+  = let parsed=http_url_parse(url) in if !parsed.ok then http_fetch_failure(22,parsed.error,url,0) else
+    if options.timeout<1 || options.timeout>86400000 || options.limit<0 || options.limit>1073741824 || options.redirects<0 || options.redirects>50 then http_fetch_failure(22,"invalid fetch options",url,0) else
+    let timer=deadline_after(options.timeout) in if !timer.ok then http_fetch_failure(timer.error.code,timer.error.message,url,0) else
+    let trusted=if parsed.secure && r==0 then tls_system_roots() else roots in
+    let asked=if options.decode && !http_fetch_has(headers,"accept-encoding") then push(headers,HttpHeader { name="Accept-Encoding",value="gzip, deflate" }) else headers in
+    let client=if parsed.secure then https_client(parsed.host,parsed.port,trusted) else http_client(parsed.host,parsed.port) in
+    let done=loop(state=HttpFetchState { client=client,url=parsed,method=method,body=body,headers=asked,roots=trusted,result=http_fetch_failure(0,"",url,0),done=false }) while !state.done
+      next(http_fetch_step(arena,state,options,timer.value)) yield state in
+    let closed=http_client_close(done.client) in done.result
+; GET with the default options and the system trust store.
+effect(fs,net,time,process) fn http_get(arena:Arena,url:Arr u8 n) -> HttpFetch
+  = http_fetch(arena,"GET",url,"",http_fetch_no_headers(),arr(i in 0..0) x509_parse(""),http_fetch_options())

@@ -1,6 +1,6 @@
 ; async_pressure.py: the tests/fixtures/async_pressure.neo server (one worker).
 ; Root handoff, partial admission rollback and a root failure before headers;
-; eight backpressured 8 MiB streams beside fast requests; the exact 256-task
+; eight backpressured 8 MiB streams beside fast requests; the exact 2,048-task
 ; admission bound; slow-reader deadlines; and graceful shutdown with held
 ; continuations. After each step /stats must return to all zeros.
 import "std:io"
@@ -34,8 +34,8 @@ effect fn ap_inner(server:Process, port:i64, phase:i64) -> ApHeld
       ApHeld { problems=nw_note(nw_note("",fast,"a /fast request failed"),elapsed<300,concat("30 fast requests took ",int_text(elapsed)," ms")), begin=0 }
     else if phase==2 then
       let stats=ap_stats(port) in let refused=nw_get(port,"/hold","") in
-      ApHeld { problems=nw_note(nw_note("",nw_contains(stats,"\"live\":256,"),concat("stats with 256 held tasks: ",stats)),
-        refused.status==503,concat("the 257th task got status ",int_text(refused.status))), begin=0 }
+      ApHeld { problems=nw_note(nw_note("",nw_contains(stats,"\"live\":2048,"),concat("stats with 2,048 held tasks: ",stats)),
+        refused.status==503,concat("the 2,049th task got status ",int_text(refused.status))), begin=0 }
     else if phase==3 then
       let paused=sleep_ms(400) in ApHeld { problems=nw_note("",ap_zero(port),concat("slow readers kept tasks: ",ap_stats(port))), begin=0 }
     else let signalled=process_signal(server,15) in ApHeld { problems=tx_empty(), begin=nw_now_ms() }
@@ -70,9 +70,9 @@ effect fn ap_run(server:Process, port:i64) -> Arr u8 _
     let p=nw_note(p,large.status==200 && str_starts(large.body,"SHELL") && nw_ends(large.body,"END") && len(large.body)==5+512*16384+3,
       concat("/large: ",int_text(large.status)," with ",int_text(len(large.body))," bytes")) in
     let p=nw_note(p,ap_zero(port),concat("not idle after /large: ",ap_stats(port))) in
-    let held=ap_hold(server,port,"/hold",256,2) in let p=concat(p,held.problems) in
-    let p=nw_note(p,ap_zero(port),concat("not idle after cancelling 256 tasks: ",ap_stats(port))) in
-    let shown=if len(p)==0 then print_out("PASS exact 256-task admission bound and cancellation of every admitted task\n") else int_ok(0) in
+    let held=ap_hold(server,port,"/hold",2048,2) in let p=concat(p,held.problems) in
+    let p=nw_note(p,ap_zero(port),concat("not idle after cancelling 2,048 tasks: ",ap_stats(port))) in
+    let shown=if len(p)==0 then print_out("PASS exact 2,048-task admission bound and cancellation of every admitted task\n") else int_ok(0) in
     let held=ap_hold(server,port,"/large?short=1",16,3) in let p=concat(p,held.problems) in
     let shown=if len(p)==0 then print_out("PASS slow-reader deadlines release task and result memory\n") else int_ok(0) in
     let held=ap_hold(server,port,"/hold",16,4) in let p=concat(p,held.problems) in
@@ -82,7 +82,8 @@ effect fn ap_run(server:Process, port:i64) -> Arr u8 _
     let shown=if len(p)==0 then print_out("PASS graceful shutdown cancels held socket/timer continuations by deadline\n") else int_ok(0) in p
 
 effect fn main() -> unit
-  = let tools=dv_tools() in let dir=dv_temp("async-pressure") in let binary=pt_join(dir,"async-pressure") in
+  = let files=process_file_limit(true) in
+    let tools=dv_tools() in let dir=dv_temp("async-pressure") in let binary=pt_join(dir,"async-pressure") in
     let built=dv_build(tools,pt_join(tools.here,"../fixtures/async_pressure.neo"),binary,md_words()) in
     let port=nw_port() in
     let problems=(using server=process_start(binary,push(md_words(),int_text(port)),dv_environment(push(md_words(),"NEO_THREADS=1"))) in

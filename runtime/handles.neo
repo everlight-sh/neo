@@ -35,7 +35,10 @@ effect fn rt_handle_new(fd:i64,kind:i64) -> i64
     let prepared = if kind<4 || kind==21 then rt_cloexec(fd) else fd in
     if prepared<0 then -5 else
     let table = rt_handles() in
-    let slot = loop(i = 0) while i < 4096 && load_i64(table,i * 32) != 0 next(i + 1) yield i in
+    ; Every slot below the hint@2032 is taken, so the search starts there.
+    let hint = load_i64(runtime_state(),2032) in
+    let slot = loop(i = if hint<0 || hint>4096 then 0 else hint) while i < 4096 && load_i64(table,i * 32) != 0 next(i + 1) yield i in
+    let hinted = store_i64(runtime_state(),2032,if slot<4096 then slot+1 else slot) in
     let generation = load_i64(runtime_state(),120) in
     if slot == 4096 || generation >= 2251799813685246 then
       let closed = if kind==22 || kind==23 then 0 else if kind >= 5 && kind!=21 then rt_munmap(ptr_from_i64(fd),load_i64(ptr_from_i64(fd),0)) else rt_close(fd) in -24 else
@@ -57,6 +60,7 @@ effect fn rt_handle_drop(token:i64,kind:i64) -> unit
     if fd < 0 then noop() else
       let table = rt_handles() in let entry = ptr_add(table,((token - 1) % 4096) * 32) in
       let invalidate = store_i64(entry,0,0) in
+      let hinted = if (token - 1) % 4096 < load_i64(runtime_state(),2032) then store_i64(runtime_state(),2032,(token - 1) % 4096) else noop() in
       let live = store_i64(runtime_state(),128,load_i64(runtime_state(),128) - 1) in
       let closed = if (kind==22 || kind==23) then 0 else if kind == 8 then rt_context_unmap(fd) else if kind >= 5 && kind!=21 then rt_munmap(ptr_from_i64(fd),load_i64(ptr_from_i64(fd),0)) else rt_close(fd) in noop()
 
@@ -65,6 +69,7 @@ effect fn rt_handle_live() -> i64 = load_i64(runtime_state(),128)
 effect fn rt_handle_after_fork() -> unit
   = let table = load_ptr(runtime_state(),112) in
     if table == null() then noop() else
+      let hinted = store_i64(runtime_state(),2032,0) in
       let done = loop(i=0) while i<4096
         next(let entry=ptr_add(table,i*32) in
           let close=if load_i64(entry,0)>0 && (load_i64(entry,16)<4 || load_i64(entry,16)>=7) then

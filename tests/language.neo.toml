@@ -1074,7 +1074,7 @@ name = "resources-stored-resource"
 file = "fixtures/test_resources/stored_resource.neo"
 reject = true
 exit = 1
-diagnostic = "resources cannot be stored in value records, enums or arrays"
+diagnostic = "resources cannot be stored in value records or arrays"
 
 [[test]]
 name = "resources-arena-reference"
@@ -1595,3 +1595,108 @@ args = ["fixtures/test_reference/semantics.neo"]
 stdin-file = "vectors/test_reference/runs.in"
 stdout = "semantics.neo: 6 runs OK\n"
 timeout = 120
+
+[[test]]
+name = "resource-results-bound"
+file = "fixtures/test_resource_results/bound.neo"
+reject = true
+exit = 1
+diagnostic = "a value holding a resource must be returned, matched or propagated with ? where it is produced"
+
+[[test]]
+name = "resource-results-passed"
+file = "fixtures/test_resource_results/passed.neo"
+reject = true
+exit = 1
+diagnostic = "resource parameters must be direct borrows or moves"
+
+[[test]]
+name = "resource-results-wildcard"
+file = "fixtures/test_resource_results/wildcard.neo"
+reject = true
+exit = 1
+diagnostic = "a match on a value holding a resource must name every alternative"
+
+[[test]]
+name = "resource-results-copied"
+file = "fixtures/test_resource_results/copied.neo"
+reject = true
+exit = 1
+diagnostic = "bind resource owners with using"
+
+[[test]]
+name = "resource-results-stored"
+file = "fixtures/test_resource_results/stored.neo"
+reject = true
+exit = 1
+diagnostic = "resources cannot be stored in value records or arrays"
+
+[[test]]
+name = "resource-results-listed"
+file = "fixtures/test_resource_results/listed.neo"
+reject = true
+exit = 1
+diagnostic = "resources cannot escape inside a return value"
+
+[[test]]
+name = "interfaces-unbound"
+file = "fixtures/test_interfaces/unbound.neo"
+reject = true
+exit = 1
+diagnostic = "Square does not implement Shape: no area for it"
+
+[[test]]
+name = "interfaces-missing"
+file = "fixtures/test_interfaces/missing.neo"
+reject = true
+exit = 1
+diagnostic = "Square does not implement Shape: no area for it"
+
+[[test]]
+name = "interfaces-signature"
+file = "fixtures/test_interfaces/signature.neo"
+reject = true
+exit = 1
+diagnostic = "area for Square: the result is i64, the interface has f64"
+
+[[test]]
+name = "interfaces-twice"
+file = "fixtures/test_interfaces/twice.neo"
+reject = true
+exit = 1
+diagnostic = "area is implemented twice for Circle"
+
+[[test]]
+name = "interfaces-incomplete"
+file = "fixtures/test_interfaces/incomplete.neo"
+reject = true
+exit = 1
+diagnostic = "Square does not implement Sized: no height for it"
+
+[[test]]
+name = "interfaces-as-type"
+file = "fixtures/test_interfaces/as_type.neo"
+reject = true
+exit = 1
+diagnostic = "Shape is an interface, not a type"
+
+[[test]]
+name = "interfaces-stray"
+file = "fixtures/test_interfaces/stray.neo"
+reject = true
+exit = 1
+diagnostic = "no interface in scope has a method perimeter"
+
+[[test]]
+name = "interfaces-no-self"
+file = "fixtures/test_interfaces/no_self.neo"
+reject = true
+exit = 1
+diagnostic = "an interface method needs a parameter of type Self"
+
+[[test]]
+name = "interfaces-not-interface"
+file = "fixtures/test_interfaces/not_interface.neo"
+reject = true
+exit = 1
+diagnostic = "Circle is not an interface"

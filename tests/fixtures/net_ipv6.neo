@@ -1,0 +1,38 @@
+import "std:io"
+import "std:net"
+import "std:strings"
+
+; IPv6 text parsing and canonical formatting (RFC 4291, RFC 5952).
+
+fn hex(borrow bytes:Arr u8 n) -> Arr u8 _
+  = let digits="0123456789abcdef" in
+    loop(i=0,out="") while i<n next(i+1,let b=str_byte(bytes,i) in
+      concat(out,str_slice(digits,b/16,b/16+1),str_slice(digits,b%16,b%16+1))) yield out
+fn same(borrow text:Arr u8 n,borrow wire:Arr u8 m,borrow canonical:Arr u8 k) -> bool
+  = let parsed=net_ipv6(text) in str_equal(hex(parsed),wire) && str_equal(net_ipv6_text(parsed),canonical) && str_equal(hex(net_ipv6(canonical)),wire)
+fn bad(borrow text:Arr u8 n) -> bool = len(net_ipv6(text))==0
+
+effect fn main() -> unit
+  = check same("::","00000000000000000000000000000000","::") in
+    check same("::1","00000000000000000000000000000001","::1") in
+    check same("1::","00010000000000000000000000000000","1::") in
+    check same("2001:db8::1","20010db8000000000000000000000001","2001:db8::1") in
+    check same("2001:0DB8:0000:0000:0000:0000:0000:0001","20010db8000000000000000000000001","2001:db8::1") in
+    check same("2001:db8:0:1:1:1:1:1","20010db8000000010001000100010001","2001:db8:0:1:1:1:1:1") in
+    check same("2001:0:0:1:0:0:0:1","20010000000000010000000000000001","2001:0:0:1::1") in
+    check same("2001:db8:0:0:1:0:0:1","20010db8000000000001000000000001","2001:db8::1:0:0:1") in
+    check same("fe80::1ff:fe23:4567:890a","fe8000000000000001fffe234567890a","fe80::1ff:fe23:4567:890a") in
+    check same("::ffff:192.0.2.128","00000000000000000000ffffc0000280","::ffff:c000:280") in
+    check same("64:ff9b::192.0.2.33","0064ff9b0000000000000000c0000221","64:ff9b::c000:221") in
+    check same("[2001:db8::2]","20010db8000000000000000000000002","2001:db8::2") in
+    check same("1:2:3:4:5:6:7::","00010002000300040005000600070000","1:2:3:4:5:6:7:0") in
+    check same("::2:3:4:5:6:7:8","00000002000300040005000600070008","0:2:3:4:5:6:7:8") in
+    check same("ff02::","ff020000000000000000000000000000","ff02::") in
+    check bad("") && bad(":") && bad(":::") && bad("1:2:3:4:5:6:7") && bad("1:2:3:4:5:6:7:8:9") && bad("1::2::3") in
+    check bad("12345::") && bad("g::1") && bad("1:2:3:4:5:6:7:8::") && bad("::1:2:3:4:5:6:7:8") && bad(":1:2:3:4:5:6:7") && bad("1:2:3:4:5:6:7:") in
+    check bad("::256.0.0.1") && bad("1.2.3.4") && bad("::1.2.3") && bad("[::1") && bad("fe80::1%eth0") && bad("localhost") && bad("1:::2") in
+    check str_equal(hex(net_address("127.0.0.1")),"7f000001") && str_equal(hex(net_address("localhost")),"7f000001") in
+    check str_equal(hex(net_address("::1")),"00000000000000000000000000000001") && len(net_address("example.org"))==0 in
+    check str_equal(net_address_text(net_address("10.20.30.40")),"10.20.30.40") && str_equal(net_address_text(net_address("::ffff:1.2.3.4")),"::ffff:102:304") in
+    check len(net_address_text("abc"))==0 && len(net_ipv6_text("abcd"))==0 in
+    let done=print_out("net ipv6 OK\n") in noop()

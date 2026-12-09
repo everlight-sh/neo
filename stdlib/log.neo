@@ -1,0 +1,73 @@
+import "std:io"
+import "std:json"
+import "std:strings"
+
+; Leveled, structured logging: one line per event, written with one write.
+; Text lines read "time LEVEL message key=value ..."; JSON lines are one
+; object with time, level, msg and the fields. Times are UTC with
+; milliseconds.
+
+fn log_level_debug() -> i64 = 0
+fn log_level_info() -> i64 = 1
+fn log_level_warn() -> i64 = 2
+fn log_level_error() -> i64 = 3
+
+; A field: raw is true for values written as they are (numbers, true, false).
+type LogField = { key:Arr u8 _,value:Arr u8 _,raw:bool }
+fn log_text(key:Arr u8 n,value:Arr u8 m) -> LogField = LogField { key=key,value=value,raw=false }
+fn log_int(key:Arr u8 n,value:i64) -> LogField = LogField { key=key,value=int_text(value),raw=true }
+fn log_bool(key:Arr u8 n,value:bool) -> LogField = LogField { key=key,value=if value then "true" else "false",raw=true }
+fn log_none() -> Arr LogField _ = arr(i in 0..0) LogField { key="",value="",raw=false }
+
+; Events below level are dropped. fd is the file descriptor lines go to.
+type Logger = { level:i64,json:bool,fd:i64 }
+; Text lines to standard error, from info up.
+fn log_default() -> Logger = Logger { level=1,json=false,fd=2 }
+fn log_to(fd:i64,level:i64,json:bool) -> Logger = Logger { level=level,json=json,fd=fd }
+
+private fn log_put(move out:Arr u8 n,at:i64,digit:i64) -> Arr u8 _ = if at<0 || at>=n || digit<0 then out else set(out,at,u8(48+digit%10))
+private fn log_put2(move out:Arr u8 n,at:i64,value:i64) -> Arr u8 _ = log_put(log_put(out,at,value/10),at+1,value)
+; 2026-12-08T09:30:00.123Z for milliseconds since 1970 (0 and up, to year 9999).
+fn log_time(milliseconds:i64) -> Arr u8 _
+  = let ms=if milliseconds<0 then 0 else if milliseconds>253402300799999 then 253402300799999 else milliseconds in
+    let days=ms/86400000 in let clock=ms%86400000 in
+    let z=days+719468 in let era=z/146097 in let doe=z-era*146097 in
+    let yoe=(doe-doe/1460+doe/36524-doe/146096)/365 in
+    let doy=doe-(365*yoe+yoe/4-yoe/100) in let mp=(5*doy+2)/153 in
+    let day=doy-(153*mp+2)/5+1 in let month=if mp<10 then mp+3 else mp-9 in
+    let year=yoe+era*400+(if month<=2 then 1 else 0) in
+    let blank=arr(i in 0..24) u8(if i==4 || i==7 then 45 else if i==10 then 84 else if i==13 || i==16 then 58 else if i==19 then 46 else if i==23 then 90 else 48) in
+    let date=log_put2(log_put2(log_put2(log_put2(blank,0,year/100),2,year),5,month),8,day) in
+    let time=log_put2(log_put2(log_put2(date,11,clock/3600000),14,clock/60000%60),17,clock/1000%60) in
+    log_put2(log_put(time,20,clock/100%10),21,clock%100)
+fn log_level_name(level:i64) -> Arr u8 _ = if level<=0 then "DEBUG" else if level==1 then "INFO" else if level==2 then "WARN" else "ERROR"
+; A text value stands bare unless it is empty or holds a space, a quote, an
+; equals sign, a backslash or a control byte.
+private fn log_bare(borrow value:Arr u8 n) -> bool
+  = n>0 && loop(i=0,bare=true) while bare && i<n next(i+1,let c=str_byte(value,i) in c>32 && c!=34 && c!=61 && c!=92 && c!=127) yield bare
+private fn log_field_text(move out:Arr u8 n,borrow field:LogField) -> Arr u8 _
+  = if field.raw || log_bare(field.value) then concat(out," ",field.key,"=",field.value) else
+    if log_plain(field.value) then concat(out," ",field.key,"=\"",field.value,"\"") else concat(out," ",field.key,"=",json_quote(field.value))
+; No byte that JSON would escape.
+private fn log_plain(borrow text:Arr u8 n) -> bool = loop(i=0,plain=true) while plain && i<n next(i+1,let c=str_byte(text,i) in c>=32 && c!=34 && c!=92) yield plain
+private fn log_field_json(move out:Arr u8 n,borrow field:LogField) -> Arr u8 _
+  = if log_plain(field.key) && (field.raw || log_plain(field.value)) then
+      (if field.raw then concat(out,",\"",field.key,"\":",field.value) else concat(out,",\"",field.key,"\":\"",field.value,"\""))
+    else if field.raw then concat(out,",",json_quote(field.key),":",field.value) else concat(out,",",json_quote(field.key),":",json_quote(field.value))
+; The line for one event, with its newline.
+fn log_format(json:bool,milliseconds:i64,level:i64,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> Arr u8 _
+  = if json then
+      let head=if log_plain(message) then concat("{\"time\":\"",log_time(milliseconds),"\",\"level\":\"",log_level_name(level),"\",\"msg\":\"",message,"\"")
+        else concat("{\"time\":\"",log_time(milliseconds),"\",\"level\":\"",log_level_name(level),"\",\"msg\":",json_quote(message)) in
+      concat(loop(i=0,out=head) while i<n next(i+1,check i>=0 in log_field_json(out,fields[i])) yield out,"}\n")
+    else
+      let head=concat(log_time(milliseconds)," ",log_level_name(level)," ",message) in
+      concat(loop(i=0,out=head) while i<n next(i+1,check i>=0 in log_field_text(out,fields[i])) yield out,"\n")
+; Writes the event unless its level is below the logger's.
+effect(fs,time) fn log_at(borrow logger:Logger,level:i64,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> unit
+  = if level<logger.level then noop() else
+    let now=rt_now_ms() in let written=file_write(logger.fd,log_format(logger.json,now,level,message,fields)) in noop()
+effect(fs,time) fn log_debug(borrow logger:Logger,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> unit = log_at(logger,0,message,fields)
+effect(fs,time) fn log_info(borrow logger:Logger,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> unit = log_at(logger,1,message,fields)
+effect(fs,time) fn log_warn(borrow logger:Logger,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> unit = log_at(logger,2,message,fields)
+effect(fs,time) fn log_error(borrow logger:Logger,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> unit = log_at(logger,3,message,fields)

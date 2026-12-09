@@ -1,0 +1,72 @@
+import "std:io"
+import "std:fs"
+import "std:process"
+import "std:strings"
+import "std:time"
+
+; process_find (PATH lookup), process_start_in (working directory, options)
+; and process groups.
+
+effect fn wait_exit(child:Process) -> ProcessStatus
+  = loop(status=process_status(child),rounds=0) while status.ok && status.running && rounds<5000
+      next(let paused=sleep_ms(1) in process_status(child),rounds+1) yield status
+
+type Collected = { out:Arr u8 _, done:bool }
+effect fn collect_step(child:Process, move c:Collected) -> Collected
+  = let part=process_try_read(child,1,65536) in
+    if part.ok && len(part.value)>0 then Collected { out=concat(c.out,part.value), done=false } else
+    let status=process_status(child) in
+    if status.ok && status.running then let paused=sleep_ms(1) in Collected { out=c.out, done=false } else
+    let last=process_try_read(child,1,65536) in
+    if last.ok && len(last.value)>0 then Collected { out=concat(c.out,last.value), done=false } else Collected { out=c.out, done=true }
+effect fn collect(child:Process) -> Arr u8 _
+  = loop(c=Collected { out="", done=false },rounds=0) while !c.done && rounds<5000 next(collect_step(child,c),rounds+1) yield c.out
+; The first line a child writes, without its newline.
+effect fn first_line(child:Process) -> Arr u8 _
+  = loop(out="",rounds=0) while !str_find(out,"\n").present && rounds<5000 next(
+      let part=process_try_read(child,1,4096) in
+      if part.ok && len(part.value)>0 then concat(out,part.value) else let paused=sleep_ms(1) in out,rounds+1)
+    yield let end=str_find(out,"\n") in if end.present then str_slice(out,0,end.value) else out
+fn number(borrow text:Arr u8 n) -> i64
+  = loop(i=0,value=0) while i<n && str_byte(text,i)>=48 && str_byte(text,i)<=57 && value<100000000 next(i+1,value*10+str_byte(text,i)-48) yield value
+effect fn gone(pid:i64) -> bool
+  = let path=concat("/proc/",int_text(pid)) in
+    loop(rounds=0,present=true) while present && rounds<3000 next(rounds+1,
+      let status=fs_read(concat(path,"/stat")) in
+      ; Gone, or a zombie that its new parent has not collected yet.
+      if !status.ok || str_find(status.value,") Z ").present then false else let paused=sleep_ms(1) in true) yield !present
+
+effect fn main() -> unit
+  = let environment=env_list() in
+    ; PATH lookup.
+    let shell=process_find("sh") in let runnable=shell.ok && fs_executable(shell.value) in check shell.ok && str_starts(shell.value,"/") && runnable in
+    let direct=process_find("/bin/sh") in check direct.ok && str_equal(direct.value,"/bin/sh") in
+    let missing=process_find("neo-no-such-program-4f1c") in check !missing.ok && missing.error.code==2 in
+    let folder=process_find("/usr") in check !folder.ok && folder.error.code==2 in
+    let empty=process_find("") in check !empty.ok && empty.error.code==22 in
+    ; Waiting for the end.
+    let seven=(using child=process_start_in(shell.value,arr(i in 0..2) if i==0 then "-c" else "sleep 0.05; exit 7",environment,"",1) in let status=process_join(child) in
+      let again=process_join(child) in if status.ok && !status.running && again.ok && !again.running && again.exit_code==7 then status.exit_code else -1) in
+    check seven==7 in
+    ; Working directory.
+    let printed=(using child=process_start_in(shell.value,arr(i in 0..2) if i==0 then "-c" else "pwd",environment,"/usr",0) in collect(child)) in
+    check str_equal(printed,"/usr\n") in
+    let kept=(using child=process_start_in(shell.value,arr(i in 0..2) if i==0 then "-c" else "pwd",environment,"",0) in collect(child)) in
+    let here=fs_cwd() in let real=fs_realpath(if here.ok then here.value else "/") in check here.ok && real.ok && len(kept)>1 && str_equal(str_slice(kept,0,len(kept)-1),real.value) in
+    let nowhere=(using child=process_start_in(shell.value,arr(i in 0..2) if i==0 then "-c" else "pwd",environment,"/neo-no-such-directory-4f1c",0) in wait_exit(child)) in
+    check nowhere.ok && !nowhere.running && nowhere.exit_code==127 in
+    let refused=(using child=process_start_in(shell.value,arr(i in 0..0) "",environment,"",4) in process_status(child)) in
+    check !refused.ok && refused.error.code==22 in
+    ; A process group takes the child's own children with it.
+    let own=fs_read("/proc/self/status") in let linux=own.ok in
+    let group=(using child=process_start_in(shell.value,arr(i in 0..2) if i==0 then "-c" else "/bin/sleep 30 & echo $!; wait",environment,"",process_option_group()) in
+      let other=number(first_line(child)) in
+      let sent=process_signal_group(child,9) in let ended=wait_exit(child) in
+      sent.ok && ended.ok && !ended.running && ended.signal==9 && other>1 && (!linux || gone(other))) in
+    check group in
+    let single=(using child=process_start(shell.value,arr(i in 0..2) if i==0 then "-c" else "/bin/sleep 30",environment) in
+      let sent=process_signal_group(child,9) in !sent.ok && sent.error.code==22) in
+    check single in
+    ; The open-file limit can be read, and raising it never lowers it.
+    let files=process_file_limit(false) in let raised=process_file_limit(true) in let after=process_file_limit(false) in check files>0 && raised>=files && after==raised in
+    let done=print_out("process options OK\n") in noop()

@@ -1,0 +1,43 @@
+; The parts of the TLS server that need no connection, over standard input
+; (tests/vectors/tls_server/keys.in). A failure prints its message and exits 2.
+;   0 [secret 32][digest 32]  ecdsa_p256_sign_digest32, DER
+;   1 [secret 32][message]    p256_signer then ecdsa_p256_signer_sha256, DER
+;   2 [secret]                p256_signer: its public point
+;   3 DER                     p256_private_key_der (PKCS#8 or SEC1): the scalar
+;   4 PEM                     p256_private_key_pem: the scalar
+;   5 PEM                     pem_decode "CERTIFICATE": each block as [u16 length][DER]
+;   6 DER                     pem_encode "EC PRIVATE KEY"
+;   7 ClientHello             tls_parse_client_hello, as text
+;   8 [u8 n][offered n][preferred]  tls_alpn_select: the protocol
+import "std:p256"
+import "std:tls_server"
+import "std:io"
+
+fn blocks_out(found:PemBlocks) -> BytesResult
+  = if !found.ok then bytes_error(22,"invalid PEM block",0) else
+    bytes_ok(loop(i=0,out="") while i<len(found.blocks) next(i+1,check i>=0 && i<len(found.blocks) in
+      concat(out,arr(j in 0..2) u8(shift_right(len(found.blocks[i]),(1-j)*8)),found.blocks[i])) yield out)
+fn flag(name:Arr u8 n,on:bool) -> Arr u8 _ = if on then concat(" ",name) else ""
+fn hello_out(hello:TlsClientHello) -> Arr u8 _
+  = if hello.alert!=0 then concat("alert=",int_text(hello.alert)," ",hello.reason) else
+    concat("ok seen=",int_text(hello.seen)," extensions=",int_text(hello.count)," sid=",int_text(len(hello.sid))," share=",int_text(len(hello.share)),
+      flag("aes",hello.aes),flag("chacha",hello.chacha)," name=",hello.name," alpn=",hello.alpn)
+fn signed(secret:Arr u8 n,message:Arr u8 m) -> BytesResult
+  = let signer=p256_signer(secret) in if !signer.valid then bytes_error(22,"invalid P-256 signing key",0) else ecdsa_p256_signer_sha256(signer,message)
+fn chosen(offered:Arr u8 n,preferred:Arr u8 m) -> BytesResult
+  = let choice=tls_alpn_select(offered,preferred) in if !choice.ok then bytes_error(22,"no common protocol",0) else bytes_ok(choice.name)
+
+effect(fs,process) fn main(mode:i64) -> unit
+  = let raw=file_read(0,1048576) in check raw.ok in let input=raw.value in let size=len(input) in
+    let split=if size>0 && str_byte(input,0)<size then 1+str_byte(input,0) else size in
+    let result=if mode==0 then ecdsa_p256_sign_digest32(str_slice(input,0,32),str_slice(input,32,size)) else
+      if mode==1 then signed(str_slice(input,0,32),str_slice(input,32,size)) else
+      if mode==2 then (let signer=p256_signer(input) in if signer.valid then bytes_ok(signer.public) else bytes_error(22,"invalid P-256 signing key",0)) else
+      if mode==3 then p256_private_key_der(input) else
+      if mode==4 then p256_private_key_pem(input) else
+      if mode==5 then blocks_out(pem_decode(input,"CERTIFICATE")) else
+      if mode==6 then bytes_ok(pem_encode("EC PRIVATE KEY",input)) else
+      if mode==7 then bytes_ok(hello_out(tls_parse_client_hello(input))) else
+        chosen(str_slice(input,1,split),str_slice(input,split,size)) in
+    let output=file_write(1,if result.ok then result.value else result.error.message) in check output.ok in
+    if result.ok then noop() else process_exit(2)

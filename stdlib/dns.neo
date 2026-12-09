@@ -19,6 +19,9 @@ fn dns_question(host:Arr u8 n) -> Arr u8 _
       next(i+1,if i==n || str_byte(host,i)==46 then i+1 else start,
         if i==n || str_byte(host,i)==46 then concat(out,arr(j in 0..1) u8(i-start),str_slice(host,start,i)) else out) yield out in
     concat(labels,"\0\0\x01\0\x01")
+; As dns_question for a record type: 1 (A, IPv4) or 28 (AAAA, IPv6).
+fn dns_question_kind(host:Arr u8 n,kind:i64) -> Arr u8 _
+  = let base=dns_question(host) in let size=len(base) in if size<4 then base else concat(str_slice(base,0,size-3),arr(j in 0..1) u8(if kind==28 then 28 else 1),"\0\x01")
 fn dns_name(wire:Arr u8 n,start:i64) -> DnsName
   = loop(at=start,stop=0,steps=0,out="",valid=start>=12 && start<n,done=false) while valid && !done && steps<128
       next(if str_byte(wire,at)==0 then at else if str_byte(wire,at)>=192 then (str_byte(wire,at)-192)*256+str_byte(wire,at+1) else at+1+str_byte(wire,at),
@@ -37,46 +40,47 @@ fn dns_record(wire:Arr u8 n,start:i64) -> DnsRecord
       let alias=if kind==5 && class==1 then dns_name(wire,at+10) else DnsName { ok=true,offset=end,value="" } in
       DnsRecord { ok=size>=0 && end<=n && alias.ok && alias.offset==end,offset=end,owner=owner.value,
         kind=if class==1 then kind else 0,data=if kind==5 then alias.value else str_slice(wire,at+10,end) }
-fn dns_parse(wire:Arr u8 n,id:i64,host:Arr u8 m) -> BytesResult
-  = if n<12 || dns_u16(wire,0)!=id || bit_and(dns_u16(wire,2),32768)==0 || bit_and(dns_u16(wire,2),30720)!=0 then bytes_error(1,"invalid DNS response header",0) else
+fn dns_parse(wire:Arr u8 n,id:i64,host:Arr u8 m) -> BytesResult = dns_parse_kind(wire,id,host,1)
+; The first address of the wanted type (1: 4 bytes, 28: 16 bytes) for host,
+; following CNAME records in the same response.
+fn dns_parse_kind(wire:Arr u8 n,id:i64,host:Arr u8 m,kind:i64) -> BytesResult
+  = let size=if kind==28 then 16 else 4 in if n<12 || dns_u16(wire,0)!=id || bit_and(dns_u16(wire,2),32768)==0 || bit_and(dns_u16(wire,2),30720)!=0 then bytes_error(1,"invalid DNS response header",0) else
     if bit_and(dns_u16(wire,2),512)!=0 then bytes_error(90,"DNS response requires TCP",0) else
     if bit_and(dns_u16(wire,2),15)!=0 then bytes_error(2,"DNS server returned an error",0) else
     let question=dns_name(wire,12) in let count=dns_u16(wire,6) in
-    if dns_u16(wire,4)!=1 || !question.ok || !str_equal(question.value,host) || dns_u16(wire,question.offset)!=1 || dns_u16(wire,question.offset+2)!=1 || count<0 || count>128 then
+    if dns_u16(wire,4)!=1 || !question.ok || !str_equal(question.value,host) || dns_u16(wire,question.offset)!=kind || dns_u16(wire,question.offset+2)!=1 || count<0 || count>128 then
       bytes_error(1,"invalid DNS response question or answer count",0) else
     let rows=loop(i=0,at=question.offset+4,valid=true,records=arr(j in 0..0) DnsRecord { ok=false,offset=0,owner="",kind=0,data="" }) while valid && i<count
       next(i+1,dns_record(wire,at).offset,dns_record(wire,at).ok,push(records,dns_record(wire,at))) yield
         if valid then records else arr(j in 0..0) DnsRecord { ok=false,offset=0,owner="",kind=0,data="" } in
-    loop(step=0,name=host,done=false,result=bytes_error(2,"DNS name has no IPv4 address",0)) while !done && step<16
+    loop(step=0,name=host,done=false,result=bytes_error(2,if kind==28 then "DNS name has no IPv6 address" else "DNS name has no IPv4 address",0)) while !done && step<16
       next(step+1,
         loop(i=0,alias=name) while i<len(rows)
           next(i+1,check i>=0 && i<len(rows) in if rows[i].kind==5 && str_equal(rows[i].owner,name) then rows[i].data else alias) yield alias,
         loop(i=0,found=false) while !found && i<len(rows)
-          next(i+1,check i>=0 && i<len(rows) in rows[i].kind==1 && len(rows[i].data)==4 && str_equal(rows[i].owner,name)) yield found,
+          next(i+1,check i>=0 && i<len(rows) in rows[i].kind==kind && len(rows[i].data)==size && str_equal(rows[i].owner,name)) yield found,
         loop(i=0,address=result) while i<len(rows)
-          next(i+1,check i>=0 && i<len(rows) in if rows[i].kind==1 && len(rows[i].data)==4 && str_equal(rows[i].owner,name) then bytes_ok(rows[i].data) else address) yield address) yield result
-fn dns_address(bytes:Arr u8 n) -> Arr u8 _
-  = if n!=4 then "" else check n==4 in concat(int_text(i64(bytes[0])),".",int_text(i64(bytes[1])),".",int_text(i64(bytes[2])),".",int_text(i64(bytes[3])))
+          next(i+1,check i>=0 && i<len(rows) in if rows[i].kind==kind && len(rows[i].data)==size && str_equal(rows[i].owner,name) then bytes_ok(rows[i].data) else address) yield address) yield result
+; The text of a 4-byte or 16-byte address; empty for any other size.
+fn dns_address(bytes:Arr u8 n) -> Arr u8 _ = net_address_text(bytes)
 effect(fs) fn dns_resolver() -> BytesResult
   = let config=fs_read("/etc/resolv.conf") in if !config.ok then config else
-    loop(at=0,result=bytes_error(2,"no IPv4 nameserver in resolv.conf",0)) while !result.ok && at<len(config.value)
+    loop(at=0,result=bytes_error(2,"no nameserver in resolv.conf",0)) while !result.ok && at<len(config.value)
       next(let rest=str_slice(config.value,at,len(config.value)) in let end=str_find(rest,"\n") in if end.present then at+end.value+1 else len(config.value),
         let rest=str_slice(config.value,at,len(config.value)) in let end=str_find(rest,"\n") in let line=str_trim(if end.present then str_slice(rest,0,end.value) else rest) in
         if !str_starts(line,"nameserver") || !(str_byte(line,10)==32 || str_byte(line,10)==9) then result else
           let value=str_trim(str_slice(line,10,len(line))) in
           let stop=loop(i=0) while i<len(value) && str_byte(value,i)!=32 && str_byte(value,i)!=9 && str_byte(value,i)!=35 next(i+1) yield i in
-          let server=str_slice(value,0,stop) in if len(net_ipv4(server))==4 then bytes_ok(server) else result) yield result
+          let server=str_slice(value,0,stop) in if len(net_address(server))>0 then bytes_ok(server) else result) yield result
 effect(net,time) fn dns_udp_key(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64,identity:i64) -> BytesResult
-  = let ip=net_ipv4(server) in if len(ip)!=4 || port<1 || port>65535 then bytes_error(22,"invalid IPv4 DNS server",0) else
-    let fd=rt_socket(2,2,0) in if fd<0 then bytes_error(5,"DNS socket failed",0) else
-      let flags=rt_nonblock(fd) in let address=stack_alloc(32) in let clear=memset(address,i32(0),32) in let family=rt_address(address) in
-      let high=store_u8(address,2,u8(port/256)) in let low=store_u8(address,3,u8(port%256)) in
-      let copied=loop(i=0) while i<4 next(check i>=0 && i<len(ip) in let stored=store_u8(address,4+i,u8(ip[i])) in i+1) yield i in
-      let connected=rt_connect(fd,address) in let sent=if flags>=0 && connected==0 then net_send_cancel(fd,query,deadline,identity) else int_error(5,"DNS connect failed",0) in
+  = let ip=net_address(server) in let width=len(ip) in if width!=4 && width!=16 || port<1 || port>65535 then bytes_error(22,"invalid DNS server address",0) else
+    let fd=rt_socket(if width==4 then 2 else rt_ipv6_family(),2,0) in if fd<0 then bytes_error(5,"DNS socket failed",0) else
+      let flags=rt_nonblock(fd) in let address=stack_alloc(32) in let size=net_socket_address(address,ip,port) in
+      let connected=if size<0 then -1 else rt_connect_size(fd,address,size) in let sent=if flags>=0 && connected==0 then net_send_cancel(fd,query,deadline,identity) else int_error(5,"DNS connect failed",0) in
       let result=if sent.ok then net_receive_cancel(fd,deadline,identity) else bytes_error(sent.error.code,sent.error.message,0) in
       let closed=rt_close(fd) in result
 effect(net,time) fn dns_tcp_key(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64,identity:i64) -> BytesResult
-  = using socket=tcp_connect_ipv4_key(server,port,deadline,identity) in let status=socket_status(socket) in
+  = using socket=tcp_connect_address_key(net_address(server),port,deadline,identity) in let status=socket_status(socket) in
     if !status.ok then bytes_error(status.error.code,status.error.message,0) else
       let sent=net_send_cancel(rt_handle_fd(socket_identity(socket),2),concat(dns_word(m),query),deadline,identity) in if !sent.ok then bytes_error(sent.error.code,sent.error.message,0) else
       loop(state=DnsWire { bytes="",done=false,error=0 }) while !state.done && state.error==0
@@ -89,17 +93,37 @@ effect(net,time) fn dns_tcp_step_key(socket:Socket,move state:DnsWire,deadline:i
       DnsWire { bytes=wire,done=len(wire)>=2 && len(wire)==size+2,
         error=if len(wire)>65537 || len(wire)>=2 && len(wire)>size+2 then 27 else 0 }
 effect(net,time,process) fn dns_lookup_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64,identity:i64) -> BytesResult
-  = if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_ipv4(name) in
-    if len(literal)==4 then bytes_ok(arr(i in 0..4) u8(if i<len(literal) then literal[i] else 0)) else
+  = dns_lookup_kind_at_key(host,server,port,1,deadline,identity)
+; One query for a record type: 1 gives an IPv4 address (4 bytes), 28 an IPv6
+; address (16 bytes). An address literal of that family is returned as it is.
+effect(net,time,process) fn dns_lookup_kind_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,kind:i64,deadline:i64,identity:i64) -> BytesResult
+  = if kind!=1 && kind!=28 then bytes_error(22,"unsupported DNS record type",0) else
+    if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_address(name) in
+    if len(literal)==(if kind==28 then 16 else 4) then bytes_ok(literal) else
+    if len(literal)>0 then bytes_error(2,"address literal of the other family",0) else
     if !dns_hostname(name) then bytes_error(22,"invalid DNS hostname",0) else
       let entropy=random_bytes(2) in if !entropy.ok then entropy else let id=dns_u16(entropy.value,0) in
-      let query=concat(dns_word(id),"\x01\0\0\x01\0\0\0\0\0\0",dns_question(name)) in
+      let query=concat(dns_word(id),"\x01\0\0\x01\0\0\0\0\0\0",dns_question_kind(name,kind)) in
       let wire=dns_udp_key(server,port,query,deadline,identity) in if !wire.ok then wire else
-      let parsed=dns_parse(wire.value,id,name) in if parsed.ok || parsed.error.code!=90 then parsed else
-        let tcp=dns_tcp_key(server,port,query,deadline,identity) in if !tcp.ok then tcp else dns_parse(tcp.value,id,name)
+      let parsed=dns_parse_kind(wire.value,id,name,kind) in if parsed.ok || parsed.error.code!=90 then parsed else
+        let tcp=dns_tcp_key(server,port,query,deadline,identity) in if !tcp.ok then tcp else dns_parse_kind(tcp.value,id,name,kind)
+; An address of either family: the IPv4 address when the name has one,
+; otherwise its IPv6 address. An address literal of either family is returned
+; as it is. The result is 4 or 16 bytes; tcp_connect_address takes both.
+effect(net,time,process) fn dns_lookup_any_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64,identity:i64) -> BytesResult
+  = let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then bytes_ok(literal) else
+    let first=dns_lookup_kind_at_key(name,server,port,1,deadline,identity) in if first.ok || first.error.code!=2 then first else
+    let second=dns_lookup_kind_at_key(name,server,port,28,deadline,identity) in if second.ok || second.error.code!=2 then second else
+      bytes_error(2,"DNS name has no address",0)
 effect(fs,net,time,process) fn dns_lookup_key(host:Arr u8 n,deadline:i64,identity:i64) -> BytesResult
   = if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_ipv4(name) in if len(literal)==4 then bytes_ok(arr(i in 0..4) u8(if i<len(literal) then literal[i] else 0)) else
     let resolver=dns_resolver() in if !resolver.ok then resolver else dns_lookup_at_key(name,resolver.value,53,deadline,identity)
+effect(fs,net,time,process) fn dns_lookup6_key(host:Arr u8 n,deadline:i64,identity:i64) -> BytesResult
+  = if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_ipv6(name) in if len(literal)==16 then bytes_ok(literal) else
+    let resolver=dns_resolver() in if !resolver.ok then resolver else dns_lookup_kind_at_key(name,resolver.value,53,28,deadline,identity)
+effect(fs,net,time,process) fn dns_lookup_any_key(host:Arr u8 n,deadline:i64,identity:i64) -> BytesResult
+  = if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then bytes_ok(literal) else
+    let resolver=dns_resolver() in if !resolver.ok then resolver else dns_lookup_any_at_key(name,resolver.value,53,deadline,identity)
 
 effect(net,time) fn dns_udp(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64) -> BytesResult = dns_udp_key(server,port,query,deadline,0)
 effect(net,time) fn dns_tcp(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64) -> BytesResult = dns_tcp_key(server,port,query,deadline,0)
@@ -110,3 +134,10 @@ effect(net,time,process) fn dns_lookup_at_cancel(host:Arr u8 n,server:Arr u8 m,p
   = dns_lookup_at_key(host,server,port,deadline,cancellation_identity(cancellation))
 effect(fs,net,time,process) fn dns_lookup_cancel(host:Arr u8 n,deadline:i64,cancellation:Cancellation) -> BytesResult
   = dns_lookup_key(host,deadline,cancellation_identity(cancellation))
+; IPv6 (AAAA) lookups, and lookups that accept either family.
+effect(net,time,process) fn dns_lookup6_at(host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64) -> BytesResult = dns_lookup_kind_at_key(host,server,port,28,deadline,0)
+effect(fs,net,time,process) fn dns_lookup6(host:Arr u8 n,deadline:i64) -> BytesResult = dns_lookup6_key(host,deadline,0)
+effect(net,time,process) fn dns_lookup_any_at(host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64) -> BytesResult = dns_lookup_any_at_key(host,server,port,deadline,0)
+effect(fs,net,time,process) fn dns_lookup_any(host:Arr u8 n,deadline:i64) -> BytesResult = dns_lookup_any_key(host,deadline,0)
+effect(fs,net,time,process) fn dns_lookup_any_cancel(host:Arr u8 n,deadline:i64,cancellation:Cancellation) -> BytesResult
+  = dns_lookup_any_key(host,deadline,cancellation_identity(cancellation))

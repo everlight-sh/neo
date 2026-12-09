@@ -1,0 +1,12 @@
+import "std:io"
+import "interface_shapes.neo"
+; An interface from another module: its own implementation there, one added
+; here for a type of this module, and the other module's bounded function
+; called with both. Prints "interfaces across modules OK".
+type Strip = { length:f64 }
+impl Shape for Strip { fn area(s:Strip) -> f64 = s.length*0.5 }
+fn main_total() -> f64
+  = areas(arr(i in 0..4) Strip { length=f64(i) })+areas(arr(i in 0..3) Square { side=f64(i+1) })+area(Square { side=3.0 })
+effect(fs) fn main() -> unit
+  = let total=i64(main_total()) in
+    let printed=print_out(if total==26 then "interfaces across modules OK\n" else concat(int_text(total),"\n")) in noop()

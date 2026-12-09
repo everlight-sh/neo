@@ -15,6 +15,28 @@ fn rs_borrow() -> i64 = 1
 fn rs_consume() -> i64 = 2
 fn rs_factory() -> i64 = 3
 fn rs_initializer() -> i64 = 4
+fn rs_carry() -> i64 = 5
+
+; A carrier is an enum value with a resource among its payloads: the Result of
+; an open that can fail. It is not an owner and has no scope of its own. It may
+; only be returned, or taken apart by match or ? where it is produced, so the
+; resource of the alternative that holds gets exactly one using scope. As an
+; expression's record_id a carrier is -2 minus its declaration.
+fn rs_carrier_decl(borrow m:Mods, decl:i64) -> bool
+  = let d=md_node(m,decl) in decl>=0 && ast_flag(d,fl_enum_storage()) &&
+    loop (i=1, found=false) while !found && i<ast_list_len(m.ast,d.b)
+      next (i+1,md_resource_type(m,md_node(m,ast_list_at(m.ast,d.b,i)).b)>=0) yield found
+fn rs_carrier(borrow m:Mods, id:i64) -> i64
+  = let t=md_node(m,id) in let record=if t.kind==n_t_rec() then md_find_type(m,t.a) else -1 in
+    if rs_carrier_decl(m,record) then record else -1
+fn rs_generated(borrow m:Mods, name:i64) -> bool
+  = let word=md_str(m,name) in str_starts(word,"$match.") || str_starts(word,"$result.")
+; The resource type of field name in a carrier, or -1.
+fn rs_carried(borrow m:Mods, decl:i64, name:i64) -> i64
+  = let fields=md_node(m,decl).b in
+    loop (i=1, found=-1) while found<0 && i<ast_list_len(m.ast,fields)
+      next (i+1,let field=md_node(m,ast_list_at(m.ast,fields,i)) in
+        if field.a==name then md_resource_type(m,field.b) else -1) yield found
 
 fn rs_binding(borrow env:Arr RsBinding _, i:i64) -> RsBinding
   = if i>=0 && i<len(env) then env[i] else RsBinding { name=-1, record_id=-1, live=false, owned=false }
@@ -27,7 +49,10 @@ fn rs_fail(move s:RsState, id:i64, borrow message:Arr u8 _) -> RsState
   = let n=md_node(s.m,id) in let path=md_path(s.m,s.module) in
     s with { m=md_fail(s.m,message,path,n.line,n.col) }
 fn rs_result(move s:RsState, id:i64, record_id:i64, context:i64) -> RsExpr
-  = let s=if record_id<0 then s else if context==rs_initializer() then rs_fail(s,id,"bind resource owners with using")
+  = let n=md_node(s.m,id) in
+    let s=if record_id>=-1 || context==rs_carry() || (context==rs_borrow() && n.kind==n_var()) then s else
+      rs_fail(s,id,"a value holding a resource must be returned, matched or propagated with ? where it is produced") in
+    let s=if record_id<0 then s else if context==rs_initializer() then rs_fail(s,id,"bind resource owners with using")
     else if context==rs_value() then rs_fail(s,id,"resource value requires a using scope; it cannot escape or be copied") else s in
     RsExpr { state=s, record_id=record_id }
 
@@ -56,7 +81,9 @@ fn rs_call(move s:RsState, borrow fns:Arr i64 _, id:i64, n:Node, context:i64) ->
       let ref=rs_walk(s,fns,ast_list_at(s.m.ast,n.b,0),rs_value()) in
       let checked=if context==rs_borrow() then ref.state else rs_fail(ref.state,id,"borrow_ref may only supply a scoped borrow") in
       rs_result(checked,id,md_resource_type(checked.m,n.e),context)
-    else let f=md_node(s.m,md_find_decl(s.m,fns,n.a)) in let record_id=md_resource_type(s.m,f.c) in
+    else let f=md_node(s.m,md_find_decl(s.m,fns,n.a)) in let owner=md_resource_type(s.m,f.c) in
+    let carrier=if owner>=0 || f.c<0 then -1 else rs_carrier(s.m,f.c) in
+    let record_id=if carrier>=0 then -2-carrier else owner in
     let s=if record_id>=0 && context==rs_borrow() then
       rs_fail(s,id,"temporary resource must be bound with using before borrowing") else s in
     let s=loop (i=0, out=s) while out.m.ok && i<ast_list_len(out.m.ast,n.b)
@@ -71,7 +98,7 @@ fn rs_call(move s:RsState, borrow fns:Arr i64 _, id:i64, n:Node, context:i64) ->
     rs_result(s,id,record_id,context)
 fn rs_scope(move s:RsState, borrow fns:Arr i64 _, id:i64, n:Node, context:i64) -> RsExpr
   = let scoped=n.kind==n_using() in
-    let mode=if !scoped then rs_initializer()
+    let mode=if !scoped then (if rs_generated(s.m,n.a) then rs_carry() else rs_initializer())
       else if md_node(s.m,n.b).kind==n_var() then rs_consume() else rs_factory() in
     let value=rs_walk(s,fns,n.b,mode) in let s=value.state in let record_id=value.record_id in
     let outer=len(s.env) in
@@ -80,8 +107,9 @@ fn rs_scope(move s:RsState, borrow fns:Arr i64 _, id:i64, n:Node, context:i64) -
     if scoped && record_id<0 then rs_result(rs_fail(s,id,"using requires a resource type"),id,-1,context) else
     if !scoped && rs_binding(s.env,slot).record_id>=0 then
       rs_result(rs_fail(s,id,concat("cannot shadow an active resource ",md_str(s.m,n.a))),id,-1,context) else
-    let s=if !scoped then s else
-      let destructor=md_resource_drop(s.m,fns,record_id) in
+    let s=if !scoped then
+        (if record_id>=-1 then s else s with { env=push(s.env,RsBinding { name=n.a, record_id=record_id, live=true, owned=false }) })
+      else let destructor=md_resource_drop(s.m,fns,record_id) in
       s with { m=md_set(s.m,id,5,destructor), env=push(s.env,RsBinding { name=n.a, record_id=record_id, live=true, owned=true }) } in
     let body=rs_walk(s,fns,n.c,context) in let inner=body.state in
     body with { state=inner with { env=arr(i in 0..outer) rs_binding(inner.env,i) } }
@@ -117,9 +145,14 @@ fn rs_walk(move s:RsState, borrow fns:Arr i64 _, id:i64, context:i64) -> RsExpr
     else if k==n_reclit() then
       let decl=md_find_type(s.m,n.a) in let record_id=if md_node(s.m,decl).e>=0 then decl else -1 in
       let s=if record_id>=0 && context==rs_borrow() then rs_fail(s,id,"resource construction requires a using scope") else s in
+      if record_id<0 && rs_carrier_decl(s.m,decl) then rs_result(rs_inits(s,fns,decl,n.b),id,-2-decl,context) else
       rs_result(rs_list(s,fns,n.b,2),id,record_id,context)
     else if k==n_field() || k==n_with() then
       let base=rs_walk(s,fns,n.a,rs_borrow()) in let s=base.state in
+      let carried=if base.record_id>=-1 || k==n_with() then -1 else rs_carried(s.m,-2-base.record_id,n.b) in
+      if carried>=0 then
+        rs_result(if context==rs_factory() || context==rs_consume() then s else
+          rs_fail(s,id,"a resource taken out of a match or ? must be bound by its alternative"),id,carried,rs_factory()) else
       let s=if base.record_id<0 then s
         else if k==n_with() then rs_fail(s,id,"resources cannot be copied with record updates")
         else if tx_at(s.m.owners,base.record_id)!=s.module then
@@ -132,14 +165,27 @@ fn rs_walk(move s:RsState, borrow fns:Arr i64 _, id:i64, context:i64) -> RsExpr
       else if k==n_len() || k==n_try() then rs_walk(s,fns,n.a,rs_value()).state else s in
     rs_result(s,id,-1,context)
 
+; The field values of a carrier under construction. A resource payload is
+; moved in from an owner or made in place; the declaring module alone writes
+; a resource literal (the compiler's own are the empty inactive alternatives).
+fn rs_inits(move s:RsState, borrow fns:Arr i64 _, decl:i64, list:i64) -> RsState
+  = loop (i=0, out=s) while out.m.ok && i<ast_list_len(out.m.ast,list)
+      next (i+1,let init=md_node(out.m,ast_list_at(out.m.ast,list,i)) in let value=md_node(out.m,init.b) in
+        let owner=rs_carried(out.m,decl,init.a) in
+        if owner<0 then rs_walk(out,fns,init.b,rs_value()).state else
+        if value.kind==n_reclit() && value.h!=1 && tx_at(out.m.owners,owner)!=out.module then
+          rs_fail(out,init.b,"only the declaring module can construct a resource") else
+        rs_walk(out,fns,init.b,rs_consume()).state) yield out
 fn rs_contains(borrow m:Mods, id:i64) -> bool
   = let n=md_node(m,id) in
-    if n.kind==n_t_arr() then rs_contains(m,n.a) else md_resource_type(m,id)>=0
+    if n.kind==n_t_arr() then rs_contains(m,n.a) else md_resource_type(m,id)>=0 || rs_carrier(m,id)>=0
 fn rs_decl(move s:RsState, borrow fns:Arr i64 _, id:i64) -> RsState
   = let decl=md_node(s.m,id) in
+    let held=ast_flag(decl,fl_enum_storage()) in
     let bad=loop (i=0, bad=false) while !bad && i<ast_list_len(s.m.ast,decl.b)
-      next (i+1,rs_contains(s.m,md_node(s.m,ast_list_at(s.m.ast,decl.b,i)).b)) yield bad in
-    if bad then rs_fail(s,id,"resources cannot be stored in value records, enums or arrays") else
+      next (i+1,let ty=md_node(s.m,ast_list_at(s.m.ast,decl.b,i)).b in
+        rs_contains(s.m,ty) && !(held && md_resource_type(s.m,ty)>=0)) yield bad in
+    if bad then rs_fail(s,id,"resources cannot be stored in value records or arrays; only an enum alternative may hold one directly") else
     if decl.e<0 then s else
     let destructor=md_node(s.m,md_resource_drop(s.m,fns,id)) in
     let p=md_node(s.m,ast_list_at(s.m.ast,destructor.b,0)) in
@@ -148,14 +194,17 @@ fn rs_decl(move s:RsState, borrow fns:Arr i64 _, id:i64) -> RsState
       rs_fail(s,id,"resource destructor must be an effect function borrowing one resource and returning unit") else s
 fn rs_function(move s:RsState, borrow fns:Arr i64 _, id:i64) -> RsState
   = let f=md_node(s.m,id) in let record_id=md_resource_type(s.m,f.c) in
-    if record_id<0 && rs_contains(s.m,f.c) then rs_fail(s,id,"resources cannot escape inside a return value") else
+    let carrier=if record_id>=0 then -1 else rs_carrier(s.m,f.c) in
+    if record_id<0 && carrier<0 && rs_contains(s.m,f.c) then rs_fail(s,id,"resources cannot escape inside a return value") else
+    if carrier>=0 && (tc_abi_boundary(f) || tx_equal(md_str(s.m,f.a),"main")) then
+      rs_fail(s,id,"a value holding a resource cannot cross an external boundary") else
     if record_id>=0 && (tx_at(s.m.owners,record_id)!=s.module || tc_abi_boundary(f) || tx_equal(md_str(s.m,f.a),"main")) then
       rs_fail(s,id,"only the declaring module can define resource factories") else
     let s=loop (i=0, out=s) while out.m.ok && i<ast_list_len(out.m.ast,f.b)
       next (i+1,let id=ast_list_at(out.m.ast,f.b,i) in let p=md_node(out.m,id) in let record_id=md_resource_type(out.m,p.b) in
         if record_id>=0 then out with { env=push(out.env,RsBinding { name=p.a, record_id=record_id, live=true, owned=p.f==1 }) }
         else if rs_contains(out.m,p.b) then rs_fail(out,id,"resource parameters must be direct borrows or moves") else out) yield out in
-    rs_walk(s,fns,f.d,if record_id>=0 then rs_factory() else rs_value()).state
+    rs_walk(s,fns,f.d,if record_id>=0 then rs_factory() else if carrier>=0 then rs_carry() else rs_value()).state
 fn rs_empty(move m:Mods, module:i64) -> RsState
   = RsState { m=m, module=module, env=arr(i in 0..0) RsBinding { name=-1, record_id=-1, live=false, owned=false } }
 fn rs_program(move m:Mods) -> Mods

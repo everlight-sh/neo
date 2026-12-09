@@ -1,0 +1,70 @@
+; A TLS 1.3 server for tests/drivers/tls_server_language.neo:
+;   tls_server CHAIN.pem KEY.pem MODE ALPN COUNT MILLISECONDS
+; It listens on 127.0.0.1, prints "port N", serves COUNT connections one after
+; another (each with its own deadline) and prints what happened to each:
+; "accepted suite=S alpn=A sni=N", "received TEXT" for every read, "closed" or
+; "read rejected: ...", or "rejected alert=A code=C: message". MODE echo
+; answers every read with "echo " and what it read until the client closes;
+; MODE http reads a request head and answers it once; MODE mirror writes back
+; every byte it reads and prints only the total ("mirrored N"). ALPN is a
+; comma-separated preference list, or "-" for none.
+import "std:tls"
+import "std:io"
+import "std:debug"
+
+fn words() -> Arr Arr u8 _ _ = arr(i in 0..0) ""
+type Split = { at:i64,parts:Arr Arr u8 _ _ }
+fn split(text:Arr u8 n) -> Arr Arr u8 _ _
+  = if str_equal(text,"-") then words() else
+    let state=loop(i=0,state=Split { at=0,parts=words() }) while i<=n
+      next(i+1,if i==n || str_byte(text,i)==44 then Split { at=i+1,parts=push(state.parts,str_slice(text,state.at,i)) } else state) yield state in state.parts
+
+effect(fs,net,time) fn echo(socket:Socket,session:TlsSession,deadline:i64) -> unit
+  = let last=loop(chunk=tls_read(socket,session,deadline),turns=0) while chunk.ok && len(chunk.value)>0 && turns<64
+      next(let shown=print_out(concat("received ",chunk.value,if str_byte(chunk.value,len(chunk.value)-1)==10 then "" else "\n")) in
+        let sent=tls_write(socket,session,concat("echo ",chunk.value),deadline) in
+        if sent.ok then tls_read(socket,session,deadline) else bytes_error(sent.error.code,sent.error.message,0),turns+1) yield chunk in
+    let shown=print_out(if last.ok then "closed\n" else concat("read rejected: ",last.error.message,"\n")) in
+    let closed=tls_close(socket,session,deadline) in noop()
+effect(fs,net,time) fn http(socket:Socket,session:TlsSession,deadline:i64) -> unit
+  = let head=loop(chunk=tls_read(socket,session,deadline),out="") while chunk.ok && len(chunk.value)>0 && !str_find(concat(out,chunk.value),"\r\n\r\n").present && len(out)<16384
+      next(tls_read(socket,session,deadline),concat(out,chunk.value)) yield if chunk.ok then concat(out,chunk.value) else "" in
+    let line=str_find(head,"\r\n") in
+    let shown=print_out(concat("received ",if line.present then str_slice(head,0,line.value) else "nothing","\n")) in
+    let body=concat("hello from Neo over ",tls_alpn(session),"\n") in
+    let sent=tls_write(socket,session,concat("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ",int_text(len(body)),"\r\nConnection: close\r\n\r\n",body),deadline) in
+    let closed=tls_close(socket,session,deadline) in
+    ; Wait for the client's close so that ours is not turned into a reset.
+    let rest=tls_read(socket,session,deadline) in
+    let noted=print_out(if sent.ok then "closed\n" else concat("write rejected: ",sent.error.message,"\n")) in noop()
+effect(fs,net,time) fn mirror(socket:Socket,session:TlsSession,deadline:i64) -> unit
+  = let total=loop(chunk=tls_read(socket,session,deadline),count=0) while chunk.ok && len(chunk.value)>0
+      next(let sent=tls_write(socket,session,chunk.value,deadline) in
+        if sent.ok then tls_read(socket,session,deadline) else bytes_error(sent.error.code,sent.error.message,0),count+len(chunk.value)) yield count in
+    let shown=print_out(concat("mirrored ",int_text(total),"\n")) in let closed=tls_close(socket,session,deadline) in noop()
+effect(fs,net,time,process) fn serve_one(listener:Listener,cancellation:Cancellation,config:TlsServerConfig,mode:Arr u8 m,milliseconds:i64) -> unit
+  = let waiting=deadline_after(60000) in using socket=listener_accept(listener,waiting.value,cancellation) in
+    let accepted=socket_status(socket) in if !accepted.ok then let failed=print_out("accept failed\n") in noop() else
+    let deadline=deadline_after(milliseconds) in
+    using session=tls_accept(socket,config,deadline.value) in let status=tls_status(session) in
+    if !status.ok then
+      let shown=print_out(concat("rejected alert=",int_text(status.error.position)," code=",int_text(status.error.code),": ",status.error.message,"\n")) in
+      ; The alert is followed by an orderly end: stop writing, then read what
+      ; the client still sends (briefly), so that closing does not reset the
+      ; connection before the alert has been read.
+      let ended=socket_close_write(socket) in let brief=deadline_after(200) in
+      let drained=loop(chunk=socket_read(socket,brief.value),turns=0) while chunk.ok && len(chunk.value)>0 && turns<64 next(socket_read(socket,brief.value),turns+1) yield turns in noop() else
+    let shown=print_out(concat("accepted suite=",int_text(tls_suite(session))," alpn=",tls_alpn(session)," sni=",tls_server_name(session),"\n")) in
+    if str_equal(mode,"http") then http(socket,session,deadline.value) else
+    if str_equal(mode,"mirror") then mirror(socket,session,deadline.value) else echo(socket,session,deadline.value)
+effect(fs,net,time,process,env) fn main() -> unit
+  = let chain=fs_read(cli_arg(1).value) in let key=fs_read(cli_arg(2).value) in let mode=cli_arg(3) in let alpn=cli_arg(4) in
+    let count=int_parse(cli_arg(5).value) in let milliseconds=int_parse(cli_arg(6).value) in
+    check chain.ok && key.ok && mode.present && alpn.present && count.ok && milliseconds.ok in
+    let config=tls_server_config_pem(chain.value,key.value,split(alpn.value)) in
+    if !config.valid then let shown=print_out(concat("configuration rejected: ",config.error,"\n")) in noop() else
+    let baseline=live_resources() in
+    let served=(using cancellation=new_cancellation() in using listener=tcp_listen("127.0.0.1",0,16) in
+      let port=listener_port(listener) in check port.ok in let shown=print_out(concat("port ",int_text(port.value),"\n")) in
+      loop(i=0) while i<count.value next(let one=serve_one(listener,cancellation,config,mode.value,milliseconds.value) in i+1) yield i) in
+    let live=live_resources() in let done=print_out(if live==baseline then "done\n" else "leaked resources\n") in noop()

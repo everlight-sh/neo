@@ -48,6 +48,8 @@ fn n_t_unit() -> i64 = 47
 fn n_t_rec() -> i64 = 48     ; a name, b type arguments
 fn n_t_ref() -> i64 = 49     ; a resource type
 fn n_t_fn() -> i64 = 50      ; a parameter types, b result type, c capabilities or -1
+fn n_t_u32() -> i64 = 52
+fn n_t_u64() -> i64 = 53
 fn n_t_arr() -> i64 = 51     ; a element type, b size, c 0 when b names a size variable, 1 when it is an expression
 
 ; Parts of nodes and declarations.
@@ -71,10 +73,13 @@ fn fl_variadic() -> i64 = 8
 fn fl_cold() -> i64 = 16
 fn fl_inline() -> i64 = 32
 fn fl_visible() -> i64 = 64
+fn fl_method() -> i64 = 128    ; an interface method: its body is the interface's name
+fn fl_impl() -> i64 = 256      ; a function of an `impl` block
 ; n_type flags.
 fn fl_sealed() -> i64 = 1
 fn fl_type_visible() -> i64 = 2
 fn fl_enum_storage() -> i64 = 4
+fn fl_interface() -> i64 = 8   ; an interface: h lists its methods
 
 fn ast_none() -> Node = Node { kind=0, a=-1, b=-1, c=-1, d=-1, e=-1, f=-1, g=-1, h=-1, line=0, col=0 }
 fn ast_node_at(borrow nodes:Arr i64 _, id:i64) -> Node

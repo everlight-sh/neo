@@ -31,9 +31,9 @@ fn tc_unsupported(at:i64, borrow message:Arr u8 _) -> TcResult = tc_problem(-1,a
 fn tc_proof(allow_unproven:bool, at:i64, status:i64, borrow obligation:Arr u8 _, good:TcResult) -> TcResult
   = if status==1 || allow_unproven then good else if status==0 then tc_problem(-2,at,obligation)
     else tc_unsupported(at,concat(obligation," proof exceeds the current checker"))
-fn tc_scalar(ty:i64) -> bool = ty>=n_t_i64() && ty<=n_t_unit()
+fn tc_scalar(ty:i64) -> bool = (ty>=n_t_i64() && ty<=n_t_unit()) || ty==n_t_u32() || ty==n_t_u64()
 fn tc_numeric(ty:i64) -> bool = ty==n_t_i64() || ty==n_t_f64()
-fn tc_small_int(ty:i64) -> bool = ty==n_t_u8() || ty==n_t_u16() || ty==n_t_i32()
+fn tc_small_int(ty:i64) -> bool = ty==n_t_u8() || ty==n_t_u16() || ty==n_t_u32() || ty==n_t_i32()
 fn tc_abi_scalar(ty:i64) -> bool = tc_numeric(ty) || ty==n_t_i32() || ty==n_t_ptr()
 fn tc_abi_boundary(f:Node) -> bool = bit_and(f.f,fl_external()+fl_exported())!=0
 fn tc_integer(term:Arr i64 _) -> TcValue = tc_value(n_t_i64()) with { term=term }
@@ -126,7 +126,9 @@ fn tc_same_term(borrow a:Arr i64 _, borrow b:Arr i64 _) -> bool
 fn tc_binary(borrow env:TcEnv, at:i64, op:i64, borrow a:TcValue, borrow b:TcValue) -> TcResult
   = let left=a.ty in let right=b.ty in let same=tc_shape_equal(a,b) in
     if op>=24 && op<=28 then
-      if !same || !tc_numeric(left) || (op==28 && left!=n_t_i64()) then
+      ; u64 arithmetic is checked when it runs: overflow and a zero divisor trap.
+      if same && left==n_t_u64() then tc_type(left)
+      else if !same || !tc_numeric(left) || (op==28 && left!=n_t_i64()) then
         tc_error(at,concat("operator ",lx_sym_text(op)," on ",tc_show(a)," and ",tc_show(b)))
       else if left==n_t_f64() then tc_type(left)
       else if op<=26 then
@@ -141,7 +143,7 @@ fn tc_binary(borrow env:TcEnv, at:i64, op:i64, borrow a:TcValue, borrow b:TcValu
         let result=tc_symbol(at,0) in
         tc_proof(env.allow_unproven,at,proof,"division",tc_success(tc_integer(result) with { known=tl_division(env.facts,a.term,b.term,result,op==27) }))
     else if op==8 || op==9 || op==22 || op==23 then
-      if same && (tc_numeric(left) || tc_small_int(left)) then
+      if same && (tc_numeric(left) || tc_small_int(left) || left==n_t_u64()) then
         tc_success(if left==n_t_i64() then tc_condition(a.term,b.term,op) else tc_value(n_t_bool()))
       else tc_error(at,concat("comparison ",lx_sym_text(op)," on ",tc_show(a)," and ",tc_show(b)))
     else if op==6 || op==7 then
@@ -161,8 +163,8 @@ fn tc_unary(at:i64, op:i64, borrow value:TcValue) -> TcResult
     else tc_error(at,concat("unary ",lx_sym_text(op)," on ",tc_show(value)))
 
 fn tc_cast(at:i64, borrow from:TcValue, to:i64) -> TcResult
-  = if from.ty==n_t_i64() && (to==n_t_f64() || tc_small_int(to)) then tc_type(to)
-    else if to==n_t_i64() && (from.ty==n_t_f64() || tc_small_int(from.ty)) then tc_success(tc_integer(tc_symbol(at,0)))
+  = if from.ty==n_t_i64() && (to==n_t_f64() || tc_small_int(to) || to==n_t_u64()) then tc_type(to)
+    else if to==n_t_i64() && (from.ty==n_t_f64() || tc_small_int(from.ty) || from.ty==n_t_u64()) then tc_success(tc_integer(tc_symbol(at,0)))
     else tc_error(at,concat("cannot cast ",tc_show(from)," to ",dp_scalar(to)))
 
 ; Module loading rewrites direct calls to the declaration's canonical name

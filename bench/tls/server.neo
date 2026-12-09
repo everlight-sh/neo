@@ -1,0 +1,36 @@
+; TLS 1.3 server for bench/tls: server CHAIN.pem KEY.pem PORT. One connection
+; at a time on 127.0.0.1. After the handshake the client either closes (a
+; handshake-only round) or sends 16 bytes, two little-endian counts: the
+; server reads that many bytes, then writes that many in 16 KiB records, then
+; closes. server.go is the same program on Go's crypto/tls.
+import "std:tls"
+import "std:io"
+
+effect(net,time) fn take(socket:Socket,session:TlsSession,raw:ptr,count:i64,deadline:i64) -> bool
+  = loop(left=count,ok=true) while ok && left>0
+      next(let read=tls_read_into(socket,session,raw,16640,deadline) in if read.ok && read.value>0 then left-read.value else 0,
+        let last=tls_status(session) in last.ok) yield ok && left==0
+effect(net,time) fn give(socket:Socket,session:TlsSession,block:Arr u8 n,count:i64,deadline:i64) -> bool
+  = loop(left=count,ok=true) while ok && left>0
+      next(left-(if left<n then left else n),let sent=tls_write(socket,session,if left<n then str_slice(block,0,left) else block,deadline) in sent.ok) yield ok
+effect(fs,net,time,process,unsafe) fn one(listener:Listener,cancellation:Cancellation,config:TlsServerConfig,block:Arr u8 n,scratch:Arr u8 m) -> unit
+  = let waiting=deadline_after(2000000000) in using socket=listener_accept(listener,waiting.value,cancellation) in
+    let accepted=socket_status(socket) in if !accepted.ok then noop() else
+    let deadline=deadline_after(600000) in using session=tls_accept(socket,config,deadline.value) in let status=tls_status(session) in
+    if !status.ok then let shown=print_error(concat("handshake: ",status.error.message,"\n")) in noop() else
+    let raw=data(scratch) in let head=tls_read_into(socket,session,raw,16640,deadline.value) in
+    if !head.ok || head.value!=16 then let closed=tls_close(socket,session,deadline.value) in noop() else
+    let up=byte_read_le(scratch,0,8) in let down=byte_read_le(scratch,8,8) in
+    let taken=take(socket,session,raw,up,deadline.value) in
+    let given=taken && give(socket,session,block,down,deadline.value) in
+    let closed=tls_close(socket,session,deadline.value) in let rest=tls_read_into(socket,session,raw,16640,deadline.value) in
+    if given && m>0 then noop() else let shown=print_error("transfer failed\n") in noop()
+effect(fs,net,time,process,env,unsafe) fn main() -> unit
+  = let chain=fs_read(cli_arg(1).value) in let key=fs_read(cli_arg(2).value) in let port=int_parse(cli_arg(3).value) in
+    check chain.ok && key.ok && port.ok in
+    let config=tls_server_config_pem(chain.value,key.value,arr(i in 0..0) "") in
+    if !config.valid then let shown=print_error(concat(config.error,"\n")) in noop() else
+    using cancellation=new_cancellation() in using listener=tcp_listen("127.0.0.1",port.value,64) in
+    let listening=listener_status(listener) in check listening.ok in let shown=print_out("ready\n") in
+    let block=arr(i in 0..16384) u8(i%251) in let scratch=byte_uninit(16640) in
+    let served=loop(i=0) while i>=0 next(let done=one(listener,cancellation,config,block,scratch) in 0) yield i in noop()

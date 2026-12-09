@@ -25,7 +25,7 @@ fn bi_bytes(borrow name:Arr u8 _) -> bool
     tx_equal(name,"byte_write_le") || tx_equal(name,"byte_slice")
 
 fn bi_crypto(borrow name:Arr u8 _) -> bool
-  = str_find(" aes_round_low aes_round_high aes_final_round_low aes_final_round_high carryless_mul_low carryless_mul_high block_xor_low block_xor_high ",
+  = str_find(" aes_gcm_wide aes_round_low aes_round_high aes_final_round_low aes_final_round_high carryless_mul_low carryless_mul_high block_xor_low block_xor_high ",
     concat(" ",name," ")).present
 
 fn bi_signature(borrow name:Arr u8 _) -> BiSignature
@@ -36,7 +36,7 @@ fn bi_signature(borrow name:Arr u8 _) -> BiSignature
     else if tx_equal(name,"byte_swap64") || tx_equal(name,"count_trailing_zeros") then
       bi_fixed(i,push(tx_ints(),i),false,concat(name," requires one i64 argument"))
     else if tx_equal(name,"sqrt") then bi_fixed(f,push(tx_ints(),f),false,"sqrt takes one f64")
-    else if tx_equal(name,"aes_hardware") then bi_fixed(n_t_bool(),tx_ints(),false,"aes_hardware takes no arguments")
+    else if tx_equal(name,"aes_hardware") || tx_equal(name,"aes_wide_hardware") then bi_fixed(n_t_bool(),tx_ints(),false,concat(name," takes no arguments"))
     else if bi_crypto(name) then bi_system(i,if str_starts(name,"carryless") then two else arr(j in 0..4) i,name)
     else if tx_equal(name,"allocation_stats_enabled") then bi_fixed(n_t_bool(),tx_ints(),false,"allocation_stats_enabled takes no arguments")
     else if tx_equal(name,"sort_small_limit") then bi_fixed(n_t_i64(),tx_ints(),false,"sort_small_limit takes no arguments")

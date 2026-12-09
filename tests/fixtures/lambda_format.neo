@@ -1,0 +1,32 @@
+import "std:io"
+import "std:callback"
+import "std:numbers"
+import "std:unsigned"
+
+fn apply(f:Fn(i64)->i64,value:i64) -> i64 = f(value)
+fn twice(f:Fn(i64)->i64,value:i64) -> i64 = f(f(value))
+fn fold(borrow values:Arr i64 n,f:Fn(i64,i64)->i64,start:i64) -> i64 = loop(i=0,total=start) while i<n next(i+1,check i>=0 in f(total,values[i])) yield total
+fn pick(negate:bool) -> Fn(i64)->i64 = if negate then fn(x:i64) -> i64 = 0-x else fn(x:i64) -> i64 = x
+effect fn say(f:Effect<fs>(Arr u8 _)->i64,borrow text:Arr u8 n) -> i64 = f(text)
+type Point = { x:i64,y:i64 }
+effect fn main() -> unit
+  = ; Lambdas: a function written where it is used.
+    check apply(fn(x:i64) -> i64 = x+1,41)==42 && twice(fn(x:i64) -> i64 = x*3,5)==45 in
+    let numbers=arr(i in 0..5) i+1 in
+    check fold(numbers,fn(total:i64,value:i64) -> i64 = total+value*value,0)==55 && fold(numbers,fn(a:i64,b:i64) -> i64 = if b>a then b else a,0)==5 in
+    let double=fn(x:i64) -> i64 = x*2 in check apply(double,21)==42 && apply(pick(true),7)== -7 && apply(pick(false),7)==7 in
+    ; With an explicit capture.
+    let adder=closure::<i64,i64,i64>(fn(capture:i64,value:i64) -> i64 = capture+value,35) in check closure_apply(adder,7)==42 in
+    let printed=say(effect(fs) fn(text:Arr u8 _) -> i64 = let out=print_out(text) in len(text),"lambda with an effect\n") in check printed==22 in
+    ; Format strings.
+    let name="Neo" in let count=3 in let ratio=0.5 in let ready=true in let point=Point { x=4,y=-9 } in
+    check str_equal(f"hello {name}","hello Neo") && str_equal(f"{count} items",concat("3"," items")) && str_equal(f"{name}",name) && str_equal(f"","") && str_equal(f"plain","plain") in
+    check str_equal(f"{count+1} of {count*2}: {ratio} {ready} {!ready}","4 of 6: 0.5 true false") in
+    check str_equal(f"({point.x},{point.y}) {{braces}} {len(name)} {numbers[2]}","(4,-9) {braces} 3 3") in
+    check str_equal(f"{u8(200)} {u32(4000000000)} {u64_max()} {i32(-5)} {apply(double,4)}","200 4000000000 18446744073709551615 -5 8") in
+    check str_equal(f"{if count>2 then \"many\" else \"few\"} {f\"nested {count}\"}","many nested 3") in
+    check str_equal(to_text(42),"42") && str_equal(to_text(false),"false") && str_equal(to_text("as is"),"as is") && str_equal(to_text(1.25),"1.25") in
+    check str_equal(float_show(0.1),"0.1") && str_equal(float_show(100.0),"100") && str_equal(float_show(-2.5),"-2.5") && str_equal(float_show(0.0),"0") && str_equal(float_show(1.0/3.0),"0.3333333333333333") in
+    check str_equal(float_show(1500000.0),"1500000") && str_equal(float_show(0.00001),"0.00001") && str_equal(float_show(0.000001),"1e-6") && str_equal(float_show(1.5e300),"1.5e300") && str_equal(float_show(9.5),"9.5") in
+    check str_equal(float_show(123456789.125),"123456789.125") && str_equal(float_show(1.0e16),"1e16") && str_equal(float_show(0.1+0.2),"0.30000000000000004") && str_equal(float_show(0.0/0.0),"nan") && str_equal(float_show(1.0e300*1.0e300),"inf") in
+    let done=print_out(f"lambda and format OK {count}\n") in noop()

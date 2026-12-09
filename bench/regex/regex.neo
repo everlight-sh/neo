@@ -1,0 +1,39 @@
+import "std:io"
+import "std:regex"
+import "std:time"
+
+; Counts the matches of each pattern in the file given as the first argument
+; and prints "name count milliseconds" per pattern. The second argument is the
+; number of rounds; the time printed is the fastest round.
+
+fn value(borrow values:Arr i64 n,index:i64) -> i64 = if index<0 || index>=n then 0 else check index>=0 && index<n in values[index]
+effect fn timed(borrow name:Arr u8 k,borrow pattern:Arr u8 n,borrow text:Arr u8 m,rounds:i64) -> unit
+  = let re=regex_compile(pattern) in check re.ok in
+    let best=loop(i=0,fastest= -1,count=0) while i<rounds next(i+1,
+      let start=monotonic_ns() in let found=regex_count(re,text) in let end=monotonic_ns() in
+      let took=end.value-start.value in if fastest<0 || took<fastest then took else fastest,
+      regex_count(re,text)) yield fastest in
+    let count=regex_count(re,text) in
+    let shown=print_out(concat(name," ",int_text(count)," ",int_text(best/1000000),".",int_text(best/100000%10),"\n")) in noop()
+type Sum = { at:i64,total:i64 }
+; Sums the four numbers of every ip= field through capture groups.
+effect fn captured(borrow text:Arr u8 m,rounds:i64) -> unit
+  = let re=regex_compile("ip=(\\d+)\\.(\\d+)\\.(\\d+)\\.(\\d+)") in check re.ok in
+    let start=monotonic_ns() in
+    let whole=loop(s=Sum { at=0,total=0 }) while s.at<=m next(
+      let caps=regex_captures(re,text,s.at) in if len(caps)<2 then Sum { at=m+1,total=s.total } else
+      Sum { at=if value(caps,1)>value(caps,0) then value(caps,1) else value(caps,1)+1,
+        total=s.total+int_parse(regex_group(text,caps,1)).value+int_parse(regex_group(text,caps,2)).value+int_parse(regex_group(text,caps,3)).value+int_parse(regex_group(text,caps,4)).value }) yield s.total in
+    let end=monotonic_ns() in let took=end.value-start.value in
+    let shown=print_out(concat("captures ",int_text(whole)," ",int_text(took/1000000),".",int_text(took/100000%10),"\n")) in noop()
+effect fn main() -> unit
+  = let path=cli_arg(1) in let rounds=int_parse(if cli_arg(2).present then cli_arg(2).value else "3") in
+    let file=fs_read(path.value) in check file.ok && rounds.ok in let text=file.value in
+    let a=timed("literal","status=500",text,rounds.value) in
+    let b=timed("date","\\d{4}-\\d{2}-\\d{2}",text,rounds.value) in
+    let c=timed("email","[a-z0-9._]+@[a-z0-9.-]+\\.[a-z]{2,}",text,rounds.value) in
+    let d=timed("alternation","ERROR|WARN|FATAL",text,rounds.value) in
+    let e=timed("nocase","(?i)USER=[a-z]+\\d*",text,rounds.value) in
+    let f=timed("suffix","[a-z]+ing\\b|qu[a-z]+",text,rounds.value) in
+    let g=timed("nomatch","\\d+\\.\\d+\\.\\d+\\.\\d+\\.\\d+",text,rounds.value) in
+    captured(text,rounds.value)

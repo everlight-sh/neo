@@ -1,0 +1,37 @@
+import "std:io"
+import "std:strings"
+; Enums and interfaces: "types MODE N ROUNDS" prints one checksum, the same
+; as types.rs, types.go and bench/zig/types.zig.
+;   mode 0: N shapes of an enum with four alternatives in one array, their
+;           areas summed by a match, ROUNDS times.
+;   mode 1: N discs and N boxes, summed through a function generic over an
+;           interface, ROUNDS times.
+enum Shape { Dot, Circle(f64), Rect(f64,f64), Tri(f64,f64,f64) }
+fn area(s:Shape) -> f64
+  = match s { Dot => 0.0, Circle(r) => r*r*3.0, Rect(w,h) => w*h, Tri(a,b,c) => a+b*2.0+c*4.0 }
+fn shape(i:i64) -> Shape
+  = let k=i%4 in let x=f64(i%10) in
+    if k==0 then Dot() else if k==1 then Circle(x) else if k==2 then Rect(x,2.0) else Tri(x,1.0,0.5)
+
+interface Measured { fn size(item:Self) -> f64 }
+type Disc = { radius:f64 }
+type Box = { width:f64, height:f64 }
+impl Measured for Disc { fn size(d:Disc) -> f64 = d.radius*d.radius*3.0 }
+impl Measured for Box { fn size(b:Box) -> f64 = b.width*b.height }
+fn total<T: Measured>(borrow items:Arr T _) -> f64
+  = loop (i=0, all=0.0) while i<len(items) next (i+1,check i>=0 && i<len(items) in all+size(items[i])) yield all
+
+fn areas(borrow shapes:Arr Shape _) -> f64
+  = loop (i=0, all=0.0) while i<len(shapes) next (i+1,check i>=0 && i<len(shapes) in all+area(shapes[i])) yield all
+fn enums(n:i64{n>=0}, rounds:i64) -> i64
+  = let shapes=arr(i in 0..n) shape(i) in
+    i64(loop (r=0, all=0.0) while r<rounds next (r+1,all+areas(shapes)) yield all)
+fn faces(n:i64{n>=0}, rounds:i64) -> i64
+  = let discs=arr(i in 0..n) Disc { radius=f64(i%10) } in
+    let boxes=arr(i in 0..n) Box { width=f64(i%7), height=2.0 } in
+    i64(loop (r=0, all=0.0) while r<rounds next (r+1,all+total(discs)+total(boxes)) yield all)
+effect fn main() -> unit
+  = let mode=int_parse(cli_arg(1).value) in let n=int_parse(cli_arg(2).value) in let rounds=int_parse(cli_arg(3).value) in
+    check mode.ok && n.ok && rounds.ok && n.value>=0 in
+    let result=if mode.value==0 then enums(n.value,rounds.value) else faces(n.value,rounds.value) in
+    let shown=print_out(concat(int_text(result),"\n")) in noop()

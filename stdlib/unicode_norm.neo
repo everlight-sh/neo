@@ -1,0 +1,260 @@
+import "std:strings"
+import "std:unicode_norm_data"
+; Unicode normalisation (UAX #15) for UTF-8 text: forms NFC (0), NFD (1),
+; NFKC (2) and NFKD (3), with the Unicode 16.0.0 tables of unicode_norm_data.
+; Most text is already normal, so the text is first only read: a code point
+; is trouble when its form flag is set (it changes, or may combine with what
+; precedes it) or when its combining class is below that of the mark before
+; it. Text without trouble is returned as it is, without a copy. Around a
+; trouble, the stretch from the starter before it to the next code point that
+; cannot interact with it is decomposed, put in canonical order and, for NFC
+; and NFKC, composed again; the usual shapes of such a stretch (one code
+; point to decompose, a starter and the marks that compose with it) are
+; written straight to the result.
+
+private fn nf_u24(borrow t:Arr u8 _, at:i64) -> i64
+  = if at>=0 && at+2<len(t) then i64(t[at])+i64(t[at+1])*256+i64(t[at+2])*65536 else 0
+; The properties of a code point: class + flags*256 + (canonical entry+1)*65536.
+private fn nf_props(code:i64) -> i64
+  = let index=unicode_norm_index() in let at=(code/64)*2 in
+    if at<0 || at+1>=len(index) then 0 else
+    let props=unicode_norm_props() in let p=(i64(index[at])+i64(index[at+1])*256)*256+(code%64)*4 in
+    if p<0 || p+3>=len(props) then 0 else i64(props[p])+i64(props[p+1])*256+i64(props[p+2])*65536+i64(props[p+3])*16777216
+private fn nf_class(code:i64) -> i64 = if code<768 then 0 else nf_props(code)%256
+; The first entry of the compatible table whose code point is not below code.
+private fn nf_search(borrow t:Arr u8 _, code:i64) -> i64
+  = loop (lo=0, hi=len(t)/7) while lo<hi
+      next (let mid=(lo+hi)/2 in if nf_u24(t,mid*7)<code then mid+1 else lo,
+            let mid=(lo+hi)/2 in if nf_u24(t,mid*7)<code then hi else mid) yield lo
+; The decomposition of a code point with properties p, as offset*256+count
+; into the points table, or -1.
+private fn nf_entry(code:i64, p:i64, compatible:bool) -> i64
+  = if compatible && bit_and(p,16384)!=0 then
+      (let t=unicode_norm_compatible() in let at=nf_search(t,code)*7 in
+       if at+6<len(t) && nf_u24(t,at)==code then nf_u24(t,at+3)*256+str_byte(t,at+6) else -1)
+    else if p<65536 then -1 else let t=unicode_norm_canonical() in let at=(p/65536-1)*7 in
+      if at>=0 && at+6<len(t) then nf_u24(t,at+3)*256+i64(t[at+6]) else -1
+
+private fn nf_width(first:i64) -> i64 = if first<128 then 1 else if first<224 then 2 else if first<240 then 3 else 4
+; The code point of the valid sequence of width bytes at i.
+private fn nf_code(borrow text:Arr u8 _, i:i64, width:i64) -> i64
+  = let a=str_byte(text,i) in if width==1 then a
+    else if width==2 then (a-192)*64+str_byte(text,i+1)-128
+    else if width==3 then ((a-224)*64+str_byte(text,i+1)-128)*64+str_byte(text,i+2)-128
+    else (((a-240)*64+str_byte(text,i+1)-128)*64+str_byte(text,i+2)-128)*64+str_byte(text,i+3)-128
+private fn nf_emit(move out:Arr u8 _, code:i64) -> Arr u8 _
+  = if code<128 then push(out,u8(code))
+    else if code<2048 then push(push(out,u8(192+code/64)),u8(128+code%64))
+    else if code<65536 then push(push(push(out,u8(224+code/4096)),u8(128+(code/64)%64)),u8(128+code%64))
+    else push(push(push(push(out,u8(240+(code/262144)%8)),u8(128+(code/4096)%64)),u8(128+(code/64)%64)),u8(128+code%64))
+private fn nf_at(borrow a:Arr i64 _, i:i64) -> i64 = if i>=0 && i<len(a) then a[i] else 0
+private fn nf_put(move a:Arr i64 _, i:i64, value:i64) -> Arr i64 _ = if i>=0 && i<len(a) then set(a,i,value) else a
+
+; The full decomposition of one code point. Hangul syllables are computed.
+private fn nf_expand(move out:Arr i64 _, code:i64, compatible:bool) -> Arr i64 _
+  = if code>=44032 && code<=55203 then
+      let s=code-44032 in let t=s%28 in
+      let out=push(push(out,4352+s/588),4449+(s%588)/28) in if t==0 then out else push(out,4519+t)
+    else let entry=if code<160 then -1 else nf_entry(code,nf_props(code),compatible) in
+    if entry<0 then push(out,code) else
+    let points=unicode_norm_points() in let from=entry/256 in let count=entry%256 in
+    loop (k=0, out=out) while k<count next (k+1,push(out,nf_u24(points,(from+k)*3))) yield out
+; The same, written as UTF-8.
+private fn nf_emit_whole(move out:Arr u8 _, code:i64, compatible:bool) -> Arr u8 _
+  = if code>=44032 && code<=55203 then
+      let s=code-44032 in let t=s%28 in
+      let out=nf_emit(nf_emit(out,4352+s/588),4449+(s%588)/28) in if t==0 then out else nf_emit(out,4519+t)
+    else let entry=nf_entry(code,nf_props(code),compatible) in
+    if entry<0 then nf_emit(out,code) else
+    let points=unicode_norm_points() in let from=entry/256 in let count=entry%256 in
+    loop (k=0, out=out) while k<count next (k+1,nf_emit(out,nf_u24(points,(from+k)*3))) yield out
+; Canonical order: within a run of marks, by class, keeping the order of equals.
+private fn nf_sink(move points:Arr i64 _, i:i64, code:i64, class:i64) -> Arr i64 _
+  = let to=loop (j=i) while j>0 && nf_class(nf_at(points,j-1))>class next (j-1) yield j in
+    if to==i then points else
+    let moved=loop (j=i, p=points) while j>to next (j-1,nf_put(p,j,nf_at(p,j-1))) yield p in nf_put(moved,to,code)
+private fn nf_order(move points:Arr i64 _) -> Arr i64 _
+  = loop (i=1, points=points) while i<len(points)
+      next (i+1,let code=nf_at(points,i) in let class=nf_class(code) in
+        if class==0 then points else nf_sink(points,i,code,class)) yield points
+; The primary composite of a pair, or -1. Hangul syllables are computed.
+private fn nf_pair(first:i64, second:i64) -> i64
+  = if first>=4352 && first<4371 && second>=4449 && second<4470 then 44032+((first-4352)*21+(second-4449))*28
+    else if first>=44032 && first<=55203 && (first-44032)%28==0 && second>4519 && second<4547 then first+second-4519
+    else if second<768 || first<0 || first>1114111 || second>1114111 then -1 else let t=unicode_norm_pairs() in
+    let slot=loop (slot=bit_and(first*31+second*1153+first/32*7,4095)) while
+        nf_u24(t,slot*9)!=16777215 && !(nf_u24(t,slot*9)==first && nf_u24(t,slot*9+3)==second)
+      next (bit_and(slot+1,4095)) yield slot in
+    if nf_u24(t,slot*9)==first then nf_u24(t,slot*9+6) else -1
+; starter: where the last starter is in out; last: the class of the mark
+; after it, -1 when nothing follows it yet. A mark combines with the starter
+; unless a mark of its class or above stands between them.
+type NfCompose = { out:Arr i64 _, starter:i64, last:i64 }
+private fn nf_compose_one(move s:NfCompose, code:i64) -> NfCompose
+  = let class=nf_class(code) in
+    let made=if s.starter>=0 && s.last<class then nf_pair(nf_at(s.out,s.starter),code) else -1 in
+    if made>=0 then s with { out=nf_put(s.out,s.starter,made) }
+    else if class==0 then let at=len(s.out) in NfCompose { out=push(s.out,code), starter=at, last= -1 }
+    else s with { out=push(s.out,code), last=class }
+private fn nf_compose(borrow points:Arr i64 _) -> Arr i64 _
+  = let done=loop (i=0, s=NfCompose { out=arr(k in 0..0) 0, starter= -1, last= -1 }) while i<len(points)
+      next (i+1,nf_compose_one(s,nf_at(points,i))) yield s in done.out
+; text[from..to] in the form, appended to out: the general way.
+private fn nf_rebuild(move out:Arr u8 _, borrow text:Arr u8 _, from:i64, to:i64, form:i64) -> Arr u8 _
+  = let points=loop (i=from, points=arr(k in 0..0) 0) while i<to
+      next (i+nf_width(str_byte(text,i)),nf_expand(points,nf_code(text,i,nf_width(str_byte(text,i))),form>=2)) yield points in
+    let ordered=nf_order(points) in
+    let final=if form==0 || form==2 then nf_compose(ordered) else ordered in
+    loop (k=0, out=out) while k<len(final) next (k+1,nf_emit(out,nf_at(final,k))) yield out
+; A starter and what composes with it, one after the other, with nothing to
+; decompose or reorder. state: the composite so far *256 + the class of the
+; last code point taken; -1 when the stretch is not of this shape.
+private fn nf_fold_one(borrow text:Arr u8 _, i:i64, state:i64, form:i64) -> i64
+  = let code=nf_code(text,i,nf_width(str_byte(text,i))) in let p=nf_props(code) in
+    if p>=65536 || (code>=44032 && code<=55203) || (form==2 && bit_and(p,16384)!=0) || p%256<state%256 then -1 else
+    let made=nf_pair(state/256,code) in if made<0 then -1 else made*256+p%256
+private fn nf_fold(borrow text:Arr u8 _, from:i64, to:i64, form:i64) -> i64
+  = let width=nf_width(str_byte(text,from)) in let code=nf_code(text,from,width) in let p=nf_props(code) in
+    if p%256!=0 || (p>=65536 && !(code>=44032 && code<=55203)) || (form==2 && bit_and(p,16384)!=0) then -1 else
+    let state=loop (i=from+width, state=code*256) while i<to && state>=0
+      next (i+nf_width(str_byte(text,i)),nf_fold_one(text,i,state,form)) yield state in
+    if state<0 then -1 else state/256
+; text[from..to], whose first trouble is at, in the form, appended to out.
+private fn nf_segment(move out:Arr u8 _, borrow text:Arr u8 _, from:i64, at:i64, to:i64, form:i64) -> Arr u8 _
+  = if form==1 || form==3 then
+      (let width=nf_width(str_byte(text,at)) in
+       if from==at && to==at+width then nf_emit_whole(out,nf_code(text,at,width),form==3)
+       else nf_rebuild(out,text,from,to,form))
+    else let made=nf_fold(text,from,to,form) in
+      if made>=0 then nf_emit(out,made) else nf_rebuild(out,text,from,to,form)
+
+; The flag of a form in the properties, and the flag of a starter whose
+; decomposition in the form begins with a mark.
+private fn nf_flag(form:i64) -> i64 = if form==0 then 256 else if form==1 then 512 else if form==2 then 1024 else 2048
+private fn nf_led(form:i64) -> i64 = if form==1 then 4096 else 8192
+private fn nf_invalid() -> i64 = -1125899906842624
+private fn nf_byte(borrow text:Arr u8 _, i:i64) -> i64 = if i>=0 && i<len(text) then i64(text[i]) else 0
+; The four bytes from i as one number, the first lowest; 0 past the end.
+private fn nf_word(borrow text:Arr u8 _, i:i64) -> i64
+  = if i>=0 && i+4<=len(text) then bytes_le32(text,i)
+    else nf_byte(text,i)+nf_byte(text,i+1)*256+nf_byte(text,i+2)*65536+nf_byte(text,i+3)*16777216
+; The end of the ASCII from i.
+private fn nf_plain(borrow text:Arr u8 _, i:i64{i>=0}) -> i64
+  = let j=loop (j=i) while j+8<=len(text) && bit_and(bytes_le64(text,j),-9187201950435737472)==0 next (j+8) yield j in
+    loop (j=j) while j<len(text) && nf_byte(text,j)<128 next (j+1) yield j
+; The code point of the UTF-8 sequence at i, *8 + its width; -1 when it is not valid.
+private fn nf_decode(borrow text:Arr u8 _, i:i64) -> i64
+  = let w=nf_word(text,i) in let first=w%256 in
+    if first<128 then first*8+1
+    else if first<194 then -1
+    else if first<224 then (if bit_and(w,49152)!=32768 then -1 else ((first-192)*64+(w/256)%256-128)*8+2)
+    else if first<240 then
+      (if bit_and(w,12632064)!=8421376 then -1 else
+       let code=((first-224)*64+(w/256)%256-128)*64+(w/65536)%256-128 in
+       if code<2048 || (code>=55296 && code<=57343) then -1 else code*8+3)
+    else if first>244 || bit_and(w,3233857536)!=2155905024 then -1
+    else let code=(((first-240)*64+(w/256)%256-128)*64+(w/65536)%256-128)*64+(w/16777216)%256-128 in
+      if code<65536 || code>1114111 then -1 else code*8+4
+; Whether a CJK ideograph or, for NFC and NFKC, a Hangul syllable is at i:
+; they neither change nor combine with what precedes them. The last one of a
+; text is left to the general way.
+private fn nf_wide(borrow text:Arr u8 _, i:i64, form:i64) -> bool
+  = if i<0 || i+4>len(text) then false else let w=bytes_le32(text,i) in let first=w%256 in
+    if first<227 || first>237 || bit_and(w,12632064)!=8421376 then false else
+    let code=((first-224)*64+(w/256)%256-128)*64+(w/65536)%256-128 in
+    (code>=13312 && code<40960) || (code>=44032 && code<=55203 && (form==0 || form==2))
+; One step of the search for trouble from i, where the mark before has class
+; last: (the next place)*256 + its class; -(i+1) when the trouble is at i;
+; nf_invalid()-i when the bytes at i are not UTF-8.
+private fn nf_look(borrow text:Arr u8 _, i:i64{i>=0}, last:i64, form:i64) -> i64
+  = if nf_byte(text,i)<128 then nf_plain(text,i+1)*256 else
+    let wide=loop (j=i) while nf_wide(text,j,form) next (j+3) yield j in if wide>i then wide*256 else
+    let found=nf_decode(text,i) in if found<0 then nf_invalid()-i else
+    let code=found/8 in let width=found%8 in
+    if code<192 && form<2 then (i+width)*256
+    else if code<768 && form==0 then (i+width)*256
+    else if code>=13312 && code<40960 then (i+width)*256
+    else if code>=44032 && code<=55203 && (form==0 || form==2) then (i+width)*256 else
+    let p=nf_props(code) in let class=p%256 in
+    if bit_and(p,nf_flag(form))!=0 || (class!=0 && class<last) then -(i+1) else (i+width)*256+class
+; Where the first trouble at or after i is; n when there is none; -(j+1)
+; when the bytes at j are not UTF-8.
+private fn nf_trouble(borrow text:Arr u8 _, i:i64{i>=0}, n:i64, form:i64) -> i64
+  = let state=loop (state=i*256) while state>=0 && state/256<n
+      next (check state>=0 in nf_look(text,state/256,state%256,form)) yield state in
+    if state>=0 then n else if state<=nf_invalid() then state-nf_invalid()-1 else -(state+1)
+private fn nf_starts(borrow text:Arr u8 _, i:i64) -> bool = let b=str_byte(text,i) in b<128 || b>=192
+; The start of the code point before i, not below low.
+private fn nf_before(borrow text:Arr u8 _, i:i64, low:i64) -> i64
+  = if i<=low then low else loop (k=i-1) while k>low && !nf_starts(text,k) next (k-1) yield k
+private fn nf_class_at(borrow text:Arr u8 _, i:i64) -> i64
+  = let first=str_byte(text,i) in if first<128 then 0 else nf_class(nf_code(text,i,nf_width(first)))
+; Where the stretch around the trouble at begins: at the trouble when it is
+; a starter that decomposes into a starter first, else at the starter before it.
+private fn nf_from(borrow text:Arr u8 _, low:i64, at:i64, form:i64) -> i64
+  = let p=nf_props(nf_code(text,at,nf_width(str_byte(text,at)))) in
+    if (form==1 || form==3) && p%256==0 && bit_and(p,nf_led(form))==0 then at else
+    loop (j=nf_before(text,at,low)) while j>low && nf_class_at(text,j)!=0 next (nf_before(text,j,low)) yield j
+; One step of the search from i for a code point that nothing before it can
+; interact with: the next place; -(i+1) when it is at i; nf_invalid() when
+; the bytes at i are not UTF-8.
+private fn nf_end_step(borrow text:Arr u8 _, i:i64, form:i64) -> i64
+  = if nf_byte(text,i)<128 then -(i+1) else
+    let found=nf_decode(text,i) in if found<0 then nf_invalid() else
+    let p=nf_props(found/8) in
+    if p%256==0 && bit_and(p,if form==1 || form==3 then nf_led(form) else nf_flag(form))==0 then -(i+1) else i+found%8
+; Where such a code point is, n for none; -1 when bytes before it are not UTF-8.
+private fn nf_end(borrow text:Arr u8 _, i:i64, n:i64, form:i64) -> i64
+  = let state=loop (state=i) while state>=0 && state<n next (nf_end_step(text,state,form)) yield state in
+    if state>=0 then (if state>n then -1 else n) else if state<=nf_invalid() then -1 else -(state+1)
+; The Hangul syllable at i, or -1.
+private fn nf_syllable(borrow text:Arr u8 _, i:i64) -> i64
+  = let w=nf_word(text,i) in let first=w%256 in
+    if first<234 || first>237 || bit_and(w,12632064)!=8421376 then -1 else
+    let code=((first-224)*64+(w/256)%256-128)*64+(w/65536)%256-128 in
+    if code>=44032 && code<=55203 then code else -1
+
+; The jamo of the Hangul syllable 0xAC00+s as UTF-8: U+1100+l, U+1161+v and,
+; when t is not 0, U+11A7+t.
+private fn nf_emit_jamo(move out:Arr u8 _, s:i64) -> Arr u8 _
+  = let t=s%28 in let v=(s%588)/28 in
+    let out=push(push(push(push(push(push(out,u8(225)),u8(132)),u8(128+(s/588)%19)),u8(225)),u8(133)),u8(161+v%21)) in
+    if t==0 then out else if t<25 then push(push(push(out,u8(225)),u8(134)),u8(167+t))
+    else push(push(push(out,u8(225)),u8(135)),u8(103+t))
+; text[from..to] appended to out.
+private fn nf_keep(move out:Arr u8 _, borrow text:Arr u8 _, from:i64, to:i64) -> Arr u8 _
+  = if to-from>24 then concat(out,str_slice(text,from,to))
+    else loop (i=from, out=out) while i<to next (i+1,push(out,u8(nf_byte(text,i)))) yield out
+; copied: how much of the text is in out; at: where the next trouble is, n
+; for none, negative when the text is not UTF-8.
+type NfScan = { out:Arr u8 _, copied:i64, at:i64 }
+; Decomposed Hangul syllables hold no marks, so a run of them needs no order.
+private fn nf_syllables(move s:NfScan, borrow text:Arr u8 _) -> NfScan
+  = let from=s.copied in
+    let to=loop (j=from) while nf_syllable(text,j)>=0 next (j+3) yield j in
+    if to==from then s else
+    NfScan { out=loop (j=from, out=s.out) while j<to next (j+3,nf_emit_jamo(out,nf_syllable(text,j)-44032)) yield out,
+      copied=to, at=to }
+private fn nf_step(move s:NfScan, borrow text:Arr u8 _, n:i64, form:i64) -> NfScan
+  = let at=s.at in let from=nf_from(text,s.copied,at,form) in
+    let to=nf_end(text,at+nf_width(str_byte(text,at)),n,form) in
+    if to<0 then s with { at= -1-at } else
+    let kept=nf_keep(s.out,text,s.copied,from) in
+    let done=NfScan { out=nf_segment(kept,text,from,at,to,form), copied=to, at=to } in
+    let done=if form==1 || form==3 then nf_syllables(done,text) else done in
+    check done.copied>=0 in done with { at=nf_trouble(text,done.copied,n,form) }
+
+; The text in the form (0 NFC, 1 NFD, 2 NFKC, 3 NFKD). Invalid UTF-8 is an error.
+fn unicode_normalize(text:Arr u8 n, form:i64) -> BytesResult
+  = if form<0 || form>3 then bytes_error(22,"unknown normalisation form",0) else
+    let first=nf_trouble(text,0,n,form) in
+    if first>=n then bytes_ok(text) else
+    let s=loop (s=NfScan { out="", copied=0, at=first }) while s.at>=0 && s.at<n next (nf_step(s,text,n,form)) yield s in
+    if s.at<0 then bytes_error(22,"invalid UTF-8 text",-1-s.at) else bytes_ok(concat(s.out,str_slice(text,s.copied,n)))
+fn unicode_nfc(text:Arr u8 n) -> BytesResult = unicode_normalize(text,0)
+fn unicode_nfd(text:Arr u8 n) -> BytesResult = unicode_normalize(text,1)
+fn unicode_nfkc(text:Arr u8 n) -> BytesResult = unicode_normalize(text,2)
+fn unicode_nfkd(text:Arr u8 n) -> BytesResult = unicode_normalize(text,3)
+; Whether the text is valid UTF-8 already in the form.
+fn unicode_normalized(text:Arr u8 n, form:i64) -> bool
+  = let made=unicode_normalize(text,form) in made.ok && str_equal(made.value,text)

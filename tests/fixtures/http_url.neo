@@ -1,0 +1,24 @@
+import "std:io"
+import "std:http_fetch"
+
+; URL parsing, printing and reference resolution.
+
+fn parses(borrow text:Arr u8 n,borrow want:Arr u8 m) -> bool = let url=http_url_parse(text) in url.ok && str_equal(http_url_text(url),want)
+fn fails(borrow text:Arr u8 n) -> bool = !http_url_parse(text).ok
+fn resolves(borrow base:Arr u8 n,borrow reference:Arr u8 m,borrow want:Arr u8 k) -> bool
+  = let url=http_url_resolve(http_url_parse(base),reference) in url.ok && str_equal(http_url_text(url),want)
+
+effect fn main() -> unit
+  = check parses("http://example.org","http://example.org/") && parses("HTTPS://Example.ORG:443/a?b=c#frag","https://example.org/a?b=c") in
+    check parses("http://example.org:8080/a/./b/../c/","http://example.org:8080/a/c/") && parses("http://user:pw@example.org/x y","http://example.org/x%20y") in
+    check parses("http://example.org?q=1","http://example.org/?q=1") && parses("https://192.0.2.7:8443/","https://192.0.2.7:8443/") in
+    check parses("http://[::1]:8080/a","http://[::1]:8080/a") && parses("https://[2001:DB8::7]/","https://[2001:db8::7]/") && parses("http://[::1]","http://[::1]/") in
+    let six=http_url_parse("http://[2001:db8::7]:81/p") in check six.ok && str_equal(six.host,"2001:db8::7") && six.port==81 && !six.secure in
+    check fails("ftp://example.org/") && fails("http://") && fails("http://example.org:0/") && fails("http://example.org:99999/") && fails("http://[::1/") in
+    check fails("http://[::1]x/") && fails("http://[nope]/") && fails("http://exa mple.org/") && fails("example.org") && fails("http://-bad.example/") in
+    check resolves("http://a.test/b/c/d?q","g","http://a.test/b/c/g") && resolves("http://a.test/b/c/d?q","../g","http://a.test/b/g") in
+    check resolves("http://a.test/b/c/d?q","/g?x","http://a.test/g?x") && resolves("http://a.test/b/c/d?q","?y","http://a.test/b/c/d?y") in
+    check resolves("http://a.test/b/c/d?q","","http://a.test/b/c/d?q") && resolves("https://a.test/b","//b.test/z","https://b.test/z") in
+    check resolves("http://a.test/b","https://[::1]:9/z#f","https://[::1]:9/z") && resolves("http://a.test/b/c","../../../g","http://a.test/g") in
+    check str_equal(http_authority("::1",80),"[::1]:80") && str_equal(http_authority("example.org",8080),"example.org:8080") && str_equal(http_bare_host("[::1]"),"::1") in
+    let done=print_out("http url OK\n") in noop()

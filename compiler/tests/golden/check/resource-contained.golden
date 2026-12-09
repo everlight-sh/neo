@@ -1,9 +1,9 @@
 check resource-contained.neo
 reference-exit 1
 reference-ok false
-reference-error type <dir>/resource-contained.neo 6:1 resources cannot be stored in value records, enums or arrays
+reference-error type <dir>/resource-contained.neo 6:1 resources cannot be stored in value records or arrays; only an enum alternative may hold one directly
 exit 1
-stdout (error <dir>/resource-contained.neo 6:1 resources cannot be stored in value records, enums or arrays)\n
+stdout (error <dir>/resource-contained.neo 6:1 resources cannot be stored in value records or arrays; only an enum alternative may hold one directly)\n
 === resource-contained.neo
 resource type Owner = {value:i64} drop dispose
 fn make() -> Owner = Owner {value=42}

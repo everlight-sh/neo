@@ -30,7 +30,7 @@ fn ls_word_start(borrow text:Arr u8 _, offset:i64) -> i64
   = let start=loop (i=offset) while i>0 && ls_ident_byte(tx_byte(text,i-1)) next (i-1) yield i in
     loop (i=start) while i<offset && !ls_ident_start(tx_byte(text,i)) next (i+1) yield i
 fn ls_keyword_names(borrow initial:Arr Arr u8 _ _) -> Arr Arr u8 _ _
-  = let words="fn type enum match let in check if then else loop while next yield effect move import private pub i64 f64 u8 u16 i32 bool Arr" in
+  = let words="fn type enum match let in check if then else loop while next yield effect move import private pub i64 f64 u8 u16 u32 u64 i32 bool Arr" in
     loop (i=0, names=initial) while i<len(words)
       next (md_word_end(words,i)+1,tx_insert_word(names,pt_slice(words,i,md_word_end(words,i)))) yield names
 fn ls_completion(borrow doc:LsDoc, borrow prefix:Arr u8 _) -> Arr u8 _

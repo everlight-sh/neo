@@ -1,0 +1,25 @@
+import "std:io"
+import "std:unsigned"
+
+type Sample = { value:u32,count:u64 }
+fn total(borrow values:Arr u32 n) -> i64 = loop(i=0,t=0) while i<n next(i+1,check i>=0 in t+i64(values[i])) yield t
+fn greatest(borrow values:Arr u64 n) -> u64 = loop(i=0,best=u64(0)) while i<n next(i+1,check i>=0 in if values[i]>best then values[i] else best) yield best
+fn power(base:u64,times:i64) -> u64 = loop(i=0,value=u64(1)) while i<times next(i+1,value*base) yield value
+effect fn main() -> unit
+  = ; u32: four bytes an element, the low 32 bits, unsigned order.
+    let words=arr(i in 0..4) u32(i*1500000000) in
+    check total(words)==1500000000+3000000000+205032704 in
+    check u32(3000000000)>u32(1) && u32(4294967296+7)==u32(7) && i64(u32(-1))==4294967295 && u32(5)<=u32(5) && u32(0)<u32(4294967295) in
+    check str_equal(u32_text(u32(4000000000)),"4000000000") in
+    ; u64: the whole range, unsigned order, checked arithmetic.
+    let big=u64_max() in
+    check str_equal(u64_text(big),"18446744073709551615") && big>u64(1) && u64_bits(big)== -1 && u64_from_bits(u64_bits(big))==big in
+    let half=big/u64(2) in check i64(half)==9223372036854775807 && str_equal(u64_text(half+u64(1)),"9223372036854775808") in
+    check big%u64(1000)==u64(615) && u64(7)*u64(6)==u64(42) && u64(10)-u64(3)==u64(7) && u64(5)<=u64(5) && u64(5)!=u64(6) && !(big<half) in
+    check power(u64(2),63)==half+u64(1) && str_equal(u64_text(power(u64(10),19)),"10000000000000000000") && str_equal(u64_text(u64(0)),"0") in
+    check u64_bits(half+u64(1))<0 && u64_bits(u64(42))==42 && u64_from_bits(-2)==big-u64(1) in
+    let sample=Sample { value=u32(9),count=big } in check i64(sample.value)==9 && sample.count==big in
+    let list=arr(i in 0..3) u64(i)+half in check greatest(list)==half+u64(2) && greatest(arr(i in 0..0) u64(0))==u64(0) in
+    let parsed=u64_parse("18446744073709551615") in let over=u64_parse("18446744073709551616") in let bad=u64_parse("12a") in let empty=u64_parse("") in
+    check parsed.ok && parsed.value==big && !over.ok && !bad.ok && !empty.ok && u64_parse("0").ok && u64_parse("00042").value==u64(42) in
+    let done=print_out("unsigned OK\n") in noop()

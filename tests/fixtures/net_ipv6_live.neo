@@ -1,0 +1,72 @@
+import "std:io"
+import "std:dns"
+import "std:datagram"
+import "std:async"
+import "std:strings"
+
+; IPv6 over loopback: a TCP listener on ::1, UDP datagrams, and AAAA lookups
+; answered by a responder in this process. Prints "net ipv6 live SKIP" when the
+; system has no IPv6 loopback.
+
+fn word(value:i64) -> Arr u8 _ = arr(i in 0..2) u8(if i==0 then value/256 else value%256)
+; A reply to a one-question query: the question echoed, then one answer of the
+; queried type when the name is known for it. v4.test has only an A record,
+; v6.test only AAAA, both.test has both.
+fn answer(borrow query:Arr u8 n) -> Arr u8 _
+  = if n<17 then "" else
+    let kind=dns_u16(query,n-4) in let name=dns_name(query,12) in
+    let has4=str_equal(name.value,"v4.test") || str_equal(name.value,"both.test") in
+    let has6=str_equal(name.value,"v6.test") || str_equal(name.value,"both.test") in
+    let data=if kind==1 && has4 then "\xcb\x00\x71\x07" else if kind==28 && has6 then "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" else "" in
+    let count=if len(data)>0 then 1 else 0 in
+    concat(str_slice(query,0,2),"\x81\x80\x00\x01",word(count),"\x00\x00\x00\x00",str_slice(query,12,n),
+      if count==0 then "" else concat("\xc0\x0c",word(kind),"\x00\x01\x00\x00\x00\x3c",word(len(data)),data))
+; Answers queries on the UDP socket bound to the port in capture until cancelled.
+private effect(fs,net,env,time,process) fn responder(capture:Arr u8 n)->Arr u8 _
+  = let port=int_parse(capture) in using udp=udp_bind("::1",port.value) in let bound=datagram_status(udp) in if !bound.ok then "bind failed" else
+    loop(served=0) while !async_cancelled() next(
+      let got=datagram_try_receive(udp,512) in
+      if !got.ok then let paused=sleep_ms(1) in served else
+        let sent=datagram_try_send(udp,got.host,got.port,answer(got.bytes)) in served+1) yield int_text(served)
+private effect(fs,net,env,time,process) fn lookups(capture:Arr u8 n)->Arr u8 _
+  = let port=int_parse(capture) in let deadline=deadline_after(3000) in
+    let a=dns_lookup_any_at("v4.test","::1",port.value,deadline.value) in
+    let b=dns_lookup_any_at("v6.test","::1",port.value,deadline.value) in
+    let c=dns_lookup_any_at("both.test","::1",port.value,deadline.value) in
+    let d=dns_lookup6_at("both.test","::1",port.value,deadline.value) in
+    let e=dns_lookup6_at("v4.test","::1",port.value,deadline.value) in
+    let f=dns_lookup_any_at("none.test","::1",port.value,deadline.value) in
+    let g=dns_lookup_any_at("[2001:db8::9]","::1",port.value,deadline.value) in
+    let h=dns_lookup_at("v6.test","::1",port.value,deadline.value) in
+    concat(if a.ok then dns_address(a.value) else "E"," ",if b.ok then dns_address(b.value) else "E"," ",if c.ok then dns_address(c.value) else "E"," ",
+      if d.ok then dns_address(d.value) else "E"," ",if e.ok then "?" else int_text(e.error.code)," ",if f.ok then "?" else int_text(f.error.code)," ",
+      if g.ok then dns_address(g.value) else "E"," ",if h.ok then "?" else int_text(h.error.code))
+effect fn free_port() -> i64
+  = using probe=udp_bind("::1",0) in let status=datagram_status(probe) in if !status.ok then 0-status.error.code else datagram_local_port(probe).value
+
+effect fn main() -> unit
+  = let deadline=deadline_after(5000) in using cancellation=new_cancellation() in
+    using listener=tcp_listen("::1",0,16) in let listening=listener_status(listener) in
+    if !listening.ok then let skipped=print_out(concat("net ipv6 live SKIP (listen error ",int_text(listening.error.code),")\n")) in noop() else
+    let port=listener_port(listener) in check port.ok && port.value>0 in
+    ; TCP both ways over ::1; an IPv4 connection to the same port is refused.
+    using client=tcp_connect("::1",port.value,deadline.value) in let connected=socket_status(client) in check connected.ok in
+    using server=listener_accept(listener,deadline.value,cancellation) in let accepted=socket_status(server) in check accepted.ok in
+    let sent=socket_write(client,"ping over six",deadline.value) in let got=socket_read(server,deadline.value) in
+    check sent.ok && got.ok && str_equal(got.value,"ping over six") in
+    let back=socket_write(server,"pong",deadline.value) in let reply=socket_read(client,deadline.value) in check back.ok && reply.ok && str_equal(reply.value,"pong") in
+    let other=(using four=tcp_connect("127.0.0.1",port.value,deadline.value) in socket_status(four)) in check !other.ok in
+    let named=(using bad=tcp_connect("example.org",80,deadline.value) in socket_status(bad)) in check !named.ok && named.error.code==22 in
+    let bracketed=(using again=tcp_connect("[::1]",port.value,deadline.value) in socket_status(again)) in check bracketed.ok in
+    ; The IPv4 names still accept only IPv4.
+    let strict=(using old=tcp_connect_ipv4("::1",port.value,deadline.value) in socket_status(old)) in check !strict.ok && strict.error.code==22 in
+    ; UDP and DNS.
+    let free=free_port() in check free>0 in
+    using serving=async_bytes(function(responder),int_text(free),deadline.value) in
+    using asking=async_bytes(function(lookups),int_text(free),deadline.value) in
+    let answers=async_bytes_await(asking,deadline.value) in
+    check answers.ok in
+    let shown=if str_equal(answers.value,"203.0.113.7 2001:db8::7 203.0.113.7 2001:db8::7 2 2 2001:db8::9 2") then int_ok(0) else print_error(concat("lookups: ",answers.value,"\n")) in
+    check str_equal(answers.value,"203.0.113.7 2001:db8::7 203.0.113.7 2001:db8::7 2 2 2001:db8::9 2") in
+    let stopped=async_bytes_cancel(serving) in
+    let done=print_out("net ipv6 live OK\n") in noop()

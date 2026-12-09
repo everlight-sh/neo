@@ -375,7 +375,9 @@ effect fn rt_http_setting(name:ptr, fallback:i64, lowest:i64, highest:i64) -> i6
   = let text=rt_getenv(name) in if text==null() then fallback else
     let value=ax_parse_i64(text,name) in if value<lowest then lowest else if value>highest then highest else value
 effect fn rt_http_configure(control:ptr) -> unit
-  = let a=store_i64(control,16384,rt_http_setting(data("NEO_HTTP_CONNECTIONS\0"),1024,1,65536)) in
+  = ; A server may hold as many connections as the system lets this process open.
+    let files=rt_fd_limit(1) in
+    let a=store_i64(control,16384,rt_http_setting(data("NEO_HTTP_CONNECTIONS\0"),1024,1,65536)) in
     let b=store_i64(control,16392,rt_http_setting(data("NEO_HTTP_HEADER_TIMEOUT_MS\0"),10000,0,3600000)) in
     let c=store_i64(control,16400,rt_http_setting(data("NEO_HTTP_BODY_TIMEOUT_MS\0"),30000,0,3600000)) in
     let d=store_i64(control,16408,rt_http_setting(data("NEO_HTTP_IDLE_TIMEOUT_MS\0"),60000,0,86400000)) in

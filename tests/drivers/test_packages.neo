@@ -8,6 +8,7 @@
 ; directories build identical binaries (instead of the Python graph hash).
 import "std:fs"
 import "std:io"
+import "std:process"
 import "../support/driver.neo"
 import "../support/runtime.neo"
 import "../../compiler/src/modules.neo"
@@ -96,6 +97,39 @@ effect fn pk_generated(borrow tools:DvTools, borrow base:Arr u8 _) -> unit
     dv_expect(changed.ok && changed.code!=0 && ru_contains(nt_diagnostic(changed),"source changed"),
       "a generated entry built a changed locked dependency")
 
+; A dependency that is a git repository at a tag: refused until fetched,
+; fetched once, then locked, built, verified and vendored like any other.
+effect fn pk_git_run(borrow git:Arr u8 _, borrow dir:Arr u8 _, borrow args:Arr Arr u8 _ _) -> unit
+  = let head=push(push(push(push(push(push(push(push(push(push(md_words(),"-C"),dir),"-c"),"user.name=neo"),"-c"),"user.email=neo@example.invalid"),"-c"),"commit.gpgsign=false"),"-c"),"init.defaultBranch=main") in
+    let run=nt_process(git,loop (i=0, all=head) while i<len(args) next (i+1,push(all,md_word(args,i))) yield all,dv_environment(md_words()),60000,65536) in
+    dv_expect(run.ok && run.code==0,concat("git ",md_word(args,0)," failed: ",nt_diagnostic(run)))
+effect fn pk_git_case(borrow tools:DvTools, borrow base:Arr u8 _, borrow git:Arr u8 _) -> unit
+  = let tree=pk_tree(base) in let app=pt_join(base,"app") in let remote=pt_join(base,"library") in
+    let a=pk_git_run(git,remote,push(push(md_words(),"init"),"--quiet")) in
+    let b=pk_git_run(git,remote,push(push(md_words(),"add"),".")) in
+    let c=pk_git_run(git,remote,push(push(push(push(md_words(),"commit"),"--quiet"),"-m"),"first")) in
+    let d=pk_git_run(git,remote,push(push(md_words(),"tag"),"v1.2.3")) in
+    let manifest=pt_join(app,"neo.toml") in
+    let e=ru_write(manifest,concat("[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nmath={git=\"file://",remote,"\",tag=\"v1.2.3\",version=\"1.2.3\"}\n")) in
+    let f=pk_refused(tools,"lock",app,"not fetched") in
+    let first=pk_neo(tools,pk_args("pkg","fetch",app)) in
+    let g=dv_expect(first.ok && first.code==0 && ru_contains(first.output,"\"fetched\": 1"),concat("neo pkg fetch failed: ",nt_diagnostic(first))) in
+    let again=pk_neo(tools,pk_args("pkg","fetch",app)) in
+    let h=dv_expect(again.ok && again.code==0 && ru_contains(again.output,"\"fetched\": 0"),concat("a second neo pkg fetch fetched again: ",nt_diagnostic(again))) in
+    let i=dv_expect(pf_kind(pt_join(app,".neo/git/math-v1.2.3/src/lib.neo"),true)==8,"the fetched source is not in .neo/git/math-v1.2.3") in
+    let j=pk_ok(tools,"lock",app) in let k=pk_answer(tools,pt_join(app,"src/main.neo"),pt_join(base,"git.bin"),md_words()) in
+    let l=pk_ok(tools,"verify",app) in let m=pk_ok(tools,"vendor",app) in
+    ; A tag the repository does not have, and addresses or tags that are not ones.
+    let n=ru_write(manifest,concat("[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nmath={git=\"file://",remote,"\",tag=\"v9.9.9\",version=\"1.2.3\"}\n")) in
+    let o=pk_refused(tools,"fetch",app,"cannot fetch math at v9.9.9") in
+    let p=dv_expect(pf_kind(pt_join(app,".neo/git/math-v9.9.9"),true)<0 && pf_kind(pt_join(app,".neo/git/math-v9.9.9.partial"),true)<0,"a failed fetch left a directory behind") in
+    let q=ru_write(manifest,"[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nmath={git=\"--upload-pack=x\",tag=\"v1.2.3\",version=\"1.2.3\"}\n") in
+    let r=pk_refused(tools,"fetch",app,"invalid git address or tag") in
+    let t=ru_write(manifest,concat("[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nmath={git=\"file://",remote,"\",tag=\"../x\",version=\"1.2.3\"}\n")) in
+    let u=pk_refused(tools,"lock",app,"invalid git address or tag") in
+    let v=ru_write(manifest,concat("[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nmath={git=\"file://",remote,"\",tag=\"v1.2.3\",path=\"../library\",version=\"1.2.3\"}\n")) in
+    pk_refused(tools,"lock",app,"without path")
+
 effect fn main() -> unit
   = let tools=dv_tools() in let dir=dv_temp("packages") in
     let one=pt_join(dir,"one") in let two=pt_join(dir,"two") in
@@ -104,4 +138,6 @@ effect fn main() -> unit
     let c=dv_expect(tx_equal(first,second),"identical package trees in two directories built different binaries") in
     let three=pt_join(dir,"three") in let d=fs_mkdir(three) in let e=pk_rejections(tools,three) in
     let four=pt_join(dir,"four") in let f=fs_mkdir(four) in let g=pk_generated(tools,four) in
+    let git=process_find("git") in let five=pt_join(dir,"five") in let h=fs_mkdir(five) in
+    let i=if git.ok then pk_git_case(tools,five,git.value) else noop() in
     let cleaned=dv_clean(dir) in let shown=print_out("packages OK\n") in noop()

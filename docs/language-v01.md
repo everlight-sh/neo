@@ -26,7 +26,8 @@ or delegates protocol work to another process or library.
 
 ## Types, alternatives and errors
 
-Primitive values are `i64`, `i32`, `u8`, `f64`, `bool` and `unit`. Arrays use
+Primitive values are `i64`, `i32`, `u8`, `u16`, `u32`, `u64`, `f64`, `bool` and
+`unit` (the unsigned types are described under "Additions (2026-12-08)"). Arrays use
 `Arr T n`; `_` is an existential length. Records have finite value layouts,
 including owned arrays, unit payloads, empty records and nested records.
 Recursive value types are rejected.
@@ -53,8 +54,9 @@ fn main() -> i64
 `enum Choice<T> { Empty, Value(T) }` defines tagged alternatives. `match`
 requires complete coverage, or a final `_` arm; duplicate, unknown, unreachable
 and incorrectly bound alternatives are errors. Alternative storage is private.
-The current representation stores a tag and initialized storage for every
-alternative. It is not a compact maximum-payload union representation.
+A value holds a tag and storage that its alternatives share: payloads of the
+same type use the same storage whichever alternative holds them (see "Compact
+enums" under "More additions (2026-12-08)").
 
 `std:option` supplies `Option<T>`, `Some`, `None`, `option_is_some`, `option_or`.
 `std:result` supplies `Result<T,E>`, `Ok`, `Err`, `result_is_ok`, `result_or`.
@@ -79,11 +81,12 @@ fn main() -> i64
 
 `?` is supported on the value of `let name = result()? in continuation`.
 The continuation returns a compatible Result error type and may change the
-success type. It lowers to ordinary branches; it is not an exception, an
+success type. Written anywhere else in an expression, `?` is turned into that
+form by the compiler (see "Additions (2026-12-08)"). It lowers to ordinary branches; it is not an exception, an
 unrestricted return expression, or an unwinder. Generic bodies are checked when
 specialized; unused generic declarations do not establish universal trait bounds.
-Traits, automatic lexical closure capture and a self-hosted compiler remain
-absent. Generic external/exported ABIs are rejected. Typed function values,
+Interfaces give bounds for type parameters (see "Interfaces" under "More
+additions (2026-12-08)"). Automatic lexical closure capture remains absent. Generic external/exported ABIs are rejected. Typed function values,
 explicit capture records and typed resource references are described below.
 
 ## Values, effects and resources
@@ -129,9 +132,10 @@ read 0 bytes
 Cleanup runs after normal results, branches and scoped Result error binds.
 A fatal trap or `process_exit` terminates the process; it does not run user
 destructors. The kernel releases process-owned descriptors and mappings. Peers
-must use deadlines to detect crashed processes. Resource types are currently
-nongeneric and cannot be nested inside Result; opening a File/Socket produces an
-owner with a status operation, including failed-open owners that are safe to drop.
+must use deadlines to detect crashed processes. Resource types are nongeneric. An enum alternative may hold one, so an open
+can be a `Result<File,Error>` (see "Resources in results" under "More additions
+(2026-12-08)"); `open_file` and the socket opens also still produce an owner
+with a status operation, including failed-open owners that are safe to drop.
 
 The standard library uses a 4,096-slot generational handle table. Stale tokens
 cannot close a reused descriptor. Ordinary files, sockets and TLS contexts are
@@ -363,12 +367,15 @@ frequency. Socket/channel deadlines do not depend on wall-clock corrections.
 
 ## DNS, HTTP and experimental TLS
 
-`std:dns` resolves IPv4 addresses, validates response IDs/questions and compressed
+`std:dns` resolves IPv4 and IPv6 addresses (`dns_lookup`, `dns_lookup6`,
+`dns_lookup_any`), validates response IDs/questions and compressed
 names, follows bounded CNAME chains, and retries truncated UDP replies over TCP.
-Resolver addresses may be supplied explicitly or read from `resolv.conf`. IPv6,
-DNSSEC, search-domain policy and DNS caching are not implemented.
+Resolver addresses of either family may be supplied explicitly or read from
+`resolv.conf`. DNSSEC, search-domain policy and DNS caching are not implemented.
 
-`std:socket` supplies scoped nonblocking IPv4 TCP owners. `std:http_client`
+`std:socket` supplies scoped nonblocking TCP owners for IPv4 and IPv6
+(`tcp_connect`, `tcp_connect_address`, `tcp_listen`; the `_ipv4` names take
+IPv4 only). `std:http_client`
 supports GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS; it handles Content-Length,
 chunked and EOF framing, interim responses and bounded trailers. Streaming yields
 chunks before the peer closes, with a 32 KiB working buffer and configurable body
@@ -377,7 +384,8 @@ bounded. Ambiguous framing, malformed fields and truncation are errors. The
 compatibility POST API stays available. HTTP/1.1 response headers and explicit
 keep-alive framing are available; the optional sibling `axon-libs/http-client`
 package adds bounded pool bookkeeping. HTTP/2 is available over TLS through
-`std:https_client` (below); redirects remain absent.
+`std:https_client` (below). `std:http_fetch` follows redirects and decodes
+gzip and deflate bodies (see "Additions (2026-12-08)").
 The server retains kernel workers and response batching.
 
 `std:tls` is an experimental TLS 1.3 client library outside the compiler core.
@@ -402,7 +410,8 @@ and the CPU's AES instructions, a record whose plaintext fits is opened straight
 into it. More application data than the room given fails the session, and after
 an error that memory may hold unauthenticated bytes.
 
-This is a deliberately limited, unaudited implementation: no TLS 1.2 fallback,
+This is a deliberately limited, unaudited implementation: a TLS 1.2 client
+(ECDHE with AES-128-GCM or ChaCha20-Poly1305) exists beside TLS 1.3, but no
 client certificates, 0-RTT, AIA fetching,
 OCSP/CRL revocation or general PKIX path construction. Ordered RSA chains with
 SHA-256 signatures and exponent 65537 are supported at 2,048..4,096 bits. Unknown
@@ -430,6 +439,14 @@ changed dependency sources; editing root-package source does not require a lock
 update. `neo pkg vendor` copies locked sources into `.neo/vendor`; later builds
 need neither the original directories nor network access. Packages execute no
 install/build scripts. There is no registry or range-version solver.
+
+A dependency can also be a git repository at a tag:
+`math = { git = "https://example.org/math.git", tag = "v1.2.3", version = "1.2.3" }`.
+`neo pkg fetch` clones each one that is missing (with the `git` on `PATH`, one
+commit deep) into `.neo/git/<alias>-<tag>` beside the manifest that asks for
+it, and the same for what those packages depend on. From there it is a local
+dependency: `neo pkg lock` records its source hash, so a tag that is moved
+later is refused like any other changed source.
 
 `neo lsp` speaks stdio LSP with full-document UTF-16 synchronization, checking of
 unsaved buffers, completion, hover, definitions, symbols and formatting. Configure
@@ -489,8 +506,10 @@ fn main() -> i64
 
 `std:callback` supplies `Closure<C,A,R>` with an explicit capture value.
 Captures can own arrays and records. Callback values can live in vectors,
-queues, maps and records. There is no implicit lexical lambda capture or
-language-level interface dispatch yet.
+queues, maps and records. A function can be written where it is used
+(`fn(x:i64) -> i64 = x+1`, see "Additions (2026-12-08)"); it sees its
+parameters only. There is no implicit lexical capture or language-level
+interface dispatch yet.
 
 `std:arena` adds an affine `Arena` owner and copyable `Ref<Resource>` handles.
 `adopt(owner,arena)` consumes a named resource owner. The arena retains its
@@ -609,11 +628,12 @@ encodes all three:
 `std:base64` implements strict canonical padded Base64 and unpadded Base64url.
 `std:url` implements percent encoding/decoding and form '+' handling.
 `std:datetime` parses numeric-offset RFC3339 into UTC milliseconds and formats
-years 0001..9999; extra fractional digits are truncated. It has no leap-second
-or timezone database. `std:unicode` provides checked scalar iteration, Unicode
+years 0001..9999; extra fractional digits are truncated. It has no leap seconds;
+`std:timezone` reads the system's zone database. `std:unicode` provides checked scalar iteration, Unicode
 16.0 full default case folding, letter/number categories and Unicode White_Space
-splitting, with tables compiled into the executable. Locale case mapping,
-normalization and grapheme segmentation remain absent.
+splitting, with tables compiled into the executable. `std:unicode_norm` gives the four
+normalisation forms (see "Unicode normalisation" under "More additions
+(2026-12-08)"). Locale case mapping and grapheme segmentation remain absent.
 
 `HttpIO<C>` adds typed transport callbacks to the existing bounded HTTP/1.1
 reader. `http_start_io` accepts validated custom headers, including provider
@@ -627,7 +647,7 @@ reused connection closed is sent once more; other methods return the error.
 `http_client_disconnect` closes the connection but keeps the newest TLS session
 ticket, so the next connection resumes; `http_client_close` forgets it. Over TLS
 the client offers h2 and http/1.1 with ALPN and, when the server picks h2, speaks
-HTTP/2 (`std:http2`, one stream at a time on a kept-alive connection) with HPACK
+HTTP/2 (`std:http2`, which `HttpClient` uses one stream at a time on a kept-alive connection) with HPACK
 (`std:hpack`: static and dynamic tables, Huffman coding), CONTINUATION, padding,
 flow control in both directions, PING, RST_STREAM and GOAWAY; a request the
 server refused or never processed is sent again. Plain connections stay
@@ -639,8 +659,8 @@ across arbitrary chunks, supports BOM/CR/LF/CRLF, and bounds pending event data.
 Feed it decoded HTTP body chunks; EOF does not dispatch an unterminated event.
 The optional sibling `axon-libs/http-server` package adds an explicit chunked
 streaming writer and SSE flush; `axon-libs/http-client` supplies bounded
-origin-keyed pool bookkeeping. Server-side HTTP/2, h2c, server push, redirects,
-proxies, compression and IPv6 remain absent. TLS has cancellation-aware I/O and RSA/P-256 authentication,
+origin-keyed pool bookkeeping. Server-side HTTP/2, h2c, server push and
+proxies remain absent. TLS has cancellation-aware I/O and RSA/P-256 authentication,
 but remains experimental without a security audit or general PKIX support.
 
 These additions support bounded text-agent components and protocol prototypes.
@@ -652,17 +672,339 @@ provider adapters and complete agent behavior remain unfinished. Protocols stay
 in libraries rather than becoming compiler syntax. See that workspace's explicit
 readiness matrix for supported profiles and gaps.
 
+## Additions (2026-12-08)
+
+### Unsigned integers
+
+`u32` is a storage type like `u16`: four bytes an element, `u32(x)` keeps the
+low 32 bits of an `i64`, `i64(x)` widens, and comparisons are unsigned.
+`u64` covers 0 to 18,446,744,073,709,551,615 and has arithmetic of its own
+between two `u64` values: `+`, `-` and `*` trap on overflow, `/` and `%` trap
+on a zero divisor, and comparisons are unsigned. `u64(x)` traps on a negative
+`i64` and `i64(x)` on a value past the largest `i64`. `std:unsigned` adds
+`u64_from_bits`, `u64_bits`, `u64_max`, `u64_text`, `u64_parse` and `u32_text`.
+The prover does not reason about `u64` values; array indices stay `i64`.
+
+```neo
+import "std:io"
+import "std:unsigned"
+effect fn main() -> unit
+  = let big=u64_max() in let half=big/u64(2) in
+    let shown=print_out(f"{big} {half+u64(1)} {big>half}\n") in noop()
+```
+
+```text
+18446744073709551615 9223372036854775808 true
+```
+
+### Functions written in place
+
+`fn(x:i64) -> i64 = x+1` in an expression is a function of its own and stands
+for `function(that function)`. `effect fn(...)` and `effect(fs,net) fn(...)`
+write an effect function. It sees its parameters only; pass other values as
+arguments or through `closure` from `std:callback`.
+
+```neo
+fn fold(borrow values:Arr i64 n,f:Fn(i64,i64)->i64,start:i64) -> i64
+  = loop(i=0,total=start) while i<n next(i+1,check i>=0 in f(total,values[i])) yield total
+fn main() -> i64 = fold(arr(i in 0..5) i+1,fn(total:i64,value:i64) -> i64 = total+value*value,0)
+```
+
+```text
+55
+```
+
+### Format strings and `to_text`
+
+`f"total {count} of {limit}"` is the text with each `{expression}` replaced by
+`to_text` of its value; `{{` and `}}` stand for braces. `to_text(value)` gives
+text as it is, integers in decimal, `true` or `false`, and floats as
+`float_show` writes them: the fewest digits that read back as the same value,
+without an exponent between 0.00001 and sixteen digits (`0.5`, `42`,
+`1.5e300`, `nan`, `inf`). A `u64` needs `std:unsigned` imported, a float
+`std:numbers`. Other values are an error. The `f` stands directly against the
+quote. A string literal inside an expression is written with `\"`.
+
+### `?` anywhere in an expression
+
+`Ok(parse(a)? + parse(b)?)` is `let x=parse(a)? in let y=parse(b)? in Ok(x+y)`.
+Each `?` is bound around the body it stands in: a function body, what follows
+a `let`, a branch of an `if` or an arm of a `match`. That body must give a
+Result, as with a `let` written by hand. What is evaluated before a `?` in the
+same expression is evaluated before it, as written. `?` on the right of `&&`
+or `||` and inside loops and comprehensions still needs its own `let`.
+
+### Processes and tasks
+
+`process_start_in(path,args,env,directory,options)` starts a child in a
+directory, with `process_option_inherit()` (keep this process's standard
+streams) and `process_option_group()` (a process group of its own, signalled
+as a whole by `process_signal_group`). `process_find(name)` looks a program up
+on `PATH`. `process_join(child)` waits until the child has ended and gives its status
+(read a piped child's output first: one that fills its stream stays blocked).
+`process_file_limit(raise)` reads the open-file limit, lifting it
+to the most the system allows when `raise` is true; the HTTP server does that
+by itself when it starts.
+
+At most 2,048 tasks are live at once (256 before), with deadlines up to 24
+hours, and 64 timers.
+
+### Networks
+
+`std:net` parses and writes IPv6 addresses (`net_ipv6`, `net_ipv6_text`,
+`net_address`, `net_address_text`); TCP, UDP, DNS, TLS and both HTTP clients
+accept IPv6 literals and AAAA answers.
+
+`std:http_fetch` is the client to reach for first: `http_get(arena,url)` and
+`http_fetch(arena,method,url,body,headers,roots,options)` take a whole URL
+(`http://` or `https://`), follow up to `options.redirects` redirects (10 by
+default; 303 and a redirected POST become GET, 307 and 308 keep the method;
+`Authorization`, `Cookie` and `Proxy-Authorization` are dropped when the
+origin changes), ask for gzip or deflate and decode it, and bound the time
+(`options.timeout`, 30 s) and the body (`options.limit`, 16 MiB).
+`http_url_parse` and `http_url_resolve` are available on their own.
+
+### Compression in pieces
+
+`std:deflate` also works a piece at a time. `deflate_part(bytes,level)` gives
+one piece as whole blocks ending on a byte boundary, readable as soon as it is
+written, and `deflate_last()` ends the stream; `gzip_writer`, `gzip_first`,
+`gzip_part` and `gzip_last` do the same for a gzip member. `inflater(limit)`
+with `inflate_part(state,bytes)` reads a raw stream as it arrives, a block at
+a time; `inflate_done`, `inflate_error` and `inflate_rest` say how it ended.
+
+### Regular expressions
+
+`std:regex`: `regex_compile(pattern)` gives a `Regex` (`ok`, `error`,
+`position`); `regex_find`, `regex_is_match`, `regex_captures` with
+`regex_group`, `regex_find_all`, `regex_count` and `regex_replace_all` (`$0`
+to `$9`, `$$`) use it. The syntax is the common core: literals, `.`, classes
+(`[a-z]`, `[^...]`, `\d \w \s` and their negations), `* + ? {m,n}` and their
+lazy forms, groups, alternation, `^ $ \b \B`, and the flags `(?i)`, `(?m)`,
+`(?s)`. There are no backreferences and no lookaround, so matching takes time
+linear in the text. Matching is by bytes; classes and `(?i)` cover ASCII.
+A pattern compiles into two tables (at most 2,048 states each) that are read
+once per byte; larger patterns run on the program alone, also in linear time.
+
+### Logging and time zones
+
+`std:log` writes one line per event, with one write: `log_info(logger,
+message,fields)` and `log_debug`, `log_warn`, `log_error`. A `Logger` has a
+least level, a file descriptor and a format: text (`time LEVEL message
+key=value ...`) or JSON (`log_to(fd,level,json)`; `log_default()` is text on
+standard error from info up). Fields are made with `log_text`, `log_int` and
+`log_bool`. `log_format` gives the line without writing it.
+
+`std:timezone` reads zones from `/usr/share/zoneinfo` (`tz_load("Europe/Paris")`),
+from a POSIX TZ string (`tz_posix("EST5EDT,M3.2.0,M11.1.0")`) or for this
+process (`tz_local()`: the `TZ` variable, else `/etc/localtime`, else UTC).
+`tz_at(zone,seconds)` gives the offset, the abbreviation and whether daylight
+saving time is on; `tz_offset`, `tz_from_local` (a local time to an instant)
+and `tz_format` (RFC 3339 with the offset) build on it. Dates past the last
+change recorded in a zone file follow the file's own rule.
+
+## More additions (2026-12-08)
+
+### Interfaces
+
+An interface names functions that a type provides. `Self` stands for the
+type; every function has at least one `Self` parameter. `impl Interface for
+Type { ... }` gives the functions for one type, which may be a record, an
+enum, a number type or an array type, and must give all of them with the
+interface's parameter and result types. A type parameter takes bounds,
+`<T: Shape>` or `<T: Shape + Named>`, and a function with a bound accepts
+only types that implement them. A call of an interface function is resolved
+when the program is compiled, from the type of its `Self` argument: there is
+no table and no indirect call, and the function can be inlined. An interface
+is not a type; values of different types cannot share one array through it
+(an enum does that). Interfaces and implementations cross modules like other
+declarations.
+
+```neo
+import "std:io"
+import "std:strings"
+interface Shape {
+  fn area(shape:Self) -> f64
+  fn scaled(shape:Self, factor:f64) -> Self
+}
+type Circle = { radius:f64 }
+type Rect = { width:f64, height:f64 }
+impl Shape for Circle {
+  fn area(c:Circle) -> f64 = c.radius*c.radius*3.0
+  fn scaled(c:Circle, factor:f64) -> Circle = Circle { radius=c.radius*factor }
+}
+impl Shape for Rect {
+  fn area(r:Rect) -> f64 = r.width*r.height
+  fn scaled(r:Rect, factor:f64) -> Rect = Rect { width=r.width*factor, height=r.height*factor }
+}
+fn doubled<T: Shape>(item:T) -> i64 = i64(area(scaled(item,2.0)))
+effect fn main() -> unit
+  = let circle=doubled(Circle { radius=1.0 }) in let rect=doubled(Rect { width=2.0, height=3.0 }) in
+    let shown=print_out(concat(int_text(circle)," ",int_text(rect),"\n")) in noop()
+```
+
+```text
+12 24
+```
+
+### Resources in results
+
+An enum alternative may hold a resource, so a function can return
+`Result<File,Error>`: the file itself, or why there is none. Such a value
+must be taken apart where it is produced: returned, matched, or propagated
+with `?`. It cannot be bound to a name, passed on, copied or stored. A match
+on it names every alternative; the arm that binds the resource owns it and
+releases it when the arm ends, exactly once. `std:file` has
+`try_open_file`, and `std:socket` has `try_tcp_connect` and `try_tcp_listen`.
+
+```neo
+import "std:io"
+import "std:file"
+import "std:result"
+import "std:strings"
+effect(fs) fn first_bytes(borrow path:Arr u8 _) -> Result<Arr u8 _,Error>
+  = let file=try_open_file(path,0)? in
+    let text=read_file(file,4) in
+    if text.ok then Ok::<Arr u8 _,Error>(text.value) else Err::<Arr u8 _,Error>(text.error)
+effect(fs) fn told(borrow path:Arr u8 _) -> Arr u8 _
+  = match first_bytes(path) { Ok(text) => concat("read ",int_text(len(text))), Err(error) => concat("error ",int_text(error.code)) }
+effect(fs) fn main() -> unit
+  = let shown=print_out(concat(told("/dev/null"),", ",told("/no/such/file"),"\n")) in noop()
+```
+
+```text
+read 0, error 2
+```
+
+### Compact enums
+
+The alternatives of an enum share storage. Payloads of the same type use the
+same place whichever alternative holds them, so `enum Shape { Dot,
+Circle(f64), Rect(f64,f64), Tri(f64,f64,f64) }` is a tag and three floats (32
+bytes), not a tag and six, and `Result<T,T>` holds one `T`. Payloads of
+different types still have places of their own. A million such shapes take
+the same memory as the Rust enum and the Zig tagged union.
+
+### The calls that led to a trap
+
+A program built with `neo build --trace` (or `NEO_TRACE=1`) prints, after the
+message of a trap or a failed precondition, the functions that were running,
+innermost first. The trap message names the function and line as before.
+Tracing keeps function names in the executable and a frame pointer in every
+function; in the measurements here it cost no time. It reads the executable's
+own symbol table, so it works on Linux executables that are not stripped; a
+function that was inlined into its caller does not appear. Without `--trace`
+nothing changes.
+
+```text
+neo: trap: integer overflow at square:5
+  at square
+  at middle
+  at outer
+  at main
+```
+
+### Unicode normalisation
+
+`std:unicode_norm` gives `unicode_nfc`, `unicode_nfd`, `unicode_nfkc` and
+`unicode_nfkd`, each from UTF-8 text to a `BytesResult` (an error for text
+that is not UTF-8); `unicode_normalize(text,form)` takes the form as 0 to 3 in
+that order, and `unicode_normalized(text,form)` tells whether text is already
+in a form. The tables are Unicode 16.0.0, compiled into the executable. Text
+already in the form is returned as it is, without a copy.
+
+```neo
+import "std:io"
+import "std:strings"
+import "std:unicode_norm"
+effect fn main() -> unit
+  = let composed=unicode_nfc("e\xcc\x81") in let apart=unicode_nfd("\xc3\xa9") in
+    let plain=unicode_nfkc("\xef\xac\x81n") in
+    let shown=print_out(concat(int_text(len(composed.value))," ",int_text(len(apart.value))," ",plain.value,"\n")) in noop()
+```
+
+```text
+2 3 fin
+```
+
+### TLS server
+
+`std:tls` also accepts connections: `tls_accept(socket, config, deadline)`
+runs a TLS 1.3 handshake on a connected socket and returns the same
+`TlsSession` resource the client uses, so `tls_read`, `tls_write`, `tls_close`
+and KeyUpdate behave the same on both sides; `tls_alpn(session)` gives the
+protocol the server selected and `tls_server_name(session)` the name the
+client asked for (lower case, empty when none). A configuration is built once
+with `tls_server_config(chain, key, alpn)` (DER certificates leaf first, a
+32-byte P-256 scalar, protocols most preferred first) or
+`tls_server_config_pem(chain_text, key_text, alpn)`; `valid` and `error` say
+whether and why it was refused. The server speaks TLS 1.3 only, with X25519,
+TLS_AES_128_GCM_SHA256 (preferred where the processor has AES instructions)
+or TLS_CHACHA20_POLY1305_SHA256, and ecdsa_secp256r1_sha256 certificates; a client
+that supports X25519 but sent no share gets a HelloRetryRequest, every other
+mismatch a fatal alert. Server keys must be P-256 (PKCS#8 or SEC1, DER or PEM,
+unencrypted): RSA server keys are not supported. There are no client
+certificates, no 0-RTT and no session tickets: every handshake is a full one.
+
+`std:p256` gains deterministic ECDSA signing (RFC 6979):
+`ecdsa_p256_sign_sha256`, `ecdsa_p256_sign_digest32`, and `p256_signer(secret)`
+with `ecdsa_p256_signer_sha256` for a key used many times;
+`p256_private_key_der`, `p256_private_key_pkcs8`, `p256_private_key_sec1` and,
+in `std:tls_server`, `p256_private_key_pem`, `pem_decode` and `pem_encode`
+load keys and chains. The scalar multiplication (fixed windows, masked table
+reads), both inversions (fixed exponents), the Montgomery arithmetic and the
+HMACs do not depend on the key or the nonce by construction. Whether the
+machine code keeps the masked selections free of branches has not been
+audited, and no timing measurement has been made.
+
+### HTTP/2 streams
+
+`std:http2` runs several requests at once on one connection.
+`http2_start(conn,method,path,authority,body,limit,headers)` queues a request
+and returns its stream id without any I/O. `http2_next(io,conn,deadline)`
+writes what is queued and returns the next event: `headers` (a stream's status
+and fields), `data` (a piece of its body, not copied), `end`, `reset` (that
+stream failed and the others go on; `retry` when the server did not process
+it), `goaway` (the last stream id the server will process; each stream above
+it, and each still queued, follows as a reset with `retry`), `failed` (the
+connection broke or the deadline passed, which ends every stream) or `idle`
+(nothing is in flight). `http2_cancel` gives a stream up, `http2_flush` writes
+without waiting, and
+`http2_exchange_all(io,conn,authority,requests,deadline,limit,total)` sends a
+batch and returns every response in request order, with a bound on each body
+and on all of them together. No more streams are open than the server's
+SETTINGS_MAX_CONCURRENT_STREAMS (one until its SETTINGS arrive; at most 1,024
+in flight, queued ones included); the rest wait in id order. Request bodies
+share the server's stream and connection windows a frame at a time, and
+received DATA is credited back at half of a 16 MiB window. There is no
+deadline for one stream: a deadline that passes ends the connection.
+`http2_exchange` and `HttpClient` are unchanged and use the same code, one
+stream at a time; `HttpClient` has no batch call yet, so a multiplexed
+connection is built from `tls_connect_h2`, `http_tls_transport` and
+`http2_connection()`.
+
 ## Bounded mutable protocol storage and crypto
 
 `std:buffer` supplies a scoped, process-bound private mapping with checked byte
 and unaligned i64 reads/writes, clear, copied read snapshots and zero-on-drop
 cleanup. Typed Arena references can retain its owner without exposing a raw
 pointer. Allocation errors are explicit; Arena capacity exhaustion still traps.
-`std:datagram` supplies scoped nonblocking IPv4 UDP, including ephemeral ports,
-zero-length datagrams, bounded receive, deadline and cancellation. IPv6 is absent.
+`std:datagram` supplies scoped nonblocking UDP for IPv4 and IPv6 (`udp_bind`),
+including ephemeral ports, zero-length datagrams, bounded receive, deadline and
+cancellation.
 
 `std:aes` provides experimental table-free AES-128, CTR and GCM (12-byte nonce,
-16-byte tag), with authentication before plaintext release. `std:p256` provides
+16-byte tag), with authentication before plaintext release.
+`aes128_gcm_seal_fast`, `aes128_gcm_open_fast` and `aes128_gcm_open_into` give
+the same results with the processor's AES and carry-less multiply instructions
+where `aes_hardware()` is true, eight blocks a step; on x86-64 with AVX-512,
+VAES and VPCLMULQDQ (`aes_wide_hardware()`), a text of 1024 bytes or more goes
+sixteen blocks a step. `aes128_gcm_seal_kept`, `aes128_gcm_open_kept` and
+`aes128_gcm_open_into_kept` take a prepared key as well: 512 bytes the caller
+owns (`aes128_gcm_kept_size()`), zero before the first call, where the round
+keys and GHASH powers are laid out once for a key and reused until the key
+changes. `std:tls` keeps one for each direction of a connection.
+`bench/aes/run.sh` compares all of them with Go. `std:p256` provides
 uncompressed P-256 key validation, ECDH and DER ECDSA SHA-256 signatures using
 RFC6979 deterministic signing. `std:sha1` supplies legacy SHA-1/HMAC-SHA1 for
 WebSocket/STUN/SRTP compatibility. These source algorithms and their generated

@@ -1,0 +1,23 @@
+import "std:io"
+import "std:log"
+import "std:fs"
+
+fn fields() -> Arr LogField _ = arr(i in 0..4) if i==0 then log_text("user","ada") else if i==1 then log_int("status",-503) else if i==2 then log_bool("cached",true) else log_text("note","two words \"quoted\"\n")
+effect fn main() -> unit
+  = check str_equal(log_time(0),"1970-01-01T00:00:00.000Z") && str_equal(log_time(951782400000),"2000-02-29T00:00:00.000Z") in
+    check str_equal(log_time(1796722245123),"2026-12-08T09:30:45.123Z") && str_equal(log_time(253402300799999),"9999-12-31T23:59:59.999Z") && str_equal(log_time(1709251199999),"2024-02-29T23:59:59.999Z") in
+    check str_equal(log_format(false,0,1,"started",log_none()),"1970-01-01T00:00:00.000Z INFO started\n") in
+    check str_equal(log_format(false,1000,2,"request done",fields()),"1970-01-01T00:00:01.000Z WARN request done user=ada status=-503 cached=true note=\"two words \\\"quoted\\\"\\u000a\"\n") in
+    check str_equal(log_format(true,1000,3,"a \"b\"",fields()),"{\"time\":\"1970-01-01T00:00:01.000Z\",\"level\":\"ERROR\",\"msg\":\"a \\\"b\\\"\",\"user\":\"ada\",\"status\":-503,\"cached\":true,\"note\":\"two words \\\"quoted\\\"\\u000a\"}\n") in
+    check str_equal(log_format(false,0,0,"x",arr(i in 0..1) log_text("empty","")),"1970-01-01T00:00:00.000Z DEBUG x empty=\"\"\n") in
+    ; Through a file: the level filter and one line per event.
+    let path=concat("/tmp/neo-log-test-",int_text(process_id()),".log") in
+    let opened=file_open(path,1) in check opened.ok in
+    let logger=log_to(opened.value,log_level_warn(),true) in
+    let a=log_info(logger,"dropped",log_none()) in let b=log_debug(logger,"dropped",log_none()) in
+    let c=log_warn(logger,"kept",arr(i in 0..1) log_int("n",1)) in let d=log_error(logger,"kept too",log_none()) in
+    let closed=file_close(opened.value) in let text=fs_read(path) in let removed=fs_remove(path) in check text.ok in
+    let lines=loop(i=0,count=0) while i<len(text.value) next(i+1,if str_byte(text.value,i)==10 then count+1 else count) yield count in
+    check lines==2 && str_find(text.value,"\"level\":\"WARN\",\"msg\":\"kept\",\"n\":1}\n").present && str_find(text.value,"\"level\":\"ERROR\",\"msg\":\"kept too\"}\n").present && !str_find(text.value,"dropped").present in
+    check str_byte(text.value,0)==123 && str_byte(text.value,9)==50 in
+    let done=print_out("log OK\n") in noop()

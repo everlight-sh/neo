@@ -1,0 +1,222 @@
+import "std:io"
+import "std:strings"
+import "std:datetime"
+
+; Time zones from the system's zone files (TZif, RFC 8536) and from POSIX TZ
+; strings. Times are seconds since 1970 UTC unless a name says milliseconds;
+; offsets are seconds east of UTC. Past the last change recorded in a zone
+; file, the file's own rule (its footer) decides, so future dates work too.
+
+; A day in a year, as a POSIX rule gives it. kind 0: day 1 to 365, 29 February
+; never counted. kind 1: day 0 to 365, 29 February counted. kind 2: weekday
+; day (0 is Sunday) of week (1 to 5, 5 the last) of month. time is seconds
+; after local midnight.
+type TzDate = { kind:i64,month:i64,week:i64,day:i64,time:i64 }
+type TzRule = { present:bool,offset:i64,name:Arr u8 _,daylight:bool,daylight_offset:i64,daylight_name:Arr u8 _,start:TzDate,end:TzDate }
+; times holds the instants at which the zone changed, kinds the entry of
+; offsets, daylight and name_at that applies from each one on.
+type TimeZone = { ok:bool,error:Arr u8 _,times:Arr i64 _,kinds:Arr u8 _,offsets:Arr i64 _,daylight:Arr u8 _,name_at:Arr u8 _,names:Arr u8 _,rule:TzRule,steps:Arr i64 _ }
+; What a zone says about one instant: the offset, whether it is daylight
+; saving time, and the abbreviation (CET, EDT, +0530).
+type TzInfo = { offset:i64,daylight:bool,name:Arr u8 _ }
+
+private fn tz_word(borrow values:Arr i64 n,index:i64) -> i64 = if index<0 || index>=n then 0 else check index>=0 && index<n in values[index]
+private fn tz_no_date() -> TzDate = TzDate { kind=1,month=0,week=0,day=0,time=0 }
+private fn tz_no_rule() -> TzRule = TzRule { present=false,offset=0,name="",daylight=false,daylight_offset=0,daylight_name="",start=tz_no_date(),end=tz_no_date() }
+private fn tz_failed(message:Arr u8 n) -> TimeZone
+  = TimeZone { ok=false,error=message,times=arr(i in 0..0) 0,kinds="",offsets=arr(i in 0..0) 0,daylight="",name_at="",names="",rule=tz_no_rule(),steps=arr(i in 0..0) 0 }
+
+; ---- Calendar -------------------------------------------------------------------
+
+private fn tz_leap(year:i64) -> bool = year%4==0 && (year%100!=0 || year%400==0)
+private fn tz_month_days(year:i64,month:i64) -> i64
+  = if month==2 then (if tz_leap(year) then 29 else 28) else if month==4 || month==6 || month==9 || month==11 then 30 else 31
+; Days from 1970-01-01 to a date.
+private fn tz_days(year:i64,month:i64,day:i64) -> i64
+  = let y=if month<=2 then year-1 else year in let era=(if y>=0 then y else y-399)/400 in let yoe=y-era*400 in
+    let mp=if month>2 then month-3 else month+9 in let doy=(153*mp+2)/5+day-1 in
+    era*146097+yoe*365+yoe/4-yoe/100+doy-719468
+; The year a day count falls in.
+private fn tz_year(days:i64) -> i64
+  = let z=days+719468 in let era=(if z>=0 then z else z-146096)/146097 in let doe=z-era*146097 in
+    let yoe=(doe-doe/1460+doe/36524-doe/146096)/365 in let doy=doe-(365*yoe+yoe/4-yoe/100) in
+    yoe+era*400+(if (5*doy+2)/153<10 then 0 else 1)
+private fn tz_floor_day(seconds:i64) -> i64 = seconds/86400-(if seconds%86400<0 then 1 else 0)
+private fn tz_rule_day(borrow date:TzDate,year:i64) -> i64
+  = if date.kind==0 then tz_days(year,1,1)+date.day-1+(if tz_leap(year) && date.day>=60 then 1 else 0) else
+    if date.kind==1 then tz_days(year,1,1)+date.day else
+    let first=tz_days(year,date.month,1) in let weekday=((first+4)%7+7)%7 in
+    let day=first+(date.day-weekday+7)%7+(date.week-1)*7 in
+    if day>=first+tz_month_days(year,date.month) then day-7 else day
+private fn tz_rule_saving(borrow rule:TzRule,seconds:i64) -> bool
+  = if !rule.daylight then false else
+    let year=tz_year(tz_floor_day(seconds+rule.offset)) in
+    let start=tz_rule_day(rule.start,year)*86400+rule.start.time-rule.offset in
+    let end=tz_rule_day(rule.end,year)*86400+rule.end.time-rule.daylight_offset in
+    if start<end then seconds>=start && seconds<end else seconds>=start || seconds<end
+private fn tz_rule_at(borrow rule:TzRule,seconds:i64) -> TzInfo
+  = if tz_rule_saving(rule,seconds) then TzInfo { offset=rule.daylight_offset,daylight=true,name=rule.daylight_name } else TzInfo { offset=rule.offset,daylight=false,name=rule.name }
+
+; ---- POSIX TZ strings -----------------------------------------------------------
+
+private type TzPart = { value:i64,at:i64,ok:bool }
+private fn tz_digits(borrow text:Arr u8 n,at:i64) -> TzPart
+  = loop(i=at,value=0) while i<n && i<at+6 && str_byte(text,i)>=48 && str_byte(text,i)<=57 next(i+1,value*10+str_byte(text,i)-48) yield TzPart { value=value,at=i,ok=i>at }
+; [+-]hh[:mm[:ss]] as seconds.
+private fn tz_clock(borrow text:Arr u8 n,at:i64) -> TzPart
+  = let sign=str_byte(text,at) in let from=if sign==43 || sign==45 then at+1 else at in
+    let hours=tz_digits(text,from) in if !hours.ok then TzPart { value=0,at=at,ok=false } else
+    let minutes=if str_byte(text,hours.at)==58 then tz_digits(text,hours.at+1) else TzPart { value=0,at=hours.at,ok=true } in
+    let seconds=if minutes.at>hours.at && str_byte(text,minutes.at)==58 then tz_digits(text,minutes.at+1) else TzPart { value=0,at=minutes.at,ok=true } in
+    let total=hours.value*3600+minutes.value*60+seconds.value in
+    TzPart { value=if sign==45 then -total else total,at=seconds.at,ok=minutes.ok && seconds.ok && hours.value<=167 && minutes.value<=59 && seconds.value<=59 }
+; A zone name: letters, or anything between < and >. value is where the name starts.
+private type TzName = { start:i64,end:i64,at:i64,ok:bool }
+private fn tz_letter(c:i64) -> bool = c>=65 && c<=90 || c>=97 && c<=122
+private fn tz_name(borrow text:Arr u8 n,at:i64) -> TzName
+  = if str_byte(text,at)==60 then
+      (let end=loop(i=at+1) while i<n && str_byte(text,i)!=62 next(i+1) yield i in TzName { start=at+1,end=end,at=end+1,ok=end<n && end-at>=4 })
+    else let end=loop(i=at) while i<n && tz_letter(str_byte(text,i)) next(i+1) yield i in TzName { start=at,end=end,at=end,ok=end-at>=3 }
+private type TzDay = { date:TzDate,at:i64,ok:bool }
+private fn tz_date(borrow text:Arr u8 n,at:i64) -> TzDay
+  = let c=str_byte(text,at) in
+    let day=if c==77 then
+        (let month=tz_digits(text,at+1) in let week=tz_digits(text,month.at+1) in let weekday=tz_digits(text,week.at+1) in
+         TzDay { date=TzDate { kind=2,month=month.value,week=week.value,day=weekday.value,time=7200 },at=weekday.at,
+           ok=month.ok && week.ok && weekday.ok && str_byte(text,month.at)==46 && str_byte(text,week.at)==46 && month.value>=1 && month.value<=12 && week.value>=1 && week.value<=5 && weekday.value<=6 })
+      else if c==74 then (let number=tz_digits(text,at+1) in TzDay { date=TzDate { kind=0,month=0,week=0,day=number.value,time=7200 },at=number.at,ok=number.ok && number.value>=1 && number.value<=365 })
+      else (let number=tz_digits(text,at) in TzDay { date=TzDate { kind=1,month=0,week=0,day=number.value,time=7200 },at=number.at,ok=number.ok && number.value<=365 }) in
+    if !day.ok || str_byte(text,day.at)!=47 then day else
+    let time=tz_clock(text,day.at+1) in TzDay { date=day.date with { time=time.value },at=time.at,ok=time.ok }
+private fn tz_rule(borrow text:Arr u8 n) -> TzRule
+  = let name=tz_name(text,0) in let offset=tz_clock(text,name.at) in
+    if !name.ok || !offset.ok then tz_no_rule() else
+    let standard=TzRule { present=true,offset= -offset.value,name=str_slice(text,name.start,name.end),daylight=false,daylight_offset=0,daylight_name="",start=tz_no_date(),end=tz_no_date() } in
+    if offset.at>=n then standard else
+    let saving=tz_name(text,offset.at) in if !saving.ok then tz_no_rule() else
+    let given=tz_clock(text,saving.at) in
+    let ahead=if given.ok then -given.value else 3600-offset.value in let at=if given.ok then given.at else saving.at in
+    if str_byte(text,at)!=44 then tz_no_rule() else
+    let start=tz_date(text,at+1) in if !start.ok || str_byte(text,start.at)!=44 then tz_no_rule() else
+    let end=tz_date(text,start.at+1) in if !end.ok || end.at!=n then tz_no_rule() else
+    standard with { daylight=true,daylight_offset=ahead,daylight_name=str_slice(text,saving.start,saving.end),start=start.date,end=end.date }
+; The zone a POSIX TZ string describes, such as "EST5EDT,M3.2.0,M11.1.0" or
+; "<+0330>-3:30". ok is false when the string is not one.
+fn tz_posix(text:Arr u8 n) -> TimeZone
+  = let rule=tz_rule(text) in if !rule.present then tz_failed("invalid TZ string") else
+    TimeZone { ok=true,error="",times=arr(i in 0..0) 0,kinds="",offsets=arr(i in 0..0) 0,daylight="",name_at="",names="",rule=rule,steps=arr(i in 0..0) 0 }
+fn tz_utc() -> TimeZone = tz_posix("UTC0")
+
+; ---- Zone files -----------------------------------------------------------------
+
+private fn tz_be(borrow raw:Arr u8 n,at:i64,count:i64) -> i64
+  = loop(i=0,value=0) while i<count next(i+1,bit_or(shift_left(value,8),str_byte(raw,at+i))) yield value
+private fn tz_signed(borrow raw:Arr u8 n,at:i64,count:i64) -> i64
+  = let value=tz_be(raw,at,count) in if count==4 && value>=2147483648 then value-4294967296 else value
+private type TzCounts = { utc:i64,standard:i64,leap:i64,times:i64,kinds:i64,names:i64 }
+private fn tz_counts(borrow raw:Arr u8 n,at:i64) -> TzCounts
+  = TzCounts { utc=tz_be(raw,at+20,4),standard=tz_be(raw,at+24,4),leap=tz_be(raw,at+28,4),times=tz_be(raw,at+32,4),kinds=tz_be(raw,at+36,4),names=tz_be(raw,at+40,4) }
+private fn tz_block(borrow c:TzCounts,size:i64) -> i64 = c.times*size+c.times+c.kinds*6+c.names+c.leap*(size+4)+c.standard+c.utc
+private fn tz_magic(borrow raw:Arr u8 n,at:i64) -> bool = at>=0 && at+44<=n && str_byte(raw,at)==84 && str_byte(raw,at+1)==90 && str_byte(raw,at+2)==105 && str_byte(raw,at+3)==102
+; One entry for every 4,194,304 seconds (about 48 days) from the first change
+; to the last: the change in force when that stretch starts. Empty when the
+; changes span more than 16,384 stretches.
+private type TzStep = { at:i64,out:Arr i64 _ }
+private fn tz_steps(borrow times:Arr i64 n) -> Arr i64 _
+  = if n<2 then arr(i in 0..0) 0 else
+    let base=tz_word(times,0) in let span=tz_word(times,n-1)-base in let count=shift_right(span,22)+1 in
+    if span<0 || count>16384 then arr(i in 0..0) 0 else
+    loop(b=0,s=TzStep { at=0,out=arr(i in 0..0) 0 }) while b<count next(b+1,
+      let start=base+shift_left(b,22) in
+      let at=loop(i=s.at) while i+1<n && tz_word(times,i+1)<=start next(i+1) yield i in
+      TzStep { at=at,out=push(s.out,at) }) yield s.out
+private fn tz_body(borrow raw:Arr u8 n,borrow c:TzCounts,at:i64,size:i64,wide:bool) -> TimeZone
+  = let total=tz_block(c,size) in
+    if c.kinds<1 || c.kinds>256 || c.times>100000 || c.names>100000 || c.leap>100000 || total<0 || at+total>n then tz_failed("zone file is cut short") else
+    let kinds_at=at+c.times*size in let types_at=kinds_at+c.times in let names_at=types_at+c.kinds*6 in
+    let times=loop(i=0,out=arr(j in 0..0) 0) while i<c.times next(i+1,push(out,tz_signed(raw,at+i*size,size))) yield out in
+    let sound=loop(i=0,fine=true) while fine && i<c.times next(i+1,str_byte(raw,kinds_at+i)<c.kinds && (i==0 || tz_word(times,i)>tz_word(times,i-1))) yield fine in
+    let named=loop(i=0,fine=true) while fine && i<c.kinds next(i+1,str_byte(raw,types_at+i*6+5)<c.names) yield fine in
+    if !sound || !named then tz_failed("zone file is not consistent") else
+    let after=at+total in
+    let footer=if !wide || after>=n || str_byte(raw,after)!=10 then "" else
+      (let end=loop(i=after+1) while i<n && str_byte(raw,i)!=10 next(i+1) yield i in str_slice(raw,after+1,end)) in
+    TimeZone { ok=true,error="",times=times,kinds=str_slice(raw,kinds_at,types_at),steps=tz_steps(times),
+      offsets=loop(i=0,out=arr(j in 0..0) 0) while i<c.kinds next(i+1,push(out,tz_signed(raw,types_at+i*6,4))) yield out,
+      daylight=loop(i=0,out="") while i<c.kinds next(i+1,concat(out,str_slice(raw,types_at+i*6+4,types_at+i*6+5))) yield out,
+      name_at=loop(i=0,out="") while i<c.kinds next(i+1,concat(out,str_slice(raw,types_at+i*6+5,types_at+i*6+6))) yield out,
+      names=str_slice(raw,names_at,names_at+c.names),rule=if len(footer)==0 then tz_no_rule() else tz_rule(footer) }
+; The zone in the bytes of a zone file. ok is false, with error, when they are not one.
+fn tz_parse(raw:Arr u8 n) -> TimeZone
+  = if !tz_magic(raw,0) then tz_failed("not a zone file") else
+    let first=tz_counts(raw,0) in
+    if str_byte(raw,4)==0 then tz_body(raw,first,44,4,false) else
+    let second=44+tz_block(first,4) in if !tz_magic(raw,second) then tz_failed("zone file is cut short") else
+    tz_body(raw,tz_counts(raw,second),second+44,8,true)
+
+private fn tz_name_fine(borrow name:Arr u8 n) -> bool
+  = n>0 && n<=255 && str_byte(name,0)!=47 && !str_find(name,"..").present && loop(i=0,fine=true) while fine && i<n next(i+1,
+      let c=str_byte(name,i) in c>=48 && c<=57 || tz_letter(c) || c==95 || c==45 || c==43 || c==47) yield fine
+; The zone with a name from the zone database, such as "Europe/Paris", read
+; from /usr/share/zoneinfo.
+effect(fs) fn tz_load(name:Arr u8 n) -> TimeZone
+  = if !tz_name_fine(name) then tz_failed("invalid zone name") else
+    let file=fs_read(concat("/usr/share/zoneinfo/",name)) in if !file.ok then tz_failed("unknown zone") else tz_parse(file.value)
+; The zone of this process: the TZ variable (a zone name or a TZ string),
+; else /etc/localtime, else UTC.
+effect(fs,env) fn tz_local() -> TimeZone
+  = let set=env_get("TZ") in
+    let named=if set.present && len(set.value)>0 then (if str_byte(set.value,0)==58 then str_slice(set.value,1,len(set.value)) else set.value) else "" in
+    if len(named)>0 then (let zone=tz_load(named) in if zone.ok then zone else let described=tz_posix(named) in if described.ok then described else tz_utc()) else
+    let file=fs_read("/etc/localtime") in if !file.ok then tz_utc() else let zone=tz_parse(file.value) in if zone.ok then zone else tz_utc()
+
+; ---- Questions ------------------------------------------------------------------
+
+private fn tz_kind(borrow zone:TimeZone,kind:i64) -> TzInfo
+  = let from=str_byte(zone.name_at,kind) in let size=len(zone.names) in
+    let end=loop(i=from) while i<size && str_byte(zone.names,i)!=0 next(i+1) yield i in
+    TzInfo { offset=tz_word(zone.offsets,kind),daylight=str_byte(zone.daylight,kind)!=0,name=str_slice(zone.names,from,end) }
+; The first entry that is not daylight saving time: what applied before the first change.
+private fn tz_first(borrow zone:TimeZone) -> i64
+  = let size=len(zone.daylight) in let at=loop(i=0) while i<size && str_byte(zone.daylight,i)!=0 next(i+1) yield i in if at<size then at else 0
+; Which entry of the zone applies at an instant: its number, -1 for the rule
+; or -2 for UTC.
+private fn tz_spot(borrow zone:TimeZone,seconds:i64) -> i64
+  = let count=len(zone.times) in
+    if !zone.ok then -2 else
+    if count==0 then (if zone.rule.present then -1 else if len(zone.offsets)>0 then 0 else -2) else
+    let first=tz_word(zone.times,0) in
+    if seconds<first then tz_first(zone) else
+    if seconds>=tz_word(zone.times,count-1) && zone.rule.present then -1 else
+    ; The last change at or before the instant.
+    let stretch=shift_right(seconds-first,22) in
+    let at=if stretch<len(zone.steps) then
+        loop(i=tz_word(zone.steps,stretch)) while i+1<count && tz_word(zone.times,i+1)<=seconds next(i+1) yield i
+      else loop(low=0,high=count) while low+1<high next(
+        (let middle=(low+high)/2 in if tz_word(zone.times,middle)<=seconds then middle else low),
+        let middle=(low+high)/2 in if tz_word(zone.times,middle)<=seconds then high else middle) yield low in
+    str_byte(zone.kinds,at)
+; What the zone says about an instant.
+fn tz_at(borrow zone:TimeZone,seconds:i64) -> TzInfo
+  = let spot=tz_spot(zone,seconds) in
+    if spot>=0 then tz_kind(zone,spot) else if spot== -1 then tz_rule_at(zone.rule,seconds) else TzInfo { offset=0,daylight=false,name="UTC" }
+; Seconds east of UTC at an instant.
+fn tz_offset(borrow zone:TimeZone,seconds:i64) -> i64
+  = let spot=tz_spot(zone,seconds) in
+    if spot>=0 then tz_word(zone.offsets,spot) else if spot!= -1 then 0 else
+    if tz_rule_saving(zone.rule,seconds) then zone.rule.daylight_offset else zone.rule.offset
+; The instant at which the zone's clocks show a local time, given as the
+; seconds that time would be in UTC. A time the clocks skip counts from before
+; the change; one they show twice is the first of the two.
+fn tz_from_local(borrow zone:TimeZone,local:i64) -> i64
+  = let early=local-tz_offset(zone,local-86400) in let late=local-tz_offset(zone,local+86400) in
+    if early==late then early else
+    if tz_offset(zone,early)==local-early then early else if tz_offset(zone,late)==local-late then late else early
+; RFC 3339 local time with the zone's offset: 2026-07-01T14:00:00.250+02:00.
+fn tz_format(borrow zone:TimeZone,milliseconds:i64) -> BytesResult
+  = let seconds=milliseconds/1000-(if milliseconds%1000<0 then 1 else 0) in let offset=tz_offset(zone,seconds) in
+    let shown=rfc3339_format(milliseconds+offset*1000) in if !shown.ok then shown else
+    let size=len(shown.value) in let ahead=if offset<0 then -offset else offset in
+    if offset==0 then shown else
+    bytes_ok(concat(str_slice(shown.value,0,size-1),if offset<0 then "-" else "+",
+      int_text(ahead/36000%10),int_text(ahead/3600%10),":",int_text(ahead%3600/600),int_text(ahead%3600/60%10)))

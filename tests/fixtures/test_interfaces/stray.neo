@@ -1,0 +1,7 @@
+interface Shape { fn area(shape:Self) -> f64 }
+type Circle = { radius:f64 }
+type Square = { side:f64 }
+impl Shape for Circle { fn area(c:Circle) -> f64 = c.radius }
+fn total<T: Shape>(item:T) -> f64 = area(item)
+impl Shape for Square { fn perimeter(s:Square) -> f64 = s.side }
+fn main() -> i64 = 0

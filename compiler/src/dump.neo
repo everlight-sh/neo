@@ -26,7 +26,7 @@ fn dp_list(move out:Arr u8 _, borrow ast:Ast, list:i64, what:i64) -> Arr u8 _
 
 fn dp_scalar(kind:i64) -> Arr u8 _
   = if kind==n_t_i64() then "i64" else if kind==n_t_f64() then "f64" else if kind==n_t_bool() then "bool"
-    else if kind==n_t_u8() then "u8" else if kind==n_t_u16() then "u16" else if kind==n_t_i32() then "i32"
+    else if kind==n_t_u8() then "u8" else if kind==n_t_u16() then "u16" else if kind==n_t_u32() then "u32" else if kind==n_t_u64() then "u64" else if kind==n_t_i32() then "i32"
     else if kind==n_t_ptr() then "ptr" else if kind==n_t_unit() then "unit" else "?"
 
 fn dp_type(move out:Arr u8 _, borrow ast:Ast, id:i64) -> Arr u8 _

@@ -35,7 +35,7 @@ fn lx_kind_name(kind:i64) -> Arr u8 _
   = if kind==1 then "IDENT" else if kind==2 then "INT" else if kind==3 then "FLOAT" else if kind==4 then "STR"
     else if kind==5 then "CHAR" else if kind==6 then "KW" else if kind==7 then "SYM" else "EOF"
 
-fn lx_kw_count() -> i64 = 41
+fn lx_kw_count() -> i64 = 43
 fn lx_kw_text(code:i64) -> Arr u8 _
   = if code==1 then "fn" else if code==2 then "let" else if code==3 then "in" else if code==4 then "if"
     else if code==5 then "then" else if code==6 then "else" else if code==7 then "sum" else if code==8 then "arr"
@@ -47,7 +47,7 @@ fn lx_kw_text(code:i64) -> Arr u8 _
     else if code==29 then "i32" else if code==30 then "unit" else if code==31 then "import" else if code==32 then "sealed"
     else if code==33 then "enum" else if code==34 then "match" else if code==35 then "as" else if code==36 then "move"
     else if code==37 then "pub" else if code==38 then "private" else if code==39 then "resource" else if code==40 then "drop"
-    else if code==41 then "using" else ""
+    else if code==41 then "using" else if code==42 then "u32" else if code==43 then "u64" else ""
 
 ; In matching order: a longer symbol before its prefixes.
 fn lx_sym_count() -> i64 = 30

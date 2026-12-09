@@ -1,0 +1,6 @@
+import "std:result"
+resource type Tracked = { id:i64 } drop release
+effect fn release(value:Tracked) -> unit = noop()
+effect fn create(id:i64) -> Tracked = Tracked { id=id }
+effect fn open(id:i64) -> Result<Tracked,i64> = if id>0 then Ok::<Tracked,i64>(create(id)) else Err::<Tracked,i64>(id)
+effect fn main() -> i64 = match open(1) { Ok(made) => (let copy=made in 1), Err(code) => code }

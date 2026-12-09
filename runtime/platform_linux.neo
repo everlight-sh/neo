@@ -16,6 +16,8 @@ effect fn rt_word_wait(p:ptr,expected:i64,milliseconds:i64) -> i64
   = let timeout=stack_alloc(16) in let seconds=store_i64(timeout,0,milliseconds/1000) in let nanos=store_i64(timeout,8,milliseconds%1000*1000000) in
     syscall6(98,ptr_to_i64(p),0,bit_and(expected,4294967295),ptr_to_i64(timeout),0,0)
 effect fn rt_munmap (p : ptr, n : i64) -> i64 = syscall6(215, ptr_to_i64(p), n, 0, 0, 0, 0)
+; madvise(MADV_DONTNEED): gives the pages back and keeps the mapping.
+effect fn rt_advise_unused (p : ptr, n : i64) -> i64 = syscall6(233, ptr_to_i64(p), n, 4, 0, 0, 0)
 ; madvise(MADV_HUGEPAGE): large private blocks ask for transparent huge pages.
 effect fn rt_advise_huge (p : ptr, n : i64) -> i64 = syscall6(233, ptr_to_i64(p), n, 14, 0, 0, 0)
 ; madvise(MADV_POPULATE_WRITE, Linux 5.14+): fault a fresh block in with one call. Older kernels fail it harmlessly.
@@ -86,6 +88,12 @@ effect fn rt_open (path: ptr, flags: i64) -> i64 = rt_open_mode(path,flags,384)
 effect fn rt_flock_kernel (fd: i64, mode: i64) -> i64 = rt_result(syscall6(32, fd, mode, 0, 0, 0, 0))
 effect fn rt_fsync (fd: i64) -> i64 = rt_result(syscall6(82, fd, 0, 0, 0, 0, 0))
 effect fn rt_truncate (fd: i64, length: i64) -> i64 = rt_result(syscall6(46, fd, length, 0, 0, 0, 0))
+; IPv6: sockaddr_in6 is 28 bytes (family, port, flow, 16 address bytes, scope).
+effect fn rt_address6 (p : ptr) -> unit
+  = let low = store_u8(p, 0, u8(10)) in store_u8(p, 1, u8(0))
+fn rt_ipv6_family () -> i64 = 10
+fn rt_ipv6_only () -> i64 = 26
+effect fn rt_connect_size (fd: i64, address: ptr, size: i64) -> i64 = rt_result(syscall6(203, fd, ptr_to_i64(address), size, 0, 0, 0))
 effect fn rt_connect (fd: i64, address: ptr) -> i64 = rt_result(syscall6(203, fd, ptr_to_i64(address), 16, 0, 0, 0))
 fn rt_open_write () -> i64 = 577
 fn rt_open_append () -> i64 = 1089
@@ -168,6 +176,16 @@ fn rt_file_remap_each_write() -> bool = false
 ; Subprocess primitives. argv/envp are prepared before fork; no child heap work.
 effect fn rt_exec(path:ptr,argv:ptr,envp:ptr) -> i64 = rt_result(syscall6(221,ptr_to_i64(path),ptr_to_i64(argv),ptr_to_i64(envp),0,0,0))
 effect fn rt_dup_stdio(source:i64,destination:i64) -> i64 = if source==destination then rt_fcntl(source,2,0) else rt_result(syscall6(24,source,destination,0,0,0,0))
+effect fn rt_chdir(path:ptr) -> i64 = rt_result(syscall6(49,ptr_to_i64(path),0,0,0,0,0))
+effect fn rt_setpgid(pid:i64,group:i64) -> i64 = rt_result(syscall6(154,pid,group,0,0,0,0))
+; The limit on open files, after raising it to the most this process may have
+; when raise is 1. Negative on failure.
+effect fn rt_fd_limit(raise:i64) -> i64
+  = let limits=stack_alloc(32) in let got=rt_result(syscall6(261,0,7,0,ptr_to_i64(limits),0,0)) in if got<0 then got else
+    let soft=load_i64(limits,0) in let hard=load_i64(limits,8) in
+    if raise!=1 || soft==hard then soft else
+    let wanted=store_i64(limits,16,hard) in let kept=store_i64(limits,24,hard) in
+    let set=rt_result(syscall6(261,0,7,ptr_to_i64(ptr_add(limits,16)),0,0,0)) in if set<0 then soft else hard
 effect fn rt_kill(pid:i64,signal:i64) -> i64 = rt_result(syscall6(129,pid,signal,0,0,0,0))
 effect fn rt_wait_status(pid:i64,status:ptr,options:i64) -> i64 = rt_result(syscall6(260,pid,ptr_to_i64(status),options,0,0,0))
 

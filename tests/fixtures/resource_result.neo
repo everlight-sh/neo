@@ -1,0 +1,49 @@
+import "std:io"
+import "std:result"
+import "std:option"
+; Resources inside enum values: a Result that carries an owner out of a
+; function that can fail. The value is returned, or taken apart by match or ?
+; where it is produced; the alternative that holds the resource gives it its
+; one scope. The destructor prints, so every line below is one cleanup, and a
+; missing or repeated cleanup changes the output.
+resource type Tracked = { id:i64 } drop release
+effect(fs) fn release(value:Tracked) -> unit = let printed=print_out(concat("drop ",int_text(value.id),"\n")) in noop()
+effect fn create(id:i64) -> Tracked = Tracked { id=id }
+fn label(value:Tracked) -> i64 = value.id
+
+; Made in place, or moved in from an owner that was checked first.
+effect fn open(id:i64) -> Result<Tracked,Arr u8 _>
+  = if id>0 then Ok::<Tracked,Arr u8 _>(create(id)) else Err::<Tracked,Arr u8 _>("refused")
+effect(fs) fn checked(id:i64) -> Result<Tracked,Arr u8 _>
+  = using made=create(id) in
+    if label(made)%2==1 then Ok::<Tracked,Arr u8 _>(made) else Err::<Tracked,Arr u8 _>("even")
+; Handed on unchanged, and through ? into a new value.
+effect fn forwarded(id:i64) -> Result<Tracked,Arr u8 _> = open(id)
+effect(fs) fn rewrapped(id:i64) -> Result<Tracked,Arr u8 _>
+  = let made=open(id)? in Ok::<Tracked,Arr u8 _>(made)
+effect fn maybe(id:i64) -> Option<Tracked> = if id>0 then Some(create(id)) else None::<Tracked>()
+
+effect(fs) fn used(id:i64) -> Result<i64,Arr u8 _>
+  = let made=open(id)? in Ok::<i64,Arr u8 _>(label(made)*10)
+effect(fs) fn nested(id:i64) -> Result<i64,Arr u8 _>
+  = let total=label(open(id)?)+label(checked(id+1)?) in Ok::<i64,Arr u8 _>(total)
+effect(fs) fn say(borrow name:Arr u8 _, value:Result<i64,Arr u8 _>) -> unit
+  = let text=match value { Ok(number) => int_text(number), Err(why) => why } in
+    let printed=print_out(concat(name," ",text,"\n")) in noop()
+effect(fs) fn matched(id:i64) -> i64
+  = match forwarded(id) { Ok(made) => label(made), Err(why) => 0-len(why) }
+effect(fs) fn unnamed(id:i64) -> i64
+  = match rewrapped(id) { Ok(_) => 1, Err(_) => 0 }
+effect(fs) fn chosen(id:i64) -> i64
+  = match maybe(id) { None => -1, Some(made) => label(made) }
+
+effect(fs) fn main() -> unit
+  = let a=say("used",used(1)) in let b=say("used",used(0)) in
+    let c=say("matched",Ok::<i64,Arr u8 _>(matched(2))) in let d=say("matched",Ok::<i64,Arr u8 _>(matched(0))) in
+    let e=say("checked",match checked(3) { Ok(made) => Ok::<i64,Arr u8 _>(label(made)), Err(why) => Err::<i64,Arr u8 _>(why) }) in
+    let f=say("checked",match checked(4) { Ok(made) => Ok::<i64,Arr u8 _>(label(made)), Err(why) => Err::<i64,Arr u8 _>(why) }) in
+    let g=say("unnamed",Ok::<i64,Arr u8 _>(unnamed(5))) in let h=say("unnamed",Ok::<i64,Arr u8 _>(unnamed(0))) in
+    let i=say("chosen",Ok::<i64,Arr u8 _>(chosen(6)+chosen(0))) in
+    let j=say("nested",nested(7)) in let k=say("nested",nested(8)) in
+    let rounds=loop (n=0, total=0) while n<3 next (n+1,total+matched(n+20)) yield total in
+    say("rounds",Ok::<i64,Arr u8 _>(rounds))

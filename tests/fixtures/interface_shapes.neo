@@ -1,0 +1,8 @@
+; An interface and its implementations in another module (interfaces_across.neo).
+interface Shape {
+  fn area(shape:Self) -> f64
+}
+type Square = { side:f64 }
+impl Shape for Square { fn area(s:Square) -> f64 = s.side*s.side }
+fn areas<T: Shape>(borrow items:Arr T _) -> f64
+  = loop (i=0, total=0.0) while i<len(items) next (i+1,check i>=0 && i<len(items) in total+area(items[i])) yield total

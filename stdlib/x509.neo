@@ -150,12 +150,13 @@ private fn x509_dns_match(pattern:Arr u8 n,hostname:Arr u8 m) -> bool
         let suffix=str_slice(name,2,n) in let first=str_find(hostname,".") in
         dns_hostname(suffix) && str_find(suffix,".").present && first.present && first.value>0 && str_equal(str_slice(hostname,first.value+1,m),suffix)
 fn x509_host(certificate:Certificate,hostname:Arr u8 n) -> bool
-  = let host=dns_normalize(hostname) in let ip=if str_equal(host,"localhost") then arr(i in 0..0) 0 else net_ipv4(host) in
+  = ; An IP address literal (IPv4 or IPv6) matches iPAddress names only, by its bytes.
+    let host=dns_normalize(hostname) in let ip=if str_equal(host,"localhost") then "" else net_address(host) in
     let san=certificate.extensions.san in let sequence=der_node(san,0,len(san)) in
     certificate.valid && loop(at=sequence.body,found=false,valid=sequence.ok) while valid && !found && at<sequence.end
       next(der_node(san,at,sequence.end).end,
         let node=der_node(san,at,sequence.end) in
-        if len(ip)==4 then node.tag==135 && str_equal(der_value(san,node),arr(i in 0..4) u8(if i<len(ip) then ip[i] else 0)) else node.tag==130 && dns_hostname(host) && x509_dns_match(der_value(san,node),host),
+        if len(ip)>0 then node.tag==135 && str_equal(der_value(san,node),ip) else node.tag==130 && dns_hostname(host) && x509_dns_match(der_value(san,node),host),
         der_node(san,at,sequence.end).ok) yield found && valid
 private fn x509_signature(issuer:Certificate,mode:i64,message:Arr u8 n,signature:Arr u8 m) -> bool
   = let wide=len(issuer.ec_key)==97 in

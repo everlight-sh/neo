@@ -1,0 +1,12 @@
+import "std:io"
+import "std:unsigned"
+
+; Each case must trap: 1 add past the largest u64, 2 subtract below zero,
+; 3 multiply past the largest, 4 divide by zero, 5 remainder by zero,
+; 6 a negative i64 to u64, 7 a u64 past the largest i64 to i64.
+effect fn main() -> unit
+  = let which=int_parse(cli_arg(1).value).value in let shown=print_out("start\n") in
+    let big=u64_max() in let one=u64(if which>0 then 1 else 2) in let zero=u64(which-which) in
+    let result=if which==1 then big+one else if which==2 then zero-one else if which==3 then big*(one+one) else
+      if which==4 then big/zero else if which==5 then big%zero else if which==6 then u64(0-which) else u64(i64(big)) in
+    let after=print_out(concat("no trap ",u64_text(result),"\n")) in noop()

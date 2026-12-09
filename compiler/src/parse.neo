@@ -110,7 +110,7 @@ fn ps_type_name(borrow p:P, borrow name:Arr u8 _) -> bool
 ; ---------------------------------------------------------------- types
 fn ps_scalar_kind(code:i64) -> i64
   = if code==17 then n_t_i64() else if code==18 then n_t_f64() else if code==21 then n_t_bool() else if code==19 then n_t_u8()
-    else if code==20 then n_t_u16() else if code==29 then n_t_i32() else if code==28 then n_t_ptr() else if code==30 then n_t_unit()
+    else if code==20 then n_t_u16() else if code==42 then n_t_u32() else if code==43 then n_t_u64() else if code==29 then n_t_i32() else if code==28 then n_t_ptr() else if code==30 then n_t_unit()
     else 0
 
 fn ps_type_item(move p:P, close:i64) -> P
@@ -289,9 +289,179 @@ fn ps_loop(move p:P, t:Tok) -> P
     if p.ok && ps_list_count(p,states)!=ps_list_count(p,nexts) then ps_fail(p,"loop: next arity differs from state arity",t.line,t.col)
     else ps_node(p,n_loop(),states,cond,nexts,result,t.line,t.col)
 
+; ---------------------------------------------------------------- ? anywhere
+; `?` may stand anywhere in an expression: `Ok(parse(a)? + parse(b)?)`. Each
+; one becomes the supported form, `let t = value? in rest`, around the body it
+; stands in: a function body, what follows a let, a branch of an if, an arm of
+; a match. That body must then give a Result, as with a let written by hand.
+; What is evaluated before a `?` in the same expression is bound first, so the
+; order of evaluation stays as written. The right side of && and ||, loops and
+; comprehensions are left alone.
+fn ps_field_of(borrow p:P, id:i64, k:i64) -> i64 = let at=id*11+k in if id>=0 && k>=0 && at<len(p.nodes) then p.nodes[at] else -1
+fn ps_set_field(move p:P, id:i64, k:i64, value:i64) -> P
+  = let at=id*11+k in if id<0 || k<0 || at>=len(p.nodes) then p else check at>=0 && at<len(p.nodes) in p with { nodes=set(p.nodes,at,value) }
+fn ps_item_of(borrow p:P, list:i64, k:i64) -> i64 = let at=list+1+k in if list>=0 && k>=0 && at<len(p.lists) then p.lists[at] else -1
+fn ps_set_item(move p:P, list:i64, k:i64, value:i64) -> P
+  = let at=list+1+k in if list<0 || k<0 || at>=len(p.lists) then p else check at>=0 && at<len(p.lists) in p with { lists=set(p.lists,at,value) }
+; Slots are (where, owner, index) triples: where 0 is field index of node
+; owner, 1 is item index of list owner.
+fn ps_slot(move slots:Arr i64 _, place:i64, owner:i64, index:i64) -> Arr i64 _ = push(push(push(slots,place),owner),index)
+fn ps_slot_get(borrow p:P, borrow slots:Arr i64 _, i:i64) -> i64
+  = if tx_at(slots,i*3)==0 then ps_field_of(p,tx_at(slots,i*3+1),tx_at(slots,i*3+2)) else ps_item_of(p,tx_at(slots,i*3+1),tx_at(slots,i*3+2))
+fn ps_slot_set(move p:P, borrow slots:Arr i64 _, i:i64, value:i64) -> P
+  = if tx_at(slots,i*3)==0 then ps_set_field(p,tx_at(slots,i*3+1),tx_at(slots,i*3+2),value) else ps_set_item(p,tx_at(slots,i*3+1),tx_at(slots,i*3+2),value)
+fn ps_slot_inits(borrow p:P, move slots:Arr i64 _, list:i64) -> Arr i64 _
+  = loop (i=0, out=slots) while i<ps_list_count(p,list) next (i+1,ps_slot(out,0,ps_item_of(p,list,i),2)) yield out
+; The parts of node id evaluated with it, in order (bodies false), or the
+; bodies that give its value (bodies true).
+fn ps_slots(borrow p:P, id:i64, bodies:bool) -> Arr i64 _
+  = let n=ps_nodev(p,id) in let k=n.kind in let none=tx_ints() in
+    if bodies then
+      (if k==n_let() || k==n_using() then ps_slot(none,0,id,3)
+       else if k==n_if() then ps_slot(ps_slot(none,0,id,2),0,id,3)
+       else if k==n_check() then ps_slot(none,0,id,2)
+       else if k==n_match() then loop (i=0, out=none) while i<ps_list_count(p,n.b) next (i+1,ps_slot(out,0,ps_item_of(p,n.b,i),3)) yield out
+       else none)
+    else if k==n_bin() then (if n.a==10 || n.a==11 then ps_slot(none,0,id,2) else ps_slot(ps_slot(none,0,id,2),0,id,3))
+    else if k==n_un() || k==n_cast() then ps_slot(none,0,id,2)
+    else if k==n_len() || k==n_field() || k==n_try() || k==n_if() || k==n_check() || k==n_match() then ps_slot(none,0,id,1)
+    else if k==n_index() then ps_slot(ps_slot(none,0,id,1),0,id,2)
+    else if k==n_call() then loop (i=0, out=none) while i<ps_list_count(p,n.b) next (i+1,ps_slot(out,1,n.b,i)) yield out
+    else if k==n_reclit() then ps_slot_inits(p,none,n.b)
+    else if k==n_with() then ps_slot_inits(p,ps_slot(none,0,id,1),n.b)
+    ; A let whose value is `e?` is already the supported form: only e is looked into.
+    else if k==n_let() || k==n_using() then (if ps_nodev(p,n.b).kind==n_try() then ps_slot(none,0,n.b,1) else ps_slot(none,0,id,2))
+    else none
+fn ps_has_try(borrow p:P, id:i64) -> bool
+  = if ps_nodev(p,id).kind==n_try() then true else
+    let slots=ps_slots(p,id,false) in
+    loop (i=0, found=false) while !found && i<len(slots)/3 next (i+1,ps_has_try(p,ps_slot_get(p,slots,i))) yield found
+fn ps_plain(borrow p:P, id:i64) -> bool
+  = let k=ps_nodev(p,id).kind in k==n_var() || k==n_num() || k==n_flt() || k==n_bool() || k==n_str() || k==n_byte()
+; Binds value to a new name (kept on acc until the body is wrapped); the name stands in its place.
+fn ps_hold(move p:P, value:i64) -> P
+  = let at=ps_nodev(p,value) in let p=ps_str_bytes(p,concat("try_value_",int_text(value))) in let name=p.r in
+    ps_node(ps_push(ps_push(p,name),value),n_var(),name,-1,-1,-1,at.line,at.col)
+fn ps_hoist_slot(move p:P, borrow slots:Arr i64 _, i:i64, before:bool) -> P
+  = let child=ps_slot_get(p,slots,i) in
+    if before && ps_plain(p,child) then p else
+    let p=ps_hoist(p,child) in let changed=p.r in
+    let p=if before then ps_hold(p,changed) else p in let standing=p.r in
+    ps_slot_set(p,slots,i,standing)
+fn ps_scope_slot(move p:P, borrow slots:Arr i64 _, i:i64) -> P
+  = let p=ps_scope(p,ps_slot_get(p,slots,i)) in let body=p.r in ps_slot_set(p,slots,i,body)
+fn ps_hoist(move p:P, id:i64) -> P
+  = if !p.ok || id<0 then p with { r=id } else
+    let bodies=ps_slots(p,id,true) in
+    let p=loop (i=0, s=p) while s.ok && i<len(bodies)/3 next (i+1,ps_scope_slot(s,bodies,i)) yield s in
+    let slots=ps_slots(p,id,false) in
+    let last=loop (i=0, last=-1) while i<len(slots)/3 next (i+1,if ps_has_try(p,ps_slot_get(p,slots,i)) then i else last) yield last in
+    let p=loop (i=0, s=p) while s.ok && i<=last next (i+1,ps_hoist_slot(s,slots,i,i<last)) yield s in
+    if ps_nodev(p,id).kind==n_try() then ps_hold(p,id) else p with { r=id }
+; A body: its `?`s become lets around it.
+fn ps_scope(move p:P, id:i64) -> P
+  = if !p.ok || id<0 then p with { r=id } else
+    let base=len(p.acc) in let p=ps_hoist(p,id) in let inner=p.r in
+    let wrapped=loop (k=len(p.acc)-2, s=p with { r=inner }) while s.ok && k>=base
+      next (k-2,let name=tx_at(s.acc,k) in let value=tx_at(s.acc,k+1) in let at=ps_nodev(s,value) in let body=s.r in
+        ps_node(s,n_let(),name,value,body,-1,at.line,at.col)) yield s in
+    let root=wrapped.r in let rest=tx_take(wrapped.acc,base) in wrapped with { acc=rest, r=root }
+; The body of a function whose nodes start at first: rewritten when a `?` is in it.
+fn ps_body(move p:P, first:i64, body:i64) -> P
+  = let any=loop (i=first, found=false) while !found && i<len(p.nodes)/11 next (i+1,ps_field_of(p,i,0)==n_try()) yield found in
+    if !p.ok || !any then p with { r=body } else ps_scope(p,body)
+
+; `fn(x:i64) -> i64 = x+1` in an expression: a function of its own, named
+; after its place in the file, and `function(that name)` where it was written.
+; It sees its parameters only. p is at `fn`; caps is the capability list that
+; came before it, or -1.
+fn ps_lambda(move p:P, t:Tok, said:bool, caps:i64) -> P
+  = let p=ps_str_bytes(ps_expect_kw(p,1),concat("lambda_",int_text(t.line),"_",int_text(t.col))) in let name=p.r in
+    let p=ps_type_params(p with { vari=false }) in let params_t=p.r in
+    let base=len(p.acc) in
+    let p=loop (s=ps_expect_sym(p,13)) while s.ok && !s.vari && !ps_at_sym(s,14) next (ps_param(s)) yield s in
+    if p.vari then ps_fail(p,"only extern functions may be variadic",t.line,t.col) else
+    let p=ps_list(p,base) in let params=p.r in
+    let p=ps_type(ps_expect_sym(ps_expect_sym(p,14),4)) in let ret=p.r in
+    let p=ps_preds(p) in let ret_preds=p.r in
+    let first=len(p.nodes)/11 in let p=ps_expr(ps_expect_sym(p,21)) in let p=ps_body(p,first,p.r) in let body=p.r in
+    let p=ps_node8(p,n_fn(),name,params,ret,body,ret_preds,if said then fl_effect() else 0,caps,params_t,t.line,t.col) in let decl=p.r in
+    if !p.ok then p else
+    let p=ps_node(p with { fns=push(p.fns,decl) },n_var(),name,-1,-1,-1,t.line,t.col) in let target=p.r in
+    let p=ps_list_of(p,push(tx_ints(),target)) in let args=p.r in
+    let p=ps_list_of(p,tx_ints()) in let types=p.r in
+    let p=ps_str_bytes(p,"function") in let callee=p.r in
+    ps_node(p,n_call(),callee,args,types,-1,t.line,t.col)
+; `effect fn(...)` or `effect(fs,net) fn(...)` in an expression.
+fn ps_effect_lambda(move p:P, t:Tok) -> P
+  = let p=ps_next(p) in
+    let p=if ps_at_sym(p,13) then
+        let base=len(p.acc) in
+        let q=loop (s=ps_next(p)) while s.ok && !ps_at_sym(s,14) next (ps_cap_item(s,14)) yield s in
+        ps_list(ps_next(q),base)
+      else p with { r=-1 } in
+    let caps=p.r in ps_lambda(p,t,true,caps)
+
+; An expression written inside a format string, parsed from its text. The text
+; is placed where it stands in the file, so messages point at it.
+fn ps_inner(move p:P, borrow source:Arr u8 _, line:i64, col:i64) -> P
+  = if !p.ok then p else
+    let lines=if line>1 then line-1 else 0 in let spaces=if col>1 then col-1 else 0 in
+    let padded=concat(arr(i in 0..lines) u8(10),arr(i in 0..spaces) u8(32),source) in
+    let lx=lx_lex(padded) in
+    if !lx.ok then ps_fail(p,lx.err,lx.eline,lx.ecol) else
+    let at=p.i in
+    let q=ps_expr(P { toks=lx.toks, text=lx.text, i=0, nodes=p.nodes, lists=p.lists, strs=p.strs, acc=p.acc, imports=p.imports,
+      types=p.types, fns=p.fns, names=p.names, vari=false, r=-1, ok=true, err=tx_empty(), eline=0, ecol=0 }) in
+    let rest=ps_tok(q) in
+    let q=if q.ok && rest.kind!=tk_eof() then ps_fail_token(q,"unexpected token in a format string ",rest) else q in
+    P { toks=p.toks, text=p.text, i=at, nodes=q.nodes, lists=q.lists, strs=q.strs, acc=q.acc, imports=q.imports,
+        types=q.types, fns=q.fns, names=q.names, vari=p.vari, r=q.r, ok=q.ok, err=q.err, eline=q.eline, ecol=q.ecol }
+type PsFormat = { p:P, i:i64, piece:Arr u8 _ }
+; The text gathered so far becomes a part.
+fn ps_format_flush(move s:PsFormat, t:Tok) -> PsFormat
+  = if len(s.piece)==0 then s else
+    let p=ps_str_bytes(s.p,s.piece) in let text=p.r in
+    PsFormat { p=ps_push_r(ps_node(p,n_str(),text,-1,-1,-1,t.line,t.col)), i=s.i, piece=tx_empty() }
+fn ps_format_step(move s:PsFormat, borrow text:Arr u8 _, t:Tok) -> PsFormat
+  = let b=tx_byte(text,s.i) in let after=tx_byte(text,s.i+1) in
+    if (b==123 && after==123) || (b==125 && after==125) then PsFormat { p=s.p, i=s.i+2, piece=push(s.piece,u8(b)) }
+    else if b==125 then PsFormat { p=ps_fail(s.p,"a } in a format string is written }}",t.line,t.col), i=s.i, piece=s.piece }
+    else if b!=123 then PsFormat { p=s.p, i=s.i+1, piece=push(s.piece,u8(b)) }
+    else
+      let from=s.i+1 in
+      let end=loop (j=from, depth=0, found=false) while !found && j<len(text)
+        next (if tx_byte(text,j)==125 && depth==0 then j else j+1,
+              if tx_byte(text,j)==123 then depth+1 else if tx_byte(text,j)==125 && depth>0 then depth-1 else depth,
+              tx_byte(text,j)==125 && depth==0) yield if found then j else -1 in
+      if end<0 then PsFormat { p=ps_fail(s.p,"a { in a format string has no }",t.line,t.col), i=s.i, piece=s.piece } else
+      let flushed=ps_format_flush(s,t) in
+      let p=ps_inner(flushed.p,byte_slice(text,from,end),t.line,t.col+2+from) in let value=p.r in
+      let p=ps_list_of(p,push(tx_ints(),value)) in let args=p.r in
+      let p=ps_list_of(p,tx_ints()) in let types=p.r in
+      let p=ps_str_bytes(p,"to_text") in let callee=p.r in
+      PsFormat { p=ps_push_r(ps_node(p,n_call(),callee,args,types,-1,t.line,t.col)), i=end+1, piece=tx_empty() }
+; f"total {count} of {limit}": the text with each {expression} replaced by
+; to_text of its value. {{ and }} stand for braces.
+fn ps_format(move p:P, t:Tok) -> P
+  = let text=ps_tok_text(p,t) in let base=len(p.acc) in
+    let done=loop (s=PsFormat { p=p, i=0, piece=tx_empty() }) while s.p.ok && s.i<len(text) next (ps_format_step(s,text,t)) yield s in
+    let flushed=ps_format_flush(done,t) in let p=flushed.p in
+    if !p.ok then p else
+    let count=len(p.acc)-base in
+    if count==0 then let p=ps_str_bytes(p,tx_empty()) in let empty=p.r in ps_node(p,n_str(),empty,-1,-1,-1,t.line,t.col)
+    else if count==1 then let only=tx_at(p.acc,base) in let rest=tx_take(p.acc,base) in p with { acc=rest, r=only }
+    else
+      let p=ps_list(p,base) in let args=p.r in
+      let p=ps_list_of(p,tx_ints()) in let types=p.r in
+      let p=ps_str_bytes(p,"concat") in let callee=p.r in
+      ps_node(p,n_call(),callee,args,types,-1,t.line,t.col)
+
 fn ps_keyword(move p:P, t:Tok) -> P
   = let c=t.code in
     if c==34 then ps_match(ps_next(p),t)
+    else if c==1 then ps_lambda(p,t,false,-1)
+    else if c==25 then ps_effect_lambda(p,t)
     else if c==14 || c==15 then ps_node(ps_next(p),n_bool(),if c==14 then 1 else 0,-1,-1,-1,t.line,t.col)
     else if c==2 || c==41 then
       let p=ps_ident(ps_next(p)) in let name=p.r in
@@ -310,7 +480,7 @@ fn ps_keyword(move p:P, t:Tok) -> P
     else if c==16 then
       let p=ps_expr(ps_expect_sym(ps_next(p),13)) in let operand=p.r in
       ps_node(ps_expect_sym(p,14),n_len(),operand,-1,-1,-1,t.line,t.col)
-    else if c==17 || c==18 || c==19 || c==20 || c==29 then
+    else if c==17 || c==18 || c==19 || c==20 || c==29 || c==42 || c==43 then
       let p=ps_expr(ps_expect_sym(ps_next(p),13)) in let operand=p.r in
       let p=ps_node(ps_expect_sym(p,14),ps_scalar_kind(c),-1,-1,-1,-1,t.line,t.col) in let to=p.r in
       ps_node(p,n_cast(),to,operand,-1,-1,t.line,t.col)
@@ -358,6 +528,8 @@ fn ps_atom(move p:P) -> P
     else if t.kind==tk_str() then let p=ps_tok_str(ps_next(p),t) in let text=p.r in ps_node(p,n_str(),text,-1,-1,-1,t.line,t.col)
     else if t.kind==tk_char() then ps_node(ps_next(p),n_byte(),t.code,-1,-1,-1,t.line,t.col)
     else if t.kind==tk_kw() then ps_keyword(p,t)
+    else if t.kind==tk_ident() && t.size==1 && ps_tok_is(p,t,"f") && ps_peek(p).kind==tk_str() && ps_peek(p).line==t.line && ps_peek(p).col==t.col+1 then
+      let text=ps_peek(p) in ps_format(ps_next(ps_next(p)),text)
     else if t.kind==tk_ident() then ps_name(p,t)
     else if t.kind==tk_sym() && t.code==13 then ps_expect_sym(ps_expr(ps_next(p)),14)
     else ps_fail_token(p,"unexpected token ",t)
@@ -431,6 +603,49 @@ fn ps_param(move p:P) -> P
     let p=ps_push_r(ps_node8(p,n_param(),name,ty,preds,-1,-1,(if owned then 1 else 0)+(if borrowed then 2 else 0),-1,-1,t.line,t.col)) in
     if ps_at_sym(p,19) then ps_next(p) else p
 
+; Type parameters of a function may name interfaces: <T: Shape + Named, U>.
+fn ps_bound_skip(move p:P) -> P
+  = if !ps_at_sym(p,20) then p else let keep=p.r in
+    let q=loop (s=ps_qident(ps_next(p))) while s.ok && ps_at_sym(s,24) next (ps_qident(ps_next(s))) yield s in
+    q with { r=keep }
+fn ps_bound_params(move p:P) -> P
+  = if !ps_at_sym(p,22) then ps_list(p,len(p.acc)) else
+    let base=len(p.acc) in let p=ps_push_r(ps_bound_skip(ps_ident(ps_next(p)))) in
+    let p=loop (s=p) while s.ok && ps_at_sym(s,19) next (ps_push_r(ps_bound_skip(ps_ident(ps_next(s))))) yield s in
+    let p=ps_expect_sym(p,23) in
+    if p.ok && ps_has_duplicate(p,base) then let t=ps_tok(p) in ps_fail(p,"duplicate type parameter",t.line,t.col)
+    else ps_list(p,base)
+; `check $bound::<T,Interface>() in body`: the elaborator resolves the check
+; for each type the function is specialized at and leaves the body.
+fn ps_bound_check(move p:P, ty:i64, iface:i64, body:i64, t:Tok) -> P
+  = let p=ps_node(p,n_t_rec(),iface,-1,-1,-1,t.line,t.col) in let bound=p.r in
+    let p=ps_list_of(p,push(push(tx_ints(),ty),bound)) in let targs=p.r in
+    let p=ps_list_of(p,tx_ints()) in let none=p.r in
+    let p=ps_str_bytes(p,"$bound") in let callee=p.r in
+    let p=ps_node(p,n_call(),callee,none,targs,-1,t.line,t.col) in let test=p.r in
+    ps_node(p,n_check(),test,body,-1,-1,t.line,t.col)
+; The body on top of acc, wrapped once for the interface just read.
+fn ps_bound_wrap(move p:P, name:i64, t:Tok) -> P
+  = let iface=p.r in if !p.ok || len(p.acc)==0 then p else
+    let body=tx_at(p.acc,len(p.acc)-1) in let rest=tx_take(p.acc,len(p.acc)-1) in
+    let p=ps_node(p with { acc=rest },n_t_rec(),name,-1,-1,-1,t.line,t.col) in let ty=p.r in
+    ps_push_r(ps_bound_check(p,ty,iface,body,t))
+fn ps_bound_param(move p:P) -> P
+  = let t=ps_tok(p) in let p=ps_ident(p) in let name=p.r in
+    if !ps_at_sym(p,20) then p else
+    loop (s=ps_bound_wrap(ps_qident(ps_next(p)),name,t)) while s.ok && ps_at_sym(s,24)
+      next (ps_bound_wrap(ps_qident(ps_next(s)),name,t)) yield s
+; Reads the type parameters at token `opened` again and wraps body in their bounds.
+fn ps_bounds(move p:P, opened:i64, body:i64) -> P
+  = let t=ps_tok_at(p,opened) in
+    if !p.ok || t.kind!=tk_sym() || t.code!=22 then p with { r=body } else
+    let resume=p.i in
+    let p=ps_bound_param(ps_push(p with { i=opened+1 },body)) in
+    let p=loop (s=p) while s.ok && ps_at_sym(s,19) next (ps_bound_param(ps_next(s))) yield s in
+    if !p.ok || len(p.acc)==0 then p else
+    let wrapped=tx_at(p.acc,len(p.acc)-1) in let rest=tx_take(p.acc,len(p.acc)-1) in
+    p with { acc=rest, i=resume, r=wrapped }
+
 fn ps_fn(move p:P, visible:bool) -> P
   = let mods=ps_mods(p) in let cold=bit_and(mods,1)!=0 in let inline=bit_and(mods,2)!=0 in
     let p=p with { i=p.i+mods/4, vari=false } in
@@ -446,7 +661,7 @@ fn ps_fn(move p:P, visible:bool) -> P
       else p with { r=-1 } in
     let caps=p.r in
     let t=ps_tok(p) in let p=ps_ident(ps_expect_kw(p,1)) in let name=p.r in
-    let p=ps_type_params(p) in let params_t=p.r in
+    let opened=p.i in let p=ps_bound_params(p) in let params_t=p.r in
     let base=len(p.acc) in
     let p=loop (s=ps_expect_sym(p,13)) while s.ok && !s.vari && !ps_at_sym(s,14) next (ps_param(s)) yield s in
     let variadic=p.vari in
@@ -460,7 +675,8 @@ fn ps_fn(move p:P, visible:bool) -> P
                -1,params_t,t.line,t.col)
     else if variadic then ps_fail(p,"only extern functions may be variadic",t.line,t.col)
     else
-      let p=ps_expr(ps_expect_sym(p,21)) in let body=p.r in
+      let first=len(p.nodes)/11 in let p=ps_expr(ps_expect_sym(p,21)) in let p=ps_body(p,first,p.r) in
+      let p=ps_bounds(p,opened,p.r) in let body=p.r in
       let flags=(if said then fl_effect() else 0)+(if exported then fl_exported() else 0)+(if cold then fl_cold() else 0)
                 +(if inline then fl_inline() else 0)+shown in
       ps_node8(p,n_fn(),name,params,ret,body,ret_preds,flags,caps,params_t,t.line,t.col)
@@ -472,11 +688,83 @@ fn ps_import(move p:P) -> P
     let p=ps_node(p,n_import(),path,alias,-1,-1,t.line,t.col) in let id=p.r in
     if !p.ok then p else p with { imports=push(p.imports,id) }
 
+; ---------------------------------------------------------------- interfaces
+; `interface Name { fn method(self:Self, ...) -> T ... }` declares each method
+; as a function over the hidden type parameter Self whose body is the
+; interface's name: a call is redirected to an implementation once the type
+; is known (elaborate.neo). The interface itself is an empty type that keeps
+; the method list and gives the name its scope.
+fn ps_self_param(borrow p:P, params:i64) -> bool
+  = loop (i=0, found=false) while !found && i<ps_list_count(p,params)
+      next (i+1,let ty=ps_nodev(p,ps_nodev(p,ps_item_of(p,params,i)).b) in
+        ty.kind==n_t_rec() && tx_equal(ps_strv(p,ty.a),"Self")) yield found
+fn ps_method(move p:P, owner:i64, visible:bool) -> P
+  = let said=ps_at_kw(p,25) in let p=if said then ps_next(p) else p in
+    let p=if said && ps_at_sym(p,13) then
+        let base=len(p.acc) in
+        let q=loop (s=ps_next(p)) while s.ok && !ps_at_sym(s,14) next (ps_cap_item(s,14)) yield s in
+        ps_list(ps_next(q),base)
+      else p in
+    let t=ps_tok(p) in let p=ps_ident(ps_expect_kw(p,1)) in let name=p.r in
+    let p=ps_str_bytes(p,"Self") in let own=p.r in let p=ps_list_of(p,push(tx_ints(),own)) in let self=p.r in
+    let base=len(p.acc) in
+    let p=loop (s=ps_expect_sym(p,13)) while s.ok && !s.vari && !ps_at_sym(s,14) next (ps_param(s)) yield s in
+    let p=ps_list(p,base) in let params=p.r in
+    let p=ps_type(ps_expect_sym(ps_expect_sym(p,14),4)) in let ret=p.r in
+    let p=ps_preds(p) in let ret_preds=p.r in
+    if p.ok && !ps_self_param(p,params) then ps_fail(p,"an interface method needs a parameter of type Self",t.line,t.col) else
+    let p=ps_node(p,n_str(),owner,-1,-1,-1,t.line,t.col) in let body=p.r in
+    let p=ps_node8(p,n_fn(),name,params,ret,body,ret_preds,fl_method()+(if visible then fl_visible() else 0),-1,self,t.line,t.col) in
+    let id=p.r in if !p.ok then p else ps_push(p with { fns=push(p.fns,id) },id)
+fn ps_interface(move p:P, visible:bool) -> P
+  = let t=ps_tok(p) in let p=ps_ident(ps_next(p)) in let name=p.r in
+    let base=len(p.acc) in
+    let p=loop (s=ps_expect_sym(p,15)) while s.ok && !ps_at_sym(s,16) next (ps_method(s with { vari=false },name,visible)) yield s in
+    if p.ok && len(p.acc)==base then ps_fail(p,"an interface requires at least one method",t.line,t.col) else
+    let p=ps_list(ps_next(p),base) in let methods=p.r in
+    let p=ps_list_of(p,tx_ints()) in let none=p.r in
+    let p=ps_node8(p,n_type(),name,none,none,-1,-1,fl_sealed()+fl_interface()+(if visible then fl_type_visible() else 0),-1,methods,t.line,t.col) in
+    let id=p.r in if !p.ok then p else p with { types=push(p.types,id) }
+; A function of `impl Interface for Type { ... }` is an ordinary function
+; named method$Type: the type's text keeps one module's implementations apart.
+fn ps_impl_seen(borrow p:P, name:i64) -> bool
+  = let word=ps_strv(p,name) in
+    loop (i=0, seen=false) while !seen && i<len(p.fns)
+      next (i+1,tx_equal(ps_strv(p,ps_nodev(p,tx_at(p.fns,i)).a),word)) yield seen
+fn ps_impl_fn(move p:P, borrow shown:Arr u8 _) -> P
+  = let p=ps_fn(p,true) in let id=p.r in if !p.ok then p else
+    let n=ps_nodev(p,id) in let at=id*11 in
+    if ps_list_count(p,n.h)>0 then ps_fail(p,"a function of an implementation cannot take type parameters",n.line,n.col) else
+    let p=ps_str_bytes(p,concat(ps_strv(p,n.a),"$",shown)) in let name=p.r in
+    if ps_impl_seen(p,name) then ps_fail(p,concat(ps_strv(p,n.a)," is implemented twice for ",shown),n.line,n.col) else
+    if at<0 || at+6>=len(p.nodes) then p else
+    check at>=0 && at+6<len(p.nodes) in
+    p with { nodes=set(set(p.nodes,at+1,name),at+6,bit_or(n.f,fl_impl())), fns=push(p.fns,id) }
+; After the block, a hidden function that holds the check that the block is
+; complete: `check $bound::<Type,Interface>() in noop()`.
+fn ps_impl(move p:P) -> P
+  = let t=ps_tok(p) in let p=ps_qident(ps_next(p)) in let iface=p.r in
+    let p=if ps_at_ident(p,"for") then ps_next(p) else ps_fail_expected(p,"for") in
+    let from=ps_tok(p) in let p=ps_type(p) in let ty=p.r in let last=ps_tok_at(p,p.i-1) in
+    let stop=last.start+last.size in
+    let shown=if p.ok && from.start>=0 && from.start<=stop && stop<=len(p.text) then byte_slice(p.text,from.start,stop) else tx_empty() in
+    let p=loop (s=ps_expect_sym(p,15)) while s.ok && !ps_at_sym(s,16) next (ps_impl_fn(s,shown)) yield s in
+    let p=ps_list_of(ps_next(p),tx_ints()) in let none=p.r in
+    let p=ps_str_bytes(p,"noop") in let noop=p.r in
+    let p=ps_node(p,n_call(),noop,none,none,-1,t.line,t.col) in let done=p.r in
+    let p=ps_bound_check(p,ty,iface,done,t) in let body=p.r in
+    let p=ps_node(p,n_t_unit(),-1,-1,-1,-1,t.line,t.col) in let ret=p.r in
+    let p=ps_str_bytes(p,concat("$impl$",ps_strv(p,iface),"$",shown)) in let name=p.r in
+    let p=ps_node8(p,n_fn(),name,none,ret,body,none,0,-1,none,t.line,t.col) in let id=p.r in
+    if !p.ok then p else p with { fns=push(p.fns,id) }
+
 fn ps_top(move p:P) -> P
   = if ps_at_kw(p,31) then ps_import(p)
     else let marked=ps_at_kw(p,38) || ps_at_kw(p,37) in let visible=!marked || ps_at_kw(p,37) in
     let p=if marked then ps_next(p) else p in
-    if ps_at_kw(p,23) || ps_at_kw(p,32) || ps_at_kw(p,33) || ps_at_kw(p,39) then
+    if ps_at_ident(p,"interface") && ps_peek(p).kind==tk_ident() then ps_interface(p,visible)
+    else if ps_at_ident(p,"impl") && ps_peek(p).kind==tk_ident() then ps_impl(p)
+    else if ps_at_kw(p,23) || ps_at_kw(p,32) || ps_at_kw(p,33) || ps_at_kw(p,39) then
       let p=ps_type_decl(p,visible) in let id=p.r in if !p.ok then p else p with { types=push(p.types,id) }
     else let p=ps_fn(p,visible) in let id=p.r in if !p.ok then p else p with { fns=push(p.fns,id) }
 

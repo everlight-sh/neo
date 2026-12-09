@@ -99,6 +99,8 @@ fn ff_line(borrow src:Arr u8 _, start:i64, borrow spans:Arr i64 _) -> Arr u8 _
     loop (i=0, text=ff_indent(src,start), prev=tx_empty(), unary=false) while i<len(spans)/2
       next (i+1,let word=ff_token(src,ff_span(spans,i)) in
         if tx_byte(word,0)==59 || tx_byte(word,0)==35 then concat(text,if i>0 then "  " else "",ff_rtrim(word))
+        ; A format string keeps its f against the quote.
+        else if tx_equal(prev,"f") && tx_byte(word,0)==34 && i>0 && ff_span(spans,i).start==ff_span(spans,i-1).end then concat(text,word)
         else concat(text,if ff_gap(word,prev,marks,i,unary) then " " else "",word),
         ff_token(src,ff_span(spans,i)),
         let word=ff_token(src,ff_span(spans,i)) in tx_equal(word,"!") ||

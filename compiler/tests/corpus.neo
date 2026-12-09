@@ -29,9 +29,11 @@ import "tooling_support.neo"
 
 ; Fixtures that must fail to load, with the diagnostic they must give.
 fn cp_failing() -> Arr Arr u8 _ _
-  = push(push(push(push(md_words(),
+  = push(push(push(push(push(push(push(push(md_words(),
       "tests/fixtures/test_borrow_parameters/move_and_borrow.neo"),"parameter cannot be both move and borrow"),
-      "tests/fixtures/test_inline_budget/cold_inline.neo"),"a function cannot be both cold and inline")
+      "tests/fixtures/test_inline_budget/cold_inline.neo"),"a function cannot be both cold and inline"),
+      "tests/fixtures/test_interfaces/no_self.neo"),"an interface method needs a parameter of type Self"),
+      "tests/fixtures/test_interfaces/twice.neo"),"area is implemented twice for Circle")
 fn cp_expected_failure(borrow file:Arr u8 _) -> Arr u8 _
   = let list=cp_failing() in
     loop (i=0, found=tx_empty()) while i+1<len(list)

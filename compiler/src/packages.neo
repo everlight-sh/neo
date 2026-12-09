@@ -63,7 +63,10 @@ fn pk_visit_error(move graph:PkGraph, borrow error:Arr u8 _) -> PkVisit
 
 effect(fs,unsafe) fn pk_visit_edge(move edges:PkEdges, borrow root:Arr u8 _, borrow from:Arr u8 _,
                                   borrow active:Arr Arr u8 _ _, borrow spec:PkSpec) -> PkEdges
-  = let path=pt_realpath(pt_join(from,spec.path)) in let meta=pk_metadata(path,true) in
+  = let path=pt_realpath(pt_join(from,spec.path)) in
+    if len(spec.git)>0 && pf_kind(path,true)!=4 then
+      edges with { graph=edges.graph with { error=concat("dependency ",spec.alias," is not fetched; run neo pkg fetch") } } else
+    let meta=pk_metadata(path,true) in
     if len(meta.error)>0 then edges with { graph=edges.graph with { error=meta.error } }
     else if !tx_equal(meta.version,spec.version) then
       edges with { graph=edges.graph with { error=concat("version mismatch for dependency ",spec.alias) } }

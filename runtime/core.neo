@@ -31,9 +31,63 @@ effect fn rt_write_all (fd : i64, text : ptr, n : i64) -> unit
 
 effect fn rt_puts (fd : i64, text : ptr) -> unit = rt_write_all(fd, text, rt_cstrlen(text))
 
+; ---- the calls that led to a trap, in a program built with --trace. The
+; trap's wrapper leaves its frame address in state word 2040. Every function
+; of such a build keeps a frame pointer: a frame holds its caller's frame and
+; the return address. The names are read from the symbol table of the
+; program's own file (64-bit ELF, not relocated); without one nothing prints.
+effect fn rt_trace_u16 (image : ptr, at : i64) -> i64
+  = bit_or(i64(load_u8(image, at)), shift_left(i64(load_u8(image, at + 1)), 8))
+effect fn rt_trace_u32 (image : ptr, at : i64) -> i64
+  = bit_or(rt_trace_u16(image, at), shift_left(rt_trace_u16(image, at + 2), 16))
+effect fn rt_trace_same (name : ptr, word : ptr, n : i64) -> bool
+  = loop (i = 0, same = true) while same && i <= n next (i + 1, load_u8(name, i) == load_u8(word, i)) yield same
+; The offset in the image of the name of the function that holds address, or 0.
+effect fn rt_trace_symbol (image : ptr, symbols : i64, count : i64, names : i64, address : i64) -> i64
+  = loop (j = 0, found = 0) while found == 0 && j < count
+      next (j + 1, let at = symbols + j * 24 in
+        let start = load_i64(image, at + 8) in let size = load_i64(image, at + 16) in
+        if bit_and(i64(load_u8(image, at + 4)), 15) == 2 && address >= start && address - start < size
+        then names + rt_trace_u32(image, at) else 0) yield found
+; Writes one line for the name; false when the walk should end there.
+effect fn rt_trace_line (image : ptr, at : i64) -> bool
+  = let name = ptr_add(image, at) in
+    if rt_trace_same(name, data("_start\0"), 6) || rt_trace_same(name, data("neo_process_start\0"), 17) then false else
+    if rt_trace_same(name, data("neo_runtime_trap\0"), 16) || rt_trace_same(name, data("neo_precondition_trap\0"), 21)
+      || rt_trace_same(name, data("neo_entry\0"), 9) then true else
+    ; neo_fn_<number>.<name>: the source name alone.
+    let numbered = rt_trace_same(name, data("neo_fn_"), 6) in
+    let skip = if !numbered then 0 else
+      loop (i = 7) while load_u8(name, i) >= u8(48) && load_u8(name, i) <= u8(57) next (i + 1) yield (if load_u8(name, i) == u8(46) then i + 1 else 0) in
+    let lead = rt_write_all(2, data("  at "), 5) in let shown = rt_puts(2, ptr_add(name, skip)) in
+    let newline = rt_write_all(2, data("\n"), 1) in true
+effect fn rt_trace (frame : i64) -> unit
+  = if frame == 0 then noop() else
+    let fd = rt_open(data("/proc/self/exe\0"), 0) in if fd < 0 then noop() else
+    let head = stack_alloc(64) in let got = rt_read(fd, head, 64) in
+    if got != 64 || rt_trace_u32(head, 0) != 1179403647 || load_u8(head, 4) != u8(2) || rt_trace_u16(head, 16) != 2 then noop() else
+    let sections = load_i64(head, 40) in let each = rt_trace_u16(head, 58) in let number = rt_trace_u16(head, 60) in
+    let size = sections + each * number in let mapped = rt_map_file(fd, size) in
+    if mapped <= 0 || each < 64 then noop() else let image = ptr_from_i64(mapped) in
+    let table = loop (i = 0, found = 0) while found == 0 && i < number
+      next (i + 1, if rt_trace_u32(image, sections + i * each + 4) == 2 then sections + i * each else 0) yield found in
+    if table == 0 then noop() else
+    let symbols = load_i64(image, table + 24) in let count = load_i64(image, table + 32) / 24 in
+    let link = rt_trace_u32(image, table + 40) in
+    if link >= number || symbols <= 0 || symbols + count * 24 > size then noop() else
+    let names = load_i64(image, sections + link * each + 24) in
+    let walked = loop (at = frame, depth = 0) while at != 0 && depth < 64
+      next (let from = load_i64(ptr_from_i64(at), 8) in let up = load_i64(ptr_from_i64(at), 0) in
+            let name = rt_trace_symbol(image, symbols, count, names, from - 1) in
+            let more = if name == 0 then false else rt_trace_line(image, name) in
+            ; The caller's frame lies above this one on the same stack.
+            if !more || up <= at || up - at > 16777216 then 0 else up, depth + 1) yield depth in
+    noop()
+
 export effect fn ax_trap (message : ptr) -> unit
   = let prefix = rt_write_all(2, data("neo: trap: "), 11) in
-    let body = rt_puts(2, message) in let newline = rt_write_all(2, data("\n"), 1) in ax_exit(1)
+    let body = rt_puts(2, message) in let newline = rt_write_all(2, data("\n"), 1) in
+    let traced = rt_trace(load_i64(runtime_state(), 2040)) in ax_exit(1)
 
 ; Plain unaligned word loops let LLVM vectorize these into wide loads/stores.
 ; The compiler marks only these runtime definitions "no-builtins", so loop
@@ -424,7 +478,8 @@ export effect fn ax_usage (program : ptr, names : ptr) -> unit
 
 export effect fn ax_precondition_failed (predicate : ptr) -> unit
   = let prefix = rt_write_all(2, data("neo: precondition failed: "), 26) in
-    let p = rt_puts(2, predicate) in rt_write_all(2, data("\n"), 1)
+    let p = rt_puts(2, predicate) in let newline = rt_write_all(2, data("\n"), 1) in
+    rt_trace(load_i64(runtime_state(), 2040))
 
 effect fn rt_format_integer (buffer : ptr, end : i64, value : i64) -> i64
   = let negative = value < 0 in
@@ -541,12 +596,19 @@ effect fn rt_cloexec(fd:i64) -> i64
 ; SIGTERM blocked (std:signals, HTTP shutdown; fd+1@1728) the child unblocks
 ; them before exec; the rest of the signal mask is inherited.
 effect fn rt_spawn_exec(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64) -> i64
+  = rt_spawn_exec_in(path,argv,envp,stdio,stderr,null(),0)
+; As rt_spawn_exec. A directory that is not null becomes the child's working
+; directory before exec; group!=0 makes the child the leader of a new process
+; group. Either failing ends the child with exit 127, as a failed exec does.
+effect fn rt_spawn_exec_in(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64,directory:ptr,group:i64) -> i64
   = let pid=rt_result(fork_syscall()) in if pid!=0 then pid else
     let unblocked=if load_i64(runtime_state(),1728)==0 then 0 else
       let mask=stack_alloc(8) in let set=store_i64(mask,0,16386) in rt_signal_mask(rt_signal_unblock_mode(),mask,null()) in
+    let grouped=if group==0 then 0 else rt_setpgid(0,0) in
+    let moved=if directory==null() then 0 else rt_chdir(directory) in
     let input=if stdio<0 then 0 else rt_dup_stdio(stdio,0) in let output=if stdio<0 then 0 else rt_dup_stdio(stdio,1) in
     let error=if stderr<0 then 0 else rt_dup_stdio(stderr,2) in
-    let result=if input<0 || output<0 || error<0 then -1 else rt_exec(path,argv,envp) in
+    let result=if input<0 || output<0 || error<0 || grouped<0 || moved<0 then -1 else rt_exec(path,argv,envp) in
     let exited=ax_exit(127) in -1
 
 effect fn rt_socketpair(p:ptr) -> i64

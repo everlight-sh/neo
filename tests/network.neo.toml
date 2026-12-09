@@ -196,7 +196,8 @@ timeout = 300
 name = "async-pressure-epoll"
 file = "drivers/async_pressure.neo"
 env.NEO_HTTP_URING = "0"
-stdout = "PASS root I/O-to-stream handoff, partial admission rollback, and root failure before headers\nPASS 8 backpressured 8 MiB streams do not stall fast requests\nPASS exact 256-task admission bound and cancellation of every admitted task\nPASS slow-reader deadlines release task and result memory\nPASS graceful shutdown cancels held socket/timer continuations by deadline\n"
+env.NEO_HTTP_CONNECTIONS = "4096"
+stdout = "PASS root I/O-to-stream handoff, partial admission rollback, and root failure before headers\nPASS 8 backpressured 8 MiB streams do not stall fast requests\nPASS exact 2,048-task admission bound and cancellation of every admitted task\nPASS slow-reader deadlines release task and result memory\nPASS graceful shutdown cancels held socket/timer continuations by deadline\n"
 timeout = 300
 
 # A server with http_server_options on io_uring (multishot receives and a
@@ -245,7 +246,8 @@ timeout = 60
 [[test]]
 name = "async-pressure"
 file = "drivers/async_pressure.neo"
-stdout = "PASS root I/O-to-stream handoff, partial admission rollback, and root failure before headers\nPASS 8 backpressured 8 MiB streams do not stall fast requests\nPASS exact 256-task admission bound and cancellation of every admitted task\nPASS slow-reader deadlines release task and result memory\nPASS graceful shutdown cancels held socket/timer continuations by deadline\n"
+env.NEO_HTTP_CONNECTIONS = "4096"
+stdout = "PASS root I/O-to-stream handoff, partial admission rollback, and root failure before headers\nPASS 8 backpressured 8 MiB streams do not stall fast requests\nPASS exact 2,048-task admission bound and cancellation of every admitted task\nPASS slow-reader deadlines release task and result memory\nPASS graceful shutdown cancels held socket/timer continuations by deadline\n"
 timeout = 300
 
 # http_handoff.py: 1024 short-lived binary echoes from 32 concurrent clients.
@@ -546,3 +548,45 @@ file = "fixtures/ref_values/if_mixed.neo"
 reject = true
 exit = 1
 diagnostic = "branches differ: Ref<"
+
+# The TLS 1.3 server: keys, PEM and ClientHello parsing against frozen vectors.
+[[test]]
+name = "tls-server-keys"
+file = "drivers/network_vectors.neo"
+args = ["fixtures/tls_server_keys.neo", "vectors/tls_server/keys.in", "TLS server keys, PEM and ClientHello"]
+stdout = "TLS server keys, PEM and ClientHello: 226 cases OK\n"
+timeout = 300
+
+# The TLS 1.3 server against openssl, curl, Go's crypto/tls, the Neo client and
+# a hand-written client that misbehaves.
+[[test]]
+name = "tls-server"
+file = "drivers/tls_server_language.neo"
+stdout = "PASS openssl s_client: AES-128-GCM and ChaCha20-Poly1305, ALPN by server preference, SNI, HelloRetryRequest, KeyUpdate both ways, intermediate chain; P-256 only, AES-256 only and ALPN mismatch refused\nPASS curl: HTTPS GET over HTTP/1.1 with AES-128-GCM and with ChaCha20-Poly1305\nPASS Go crypto/tls: handshake, ALPN, intermediate chain, 1 MiB mirrored; P-256 only refused\nPASS Neo client: handshake and echo, SEC1 key, intermediate chain; a server under another root rejected\nPASS hand-written client: 29 cases: handshake, fragmented ClientHello, HelloRetryRequest, KeyUpdate; corrupted Finished and tag; no common suite, group, scheme, version or protocol; malformed, oversized and truncated ClientHellos; a stalled client\nPASS configuration: an RSA key, a key of another certificate and a missing chain are refused\n"
+timeout = 300
+
+# h2_mux_language: multiplexed HTTP/2 streams (http2_start, http2_next,
+# http2_exchange_all) against tests/fixtures/h2_mux_peer.go: Go net/http and
+# the peer's scripted frames (-raw).
+[[test]]
+name = "h2-mux-language"
+file = "drivers/h2_mux_language.neo"
+stdout = """
+PASS 8 requests in flight: answered in reverse order, in the time of the slowest
+PASS 3 MB downloads, a streamed body and 1.5 to 3 MB uploads at once, their DATA interleaved
+PASS http2_exchange_all: the same six as a batch
+PASS 20 requests with SETTINGS_MAX_CONCURRENT_STREAMS 4: none refused, 4 at a time
+PASS a stream reset by the server mid-body: the others complete and the connection goes on
+PASS GOAWAY mid-flight: streams up to its last id complete, queued ones are unprocessed (retry), no new stream starts
+PASS a stream the server never answers: the others complete, then the deadline ends the connection
+PASS a body over its limit, and a batch over its total: that stream is cancelled, the others complete
+PASS interleaved frames of three responses with padding, priority, CONTINUATION and PING
+PASS RST_STREAM on one of three streams: an error for it alone
+PASS GOAWAY with last stream 3 of 1, 3, 5, 7: two complete, two are unprocessed (retry)
+PASS send windows: a body waits for WINDOW_UPDATE while another stream completes; SETTINGS moves the window
+PASS never more streams open than SETTINGS_MAX_CONCURRENT_STREAMS 2
+PASS a malformed response (uppercase field name, wrong content-length) fails its stream only, with RST_STREAM
+PASS connection errors (WINDOW_UPDATE of 0, DATA on an idle stream, oversized frame, interrupted header block, bad HPACK)
+PASS a connection closed mid-response fails every stream in flight
+"""
+timeout = 600

@@ -1,0 +1,56 @@
+import "std:https_client"
+import "std:io"
+import "std:time"
+
+; The Neo client of the multiplexing benchmark: std:http2 streams on one TLS connection.
+;   client PORT CA.der small N K     N GETs of /small, K in flight (http2_start, http2_next)
+;   client PORT CA.der big ROUNDS K  ROUNDS times K GETs of /1m at once (http2_exchange_all)
+; With "-" for CA.der it speaks HTTP/2 over plain TCP (prior knowledge) instead of TLS.
+; Every body is received whole and its length checked. It prints
+; "requests=N ok=N bytes=B conns=1 ms=T".
+type Tally = { conn:Http2,started:i64,ok:i64,bytes:i64,over:bool }
+type Rounds = { conn:Http2,ok:i64,bytes:i64 }
+
+fn no_headers() -> Arr HttpHeader _ = arr(i in 0..0) HttpHeader { name="",value="" }
+; Starts a request while fewer than k are in flight, else takes the next event.
+effect(net,time,process) fn step<C>(io:HttpIO<C>,move t:Tally,authority:Arr u8 h,n:i64,k:i64,deadline:i64) -> Tally
+  = let conn=t.conn in
+    if t.started<n && http2_in_flight(conn)<k then
+      (let started=http2_start(conn,"GET","/small",authority,"",1048576,no_headers()) in t with { conn=started.conn,started=t.started+1,over=!started.ok }) else
+    let e=http2_next(io,conn,deadline) in let kind=e.kind in
+    if kind==http2_event_data() then t with { conn=e.conn,bytes=t.bytes+len(e.data) } else
+    if kind==http2_event_end() then t with { conn=e.conn,ok=t.ok+1 } else
+    if kind==http2_event_idle() || kind==http2_event_failed() then t with { conn=e.conn,over=true } else t with { conn=e.conn }
+effect(net,time,process) fn small<C>(io:HttpIO<C>,authority:Arr u8 h,n:i64,k:i64,deadline:i64) -> Rounds
+  = let t=loop(t=Tally { conn=http2_connection(),started=0,ok=0,bytes=0,over=false }) while !t.over next(step(io,t,authority,n,k,deadline)) yield t in
+    Rounds { conn=t.conn,ok=t.ok,bytes=t.bytes }
+fn counted(borrow responses:Arr Http2Response n,full:bool) -> i64
+  = loop(i=0,total=0) while i<n next(i+1,check i>=0 && i<n in
+      if !responses[i].response.ok || responses[i].response.status!=200 || len(responses[i].response.body)!=1048576 then total else
+      if full then total+1048576 else total+1) yield total
+effect(net,time,process) fn round<C>(io:HttpIO<C>,move r:Rounds,authority:Arr u8 h,k:i64,deadline:i64) -> Rounds
+  = let requests=check k>=0 in arr(i in 0..k) http2_request("GET","/1m") in let conn=r.conn in
+    let done=http2_exchange_all(io,conn,authority,requests,deadline,1048576,1073741824) in
+    r with { conn=done.conn,ok=r.ok+counted(done.responses,false),bytes=r.bytes+counted(done.responses,true) }
+effect(net,time,process) fn big<C>(io:HttpIO<C>,authority:Arr u8 h,rounds:i64,k:i64,deadline:i64) -> Rounds
+  = loop(i=0,r=Rounds { conn=http2_connection(),ok=0,bytes=0 }) while i<rounds next(i+1,round(io,r,authority,k,deadline)) yield r
+
+effect(net,time,process) fn run<C>(io:HttpIO<C>,large:bool,authority:Arr u8 h,n:i64,k:i64,deadline:i64,begun:i64) -> Arr u8 _
+  = let r=if large then big(io,authority,n,k,deadline) else small(io,authority,n,k,deadline) in let ended=monotonic_ms() in
+    concat("requests=",int_text(if large then n*k else n)," ok=",int_text(r.ok)," bytes=",int_text(r.bytes)," conns=1 ms=",int_text(ended.value-begun),
+      if r.conn.failure.code!=0 then concat(" failure=",r.conn.failure.message) else "","\n")
+effect(fs,net,time,process,env) fn main() -> unit
+  = let port=int_parse(cli_arg(1).value) in let trust=cli_arg(2) in let mode=cli_arg(3) in let n=int_parse(cli_arg(4).value) in let k=int_parse(cli_arg(5).value) in
+    check port.ok && trust.present && mode.present && n.ok && k.ok in
+    let plain=str_equal(trust.value,"-") in let der=fs_read(trust.value) in let roots=arr(i in 0..1) x509_parse(if der.ok then der.value else "") in
+    let timer=deadline_after(600000) in let deadline=timer.value in let begun=monotonic_ms() in
+    let large=str_equal(mode.value,"big") in let authority=concat("localhost:",int_text(port.value)) in
+    let out=using arena=new_arena(8) in
+      using socket=tcp_connect("127.0.0.1",port.value,deadline) in let connected=socket_status(socket) in let socket_ref=adopt(socket,arena) in
+      if !connected.ok then concat("connect failed: ",connected.error.message,"\n") else
+      if plain then run(http_socket_transport(socket_ref),large,authority,n.value,k.value,deadline,begun.value) else
+      using session=tls_connect_h2(borrow_ref(socket_ref),"localhost",roots,deadline,tls_no_ticket()) in
+      let secured=tls_status(session) in let h2=secured.ok && str_equal(tls_alpn(session),"h2") in let session_ref=adopt(session,arena) in
+      if !h2 then concat("no HTTP/2 over TLS: ",secured.error.message,"\n") else
+      run(http_tls_transport(socket_ref,session_ref),large,authority,n.value,k.value,deadline,begun.value) in
+    let printed=print_out(out) in let failed=str_find(out," ok=0 ").present || !str_starts(out,"requests=") in if failed then process_exit(1) else noop()

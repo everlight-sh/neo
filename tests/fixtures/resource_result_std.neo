@@ -1,0 +1,28 @@
+import "std:io"
+import "std:file"
+import "std:socket"
+import "std:result"
+import "std:time"
+; std:file and std:socket give an open as a Result holding the owner.
+; Prints "resource results OK".
+effect(fs) fn head(borrow path:Arr u8 _) -> Result<Arr u8 _,Error>
+  = let file=try_open_file(path,0)? in
+    let text=read_file(file,4) in
+    if text.ok then Ok::<Arr u8 _,Error>(text.value) else Err::<Arr u8 _,Error>(text.error)
+effect(fs) fn shown(borrow path:Arr u8 _) -> Arr u8 _
+  = match head(path) { Ok(text) => concat("read ",int_text(len(text))), Err(error) => concat("error ",int_text(error.code)) }
+; Opens leak nothing: far more rounds than the descriptor limit allows at once.
+effect(fs) fn rounds(n:i64) -> i64
+  = loop (i=0, good=0) while i<n
+      next (i+1,good+match try_open_file(if i%2==0 then "/dev/null" else "/no/such/file",0) { Ok(file) => 1, Err(_) => 0 }) yield good
+effect(net,time) fn dial(port:i64) -> Arr u8 _
+  = match try_tcp_connect("127.0.0.1",port,monotonic_ms().value+2000) {
+      Ok(socket) => (if socket_status(socket).ok then "connected" else "broken"), Err(error) => "refused" }
+effect(net,time) fn served() -> Arr u8 _
+  = match try_tcp_listen("127.0.0.1",0,8) {
+      Ok(listener) => dial(listener_port(listener).value), Err(error) => concat("no listener ",int_text(error.code)) }
+effect(fs,net,time) fn main() -> unit
+  = let a=shown("/dev/null") in let b=shown("/no/such/file") in let good=rounds(20000) in
+    let c=served() in let d=dial(1) in
+    let line=concat(a,"; ",b,"; ",int_text(good),"; ",c,"; ",d) in
+    let printed=print_out(if str_equal(line,"read 0; error 2; 10000; connected; refused") then "resource results OK\n" else concat(line,"\n")) in noop()

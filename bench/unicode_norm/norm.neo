@@ -1,0 +1,11 @@
+import "std:io"
+import "std:strings"
+import "std:unicode_norm"
+; Normalises the file named first, rounds times in the form given
+; (0 NFC, 1 NFD, 2 NFKC, 3 NFKD), and prints the bytes produced.
+effect fn main() -> unit
+  = let file=fs_read(cli_arg(1).value) in let form=int_parse(cli_arg(2).value) in let rounds=int_parse(cli_arg(3).value) in
+    check file.ok && form.ok && rounds.ok in
+    let total=loop (r=0, total=0) while r<rounds.value
+      next (r+1,total+len(unicode_normalize(file.value,form.value).value)) yield total in
+    let printed=print_out(concat(int_text(total),"\n")) in noop()

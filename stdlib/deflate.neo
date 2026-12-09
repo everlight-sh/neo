@@ -939,7 +939,7 @@ private fn gz_lazy(move s: GzLz, borrow bytes: Arr u8 n, cfg: GzCfg, borrow tabs
         byte_read_le(bytes, pos - 1, 1), pos, bytes, tabs)
     else GzLz { pos = pos + 1, plen = mlen, pdist = fdist, avail = true, ntok = ntok, start = start, chains = chains, toks = toks, w = w }
 
-private fn gz_lz(move w: GzOut, borrow bytes: Arr u8 n, level: i64) -> GzOut
+private fn gz_lz(move w: GzOut, borrow bytes: Arr u8 n, level: i64, last: bool) -> GzOut
   = let cfg = gz_config(level) in let tabs = gz_tables() in
     let window = if n < 32768 then n + 1 else 32768 in
     let syms = if n < 16383 then n + 1 else 16383 in
@@ -949,7 +949,7 @@ private fn gz_lz(move w: GzOut, borrow bytes: Arr u8 n, level: i64) -> GzOut
       else loop(s = init) while s.pos < n next(gz_lazy(s, bytes, cfg, tabs)) yield s in
     let s = if s.avail then gz_push(s, byte_read_le(bytes, n - 1, 1), n, bytes, tabs) else s in
     let toks = s.toks in let ntok = s.ntok in let start = s.start in let w = s.w in
-    gz_block(w, toks, ntok, bytes, start, n, true, tabs)
+    gz_block(w, toks, ntok, bytes, start, n, last, tabs)
 
 ; ---- Encoders ---------------------------------------------------------------
 
@@ -965,7 +965,7 @@ private fn gz_open(n: i64, level: i64, size: i64, low: i64, high: i64) -> GzOut
     let out = byte_write_le(out, 0, low, 8) in
     GzOut { out = byte_write_le(out, 8, high, 2), olen = size, acc = 0, nbits = 0 }
 private fn gz_deflate(move w: GzOut, borrow bytes: Arr u8 n, level: i64) -> GzOut
-  = let w = if level == 0 then gz_stored(gz_room(w, gz_block_room(n)), bytes, 0, n, true) else gz_lz(w, bytes, level) in
+  = let w = if level == 0 then gz_stored(gz_room(w, gz_block_room(n)), bytes, 0, n, true) else gz_lz(w, bytes, level, true) in
     gz_room(gz_align(w), 8)
 private fn gz_append(move w: GzOut, value: i64, width: i64) -> GzOut
   = let olen = w.olen in let out = w.out in
@@ -997,3 +997,88 @@ fn gzip_encode(borrow bytes: Arr u8 n, level: i64) -> BytesResult
     let xfl = if level == 9 then 2 else if level == 1 then 4 else 0 in
     let w = gz_deflate(gz_open(n, level, 10, 559903, xfl + 65280), bytes, level) in
     gz_result(gz_append(gz_append(w, crc32(bytes), 4), bit_and(n, 4294967295), 4))
+
+; ---- Streams ----------------------------------------------------------------
+
+; Compressing in pieces. deflate_part gives one piece as whole blocks that end
+; on a byte boundary (a sync flush), so everything written so far can be
+; decoded as it stands; deflate_last gives the two bytes that end the stream.
+; Joined in order they are one raw DEFLATE stream. A match does not reach back
+; into an earlier piece: pieces of 64 KiB and up compress like a single call.
+fn deflate_part(borrow bytes: Arr u8 n, level: i64) -> BytesResult
+  = if gz_invalid(n, level) then gz_reject(level) else
+    let w = gz_open(n, level, 0, 0, 0) in
+    let w = if n == 0 then w else if level == 0 then gz_stored(gz_room(w, gz_block_room(n)), bytes, 0, n, false) else gz_lz(w, bytes, level, false) in
+    gz_result(gz_append(gz_align(gz_bits(gz_room(w, 16), 0, 3)), 4294901760, 4))
+fn deflate_last() -> Arr u8 _ = "\x03\x00"
+
+; A gzip member written in pieces: gzip_first gives the header, gzip_part a
+; piece of the body, gzip_last the trailer.
+type GzipWriter = { level: i64, crc: i64, size: i64 }
+type GzipPart = { writer: GzipWriter, result: BytesResult }
+fn gzip_writer(level: i64) -> GzipWriter = GzipWriter { level = level, crc = 4294967295, size = 0 }
+fn gzip_first(borrow writer: GzipWriter) -> Arr u8 _
+  = if writer.level == 9 then "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff" else if writer.level == 1 then "\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\xff" else "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
+fn gzip_part(writer: GzipWriter, borrow bytes: Arr u8 n) -> GzipPart
+  = let part = deflate_part(bytes, writer.level) in
+    if !part.ok then GzipPart { writer = writer, result = part } else
+    GzipPart { writer = GzipWriter { level = writer.level, crc = crc_range(writer.crc, bytes, 0, n), size = writer.size + n }, result = part }
+fn gzip_last(writer: GzipWriter) -> Arr u8 _
+  = let tail = arr(i in 0..10) u8(0) in
+    byte_write_le(byte_write_le(byte_write_le(tail, 0, 3, 2), 2, bit_xor(writer.crc, 4294967295), 4), 6, bit_and(writer.size, 4294967295), 4)
+; Where the body of a gzip member starts: the size of its header.
+fn gzip_body_start(borrow bytes: Arr u8 n) -> IntResult = gzip_header(bytes, 0)
+
+; Decompressing a raw DEFLATE stream in pieces. inflate_part takes the next
+; bytes and gives what they add to the output. Output comes a block at a time:
+; a block is decoded once all of it has arrived (one cut short waits for the
+; next piece, and past 64 KiB waiting it is tried again each time an eighth
+; more has come). `limit` bounds the whole output.
+type Inflater = { status: i64, pending: Arr u8 _, bit: i64, out: Arr u8 _, olen: i64, sent: i64, total: i64, limit: i64, tried: i64,
+  lit: DflHuff, dist: DflHuff, fixed: bool }
+type InflatePart = { state: Inflater, bytes: Arr u8 _ }
+fn inflater(limit: i64) -> Inflater
+  = Inflater { status = if limit < 0 then -13 else 1, pending = "", bit = 0, out = arr(i in 0..65552) u8(0), olen = 0, sent = 0, total = 0,
+      limit = if limit < 0 then 0 else dfl_cap(limit), tried = 0, lit = dfl_no_huff(), dist = dfl_no_huff(), fixed = false }
+; True once the final block has been decoded.
+fn inflate_done(borrow state: Inflater) -> bool = state.status == 2
+; The error that stopped the stream, if one did.
+fn inflate_error(borrow state: Inflater) -> Error
+  = if state.status >= 0 then no_error() else dfl_error(state.status, shift_right(state.bit, 3)).error
+; The bytes given after the end of the stream (a trailer, the next member).
+fn inflate_rest(borrow state: Inflater) -> Arr u8 _
+  = if state.status != 2 then "" else let from = shift_right(state.bit + 7, 3) in let size = len(state.pending) in
+    if from >= size then "" else byte_slice(state.pending, from, size)
+private type InflateRound = { s: DflStream, more: bool }
+private fn inflate_round(move r: InflateRound, borrow input: Arr u8 n, allow: i64) -> InflateRound
+  = let s = r.s in let pos = s.run.pos in let olen = s.run.olen in
+    let t = dfl_step(s, input, 0, allow) in
+    let status = t.run.status in let reached = t.run.pos in
+    if (status == 1 || status == 2) && reached <= n * 8 then InflateRound { s = t, more = status == 1 } else
+    if status == -1 || reached > n * 8 || (status < 0 && status != -13 && n * 8 - reached < 64) || status == 0 then
+      ; Cut short: back to the start of this block, to wait for more.
+      (let lit = t.lit in let dist = t.dist in let fixed = t.fixed in let out = t.run.out in
+       InflateRound { s = DflStream { run = DflRun { out = out, olen = olen, pos = pos, status = 1, last = false }, lit = lit, dist = dist, fixed = fixed }, more = false })
+    else InflateRound { s = t, more = false }
+fn inflate_part(move state: Inflater, borrow bytes: Arr u8 n) -> InflatePart
+  = if state.status != 1 then
+      (if state.status == 2 && n > 0 then let pending = concat(state.pending, bytes) in InflatePart { state = state with { pending = pending }, bytes = "" } else InflatePart { state = state, bytes = "" })
+    else
+    let pending = concat(state.pending, bytes) in let size = len(pending) in
+    if size > 65536 && size - state.tried < shift_right(state.tried, 3) then InflatePart { state = state with { pending = pending }, bytes = "" } else
+    let start = state.olen in let allow = start + (state.limit - state.total) in
+    let lit = state.lit in let dist = state.dist in let out = state.out in
+    let first = InflateRound { s = DflStream { run = DflRun { out = out, olen = start, pos = state.bit, status = 1, last = false }, lit = lit, dist = dist, fixed = state.fixed }, more = true } in
+    let done = loop(r = first) while r.more next(inflate_round(r, pending, allow)) yield r in
+    let run = done.s.run in let status = run.status in let pos = run.pos in let olen = run.olen in
+    let lit = done.s.lit in let dist = done.s.dist in let fixed = done.s.fixed in
+    let grown = if olen > start then byte_slice(run.out, start, olen) else "" in
+    ; Past 128 KiB of output held, keep the last 32 KiB: all a match can reach.
+    let trim = olen > 131072 in
+    let kept = if trim then concat(byte_slice(run.out, olen - 32768, olen), arr(i in 0..65552) u8(0)) else run.out in
+    ; Whole bytes that were decoded leave the input.
+    let used = if status == 2 then 0 else shift_right(pos, 3) in
+    let rest = if used <= 0 then pending else if used >= size then "" else byte_slice(pending, used, size) in
+    InflatePart { state = Inflater { status = status, pending = rest, bit = pos - used * 8, out = kept, olen = if trim then 32768 else olen, sent = 0,
+        total = state.total + (olen - start), limit = state.limit, tried = if status == 1 && pos - used * 8 < len(rest) * 8 then len(rest) else 0, lit = lit, dist = dist, fixed = fixed },
+      bytes = grown }

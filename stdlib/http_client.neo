@@ -133,12 +133,19 @@ private effect(net,time) fn http_stream_step(socket:Socket,move reader:HttpReade
 effect(net,time) fn http_read_next(socket:Socket,move reader:HttpReader,deadline:i64) -> HttpReader
   = loop(state=reader with { chunk="" }) while state.ok && !state.done && len(state.chunk)==0
       next(http_stream_step(socket,state,deadline)) yield state
+; The Host header value for a host and port: an IPv6 literal goes in square
+; brackets (RFC 3986), with or without them in host.
+fn http_authority(host:Arr u8 n,port:i64) -> Arr u8 _
+  = if n>0 && str_byte(host,0)!=91 && str_find(host,":").present then concat("[",host,"]:",int_text(port)) else concat(host,":",int_text(port))
+; The host as a name or address without the square brackets of an IPv6 literal.
+fn http_bare_host(host:Arr u8 n) -> Arr u8 _
+  = if n>=2 && str_byte(host,0)==91 && str_byte(host,n-1)==93 then str_slice(host,1,n-1) else host
 effect(fs,net,time,process) fn http_request(host:Arr u8 n,port:i64,method:Arr u8 m,path:Arr u8 k,body:Arr u8 q,timeout:i64,limit:i64) -> HttpResult
   = let timer=deadline_after(timeout) in if !timer.ok then net_error(timer.error.code,timer.error.message) else
-    let address=dns_lookup(host,timer.value) in if !address.ok then net_error(address.error.code,address.error.message) else
-    using socket=tcp_connect_ipv4(dns_address(address.value),port,timer.value) in
+    let address=dns_lookup_any(host,timer.value) in if !address.ok then net_error(address.error.code,address.error.message) else
+    using socket=tcp_connect_address(address.value,port,timer.value) in
       let connected=socket_status(socket) in if !connected.ok then net_error(connected.error.code,connected.error.message) else
-      let reader=http_read_length_body(socket,http_start(socket,method,path,concat(host,":",int_text(port)),body,timer.value,limit),timer.value) in
+      let reader=http_read_length_body(socket,http_start(socket,method,path,http_authority(host,port),body,timer.value,limit),timer.value) in
       loop(state=reader,out="") while state.ok && !state.done
         next(http_read_next(socket,state,timer.value),http_body_append(out,state.chunk)) yield
           if !state.ok then net_error(state.error.code,state.error.message) else
