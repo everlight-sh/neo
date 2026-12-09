@@ -1,0 +1,57 @@
+; std:mailbox: eight sender processes and one receiver over a mailbox of four
+; places. Every message arrives whole and once, each sender's in its order.
+import "std:io"
+import "std:strings"
+import "std:mailbox"
+import "std:cancel"
+import "std:time"
+fn senders() -> i64 = 8
+fn each() -> i64 = 2000
+; A message: the sender, its number, and a body whose length and bytes follow from both.
+fn message(sender:i64, number:i64) -> Arr u8 _
+  = let extra=(sender*131+number*17)%3000 in let size=16+(if extra>0 then extra else 0) in
+    arr(i in 0..size) if i<8 then u8(bit_and(shift_right(sender,i*8),255)) else if i<16 then u8(bit_and(shift_right(number,(i-8)*8),255)) else u8((sender+number+i)%256)
+fn word(borrow bytes:Arr u8 n, at:i64) -> i64
+  = loop (i=0, value=0) while i<8 next (i+1,if at+i>=0 && at+i<n then bit_or(value,shift_left(i64(bytes[at+i]),i*8)) else value) yield value
+fn intact(borrow bytes:Arr u8 n) -> bool
+  = let sender=word(bytes,0) in let number=word(bytes,8) in
+    n==16+(sender*131+number*17)%3000 &&
+    loop (i=16, good=true) while good && i<n next (i+1,check i>=0 in i64(bytes[i])==(sender+number+i)%256) yield good
+effect(fs,process,time,unsafe) fn send_all(borrow box:Mailbox, sender:i64, borrow stop:Cancellation) -> i64
+  = let deadline=deadline_after(60000) in
+    loop (i=0, failed=0) while failed==0 && i<each()
+      next (i+1,let sent=mailbox_send(box,message(sender,i),deadline.value,stop) in if sent.ok then 0 else 1) yield failed
+effect(fs,process,time,unsafe) fn start(borrow box:Mailbox, borrow stop:Cancellation, sender:i64) -> i64
+  = let forked=process_fork() in check forked.ok in
+    if forked.value==0 then let failed=send_all(box,sender,stop) in let gone=process_exit(failed) in 0 else forked.value
+type Seen = { due:Arr i64 _, count:i64, good:bool }
+effect(fs,process,time,unsafe) fn main() -> unit
+  = using stop=new_cancellation() in using box=new_mailbox(4) in
+    ; Within one process first: full, empty, sizes, order.
+    let a=mailbox_try_send(box,"one").ok && mailbox_try_send(box,"").ok && mailbox_try_send(box,"three").ok && mailbox_try_send(box,"four").ok in
+    let full=mailbox_try_send(box,"five") in let b=!full.ok && full.error.code==11 && mailbox_waiting(box)==4 in
+    let big=mailbox_try_send(box,arr(i in 0..4097) u8(0)) in let c=!big.ok && big.error.code==90 in
+    let first=mailbox_try_receive(box) in let second=mailbox_try_receive(box) in let third=mailbox_try_receive(box) in let fourth=mailbox_try_receive(box) in
+    let d=first.ok && str_equal(first.value,"one") && second.ok && len(second.value)==0 && third.ok && str_equal(third.value,"three") && fourth.ok && str_equal(fourth.value,"four") in
+    let empty=mailbox_try_receive(box) in let e=!empty.ok && empty.error.code==11 in
+    let soon=deadline_after(20) in let late=mailbox_receive(box,soon.value,stop) in let f=!late.ok && late.error.code==110 in
+    ; Then eight processes sending at once.
+    let pids=loop (i=0, pids=arr(k in 0..8) 0) while i<8
+      next (i+1,let pid=start(box,stop,i) in arr(k in 0..len(pids)) if k==i then pid else pids[k]) yield pids in
+    let deadline=deadline_after(60000) in let total=senders()*each() in
+    let seen=loop (s=Seen { due=arr(i in 0..8) 0, count=0, good=true }) while s.good && s.count<total
+      next (let got=mailbox_receive(box,deadline.value,stop) in
+        if !got.ok || !intact(got.value) then s with { good=false } else
+        let sender=word(got.value,0) in let number=word(got.value,8) in
+        if sender<0 || sender>=len(s.due) then s with { good=false } else
+        if s.due[sender]!=number then s with { good=false } else
+        s with { due=arr(i in 0..len(s.due)) if i==sender then number+1 else s.due[i], count=s.count+1 }) yield s in
+    let exits=loop (i=0, bad=0) while i<len(pids) next (i+1,check i>=0 in let waited=process_wait(pids[i]) in if waited.ok && waited.value==0 then bad else bad+1) yield bad in
+    let g=seen.good && seen.count==total && exits==0 && mailbox_waiting(box)==0 in
+    ; Closed: what is queued still arrives, then the receiver and the senders are told.
+    let queued=mailbox_try_send(box,"last") in let closing=mailbox_close(box) in let refused=mailbox_try_send(box,"late") in
+    let last=mailbox_try_receive(box) in let ended=mailbox_receive(box,deadline.value,stop) in
+    let h=queued.ok && !refused.ok && refused.error.code==32 && last.ok && str_equal(last.value,"last") && !ended.ok && ended.error.code==32 in
+    let shown=print_out(if a && b && c && d && e && f && g && h then "mailbox OK\n" else
+      concat("mailbox failed: ",if a then "" else "a",if b then "" else "b",if c then "" else "c",if d then "" else "d",if e then "" else "e",
+        if f then "" else "f",if g then "" else "g",if h then "" else "h"," count ",int_text(seen.count),"\n")) in noop()

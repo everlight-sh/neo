@@ -1,0 +1,4 @@
+import "std:io"
+import "std:callback"
+effect fn main() -> unit
+  = let prefix="> " in let show=effect fn(text:Arr u8 _) -> i64 = let shown=print_out(concat(prefix,text)) in 0 in noop()

@@ -1,0 +1,4 @@
+import "std:callback"
+fn apply<C>(f:Closure<C,i64,i64>) -> i64 = closure_apply(f,1)
+; A function that uses nothing from outside is a plain function value, not a closure.
+fn main() -> i64 = apply(fn(a:i64) -> i64 = a+1)

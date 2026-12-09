@@ -1,0 +1,12 @@
+import "std:io"
+import "interface_shapes.neo"
+; Interface values across modules: the interface and one implementation are
+; in interface_shapes.neo, another implementation is here, and both types
+; share one array. Prints "interface values across modules OK".
+type Strip = { length:f64 }
+impl Shape for Strip { fn area(s:Strip) -> f64 = s.length*0.5 }
+fn sum_areas(borrow shapes:Arr dyn Shape n) -> f64 = loop (i=0, all=0.0) while i<n next (i+1,check i>=0 in all+area(shapes[i])) yield all
+effect(fs) fn main() -> unit
+  = let shapes=arr(i in 0..4) if i%2==0 then Shape(Strip { length=f64(i+2) }) else Shape(Square { side=f64(i) }) in
+    let total=i64(sum_areas(shapes)) in
+    let printed=print_out(if total==13 then "interface values across modules OK\n" else concat(int_text(total),"\n")) in noop()

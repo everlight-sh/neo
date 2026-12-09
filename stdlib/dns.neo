@@ -2,7 +2,11 @@ import "std:socket"
 import "std:random"
 
 type DnsName = { ok:bool, offset:i64, value:Arr u8 _ }
-type DnsRecord = { ok:bool, offset:i64, owner:Arr u8 _, kind:i64, data:Arr u8 _ }
+; ttl: the record's time to live in seconds (0 when the wire value has its top bit set).
+type DnsRecord = { ok:bool, offset:i64, owner:Arr u8 _, kind:i64, data:Arr u8 _, ttl:i64 }
+; An address (4 or 16 bytes) and for how many seconds it may be kept: the least
+; time to live of the records that led to it.
+type DnsAnswer = { ok:bool, address:Arr u8 _, ttl:i64, error:Error }
 type DnsWire = { bytes:Arr u8 _, done:bool, error:i64 }
 fn dns_u16(bytes:Arr u8 n,at:i64) -> i64
   = if at<0 || at>=n-1 then -1 else str_byte(bytes,at)*256+str_byte(bytes,at+1)
@@ -35,32 +39,47 @@ fn dns_name(wire:Arr u8 n,start:i64) -> DnsName
       yield DnsName { ok=valid && done && len(out)<=253, offset=stop, value=out }
 fn dns_record(wire:Arr u8 n,start:i64) -> DnsRecord
   = let owner=dns_name(wire,start) in let at=owner.offset in
-    if !owner.ok || at<0 || at>n-10 then DnsRecord { ok=false,offset=n,owner="",kind=0,data="" } else
+    if !owner.ok || at<0 || at>n-10 then DnsRecord { ok=false,offset=n,owner="",kind=0,data="",ttl=0 } else
       let size=dns_u16(wire,at+8) in let kind=dns_u16(wire,at) in let class=dns_u16(wire,at+2) in let end=at+10+size in
       let alias=if kind==5 && class==1 then dns_name(wire,at+10) else DnsName { ok=true,offset=end,value="" } in
+      let high=dns_u16(wire,at+4) in let low=dns_u16(wire,at+6) in
       DnsRecord { ok=size>=0 && end<=n && alias.ok && alias.offset==end,offset=end,owner=owner.value,
-        kind=if class==1 then kind else 0,data=if kind==5 then alias.value else str_slice(wire,at+10,end) }
+        kind=if class==1 then kind else 0,data=if kind==5 then alias.value else str_slice(wire,at+10,end),
+        ttl=if high<0 || low<0 || high>=32768 then 0 else high*65536+low }
 fn dns_parse(wire:Arr u8 n,id:i64,host:Arr u8 m) -> BytesResult = dns_parse_kind(wire,id,host,1)
+private fn dns_no_answer(code:i64,message:Arr u8 n) -> DnsAnswer = DnsAnswer { ok=false,address="",ttl=0,error=Error { code=code,message=message,position=0 } }
+private fn dns_no_records() -> Arr DnsRecord _ = arr(j in 0..0) DnsRecord { ok=false,offset=0,owner="",kind=0,data="",ttl=0 }
+private type DnsHop = { alias:Arr u8 _, address:Arr u8 _, ttl:i64 }
+private type DnsChain = { name:Arr u8 _, ttl:i64, done:bool, address:Arr u8 _ }
+; What the records say about name: its address of the wanted type (the last such
+; record) or the name it is an alias of.
+private fn dns_hop(borrow rows:Arr DnsRecord r,borrow name:Arr u8 n,kind:i64,size:i64) -> DnsHop
+  = loop(i=0,hop=DnsHop { alias="",address="",ttl=0 }) while i<r next(i+1,check i>=0 && i<r in
+      if !str_equal(rows[i].owner,name) then hop else
+      if rows[i].kind==kind && len(rows[i].data)==size then DnsHop { alias=hop.alias,address=rows[i].data,ttl=rows[i].ttl } else
+      if rows[i].kind==5 && len(hop.address)==0 then DnsHop { alias=rows[i].data,address="",ttl=rows[i].ttl } else hop) yield hop
+private fn dns_chain_step(borrow rows:Arr DnsRecord r,move chain:DnsChain,kind:i64,size:i64) -> DnsChain
+  = let hop=dns_hop(rows,chain.name,kind,size) in let least=if hop.ttl<chain.ttl then hop.ttl else chain.ttl in
+    if len(hop.address)>0 then DnsChain { name=chain.name,ttl=least,done=true,address=hop.address } else
+    if len(hop.alias)==0 then chain with { done=true } else DnsChain { name=hop.alias,ttl=least,done=false,address="" }
 ; The first address of the wanted type (1: 4 bytes, 28: 16 bytes) for host,
-; following CNAME records in the same response.
-fn dns_parse_kind(wire:Arr u8 n,id:i64,host:Arr u8 m,kind:i64) -> BytesResult
-  = let size=if kind==28 then 16 else 4 in if n<12 || dns_u16(wire,0)!=id || bit_and(dns_u16(wire,2),32768)==0 || bit_and(dns_u16(wire,2),30720)!=0 then bytes_error(1,"invalid DNS response header",0) else
-    if bit_and(dns_u16(wire,2),512)!=0 then bytes_error(90,"DNS response requires TCP",0) else
-    if bit_and(dns_u16(wire,2),15)!=0 then bytes_error(2,"DNS server returned an error",0) else
+; following CNAME records in the same response, with its time to live.
+fn dns_answer_kind(wire:Arr u8 n,id:i64,host:Arr u8 m,kind:i64) -> DnsAnswer
+  = let size=if kind==28 then 16 else 4 in if n<12 || dns_u16(wire,0)!=id || bit_and(dns_u16(wire,2),32768)==0 || bit_and(dns_u16(wire,2),30720)!=0 then dns_no_answer(1,"invalid DNS response header") else
+    if bit_and(dns_u16(wire,2),512)!=0 then dns_no_answer(90,"DNS response requires TCP") else
+    if bit_and(dns_u16(wire,2),15)!=0 then dns_no_answer(2,"DNS server returned an error") else
     let question=dns_name(wire,12) in let count=dns_u16(wire,6) in
     if dns_u16(wire,4)!=1 || !question.ok || !str_equal(question.value,host) || dns_u16(wire,question.offset)!=kind || dns_u16(wire,question.offset+2)!=1 || count<0 || count>128 then
-      bytes_error(1,"invalid DNS response question or answer count",0) else
-    let rows=loop(i=0,at=question.offset+4,valid=true,records=arr(j in 0..0) DnsRecord { ok=false,offset=0,owner="",kind=0,data="" }) while valid && i<count
+      dns_no_answer(1,"invalid DNS response question or answer count") else
+    let rows=loop(i=0,at=question.offset+4,valid=true,records=dns_no_records()) while valid && i<count
       next(i+1,dns_record(wire,at).offset,dns_record(wire,at).ok,push(records,dns_record(wire,at))) yield
-        if valid then records else arr(j in 0..0) DnsRecord { ok=false,offset=0,owner="",kind=0,data="" } in
-    loop(step=0,name=host,done=false,result=bytes_error(2,if kind==28 then "DNS name has no IPv6 address" else "DNS name has no IPv4 address",0)) while !done && step<16
-      next(step+1,
-        loop(i=0,alias=name) while i<len(rows)
-          next(i+1,check i>=0 && i<len(rows) in if rows[i].kind==5 && str_equal(rows[i].owner,name) then rows[i].data else alias) yield alias,
-        loop(i=0,found=false) while !found && i<len(rows)
-          next(i+1,check i>=0 && i<len(rows) in rows[i].kind==kind && len(rows[i].data)==size && str_equal(rows[i].owner,name)) yield found,
-        loop(i=0,address=result) while i<len(rows)
-          next(i+1,check i>=0 && i<len(rows) in if rows[i].kind==kind && len(rows[i].data)==size && str_equal(rows[i].owner,name) then bytes_ok(rows[i].data) else address) yield address) yield result
+        if valid then records else dns_no_records() in
+    let chain=loop(step=0,chain=DnsChain { name=host,ttl=2147483647,done=false,address="" }) while !chain.done && step<16
+      next(step+1,dns_chain_step(rows,chain,kind,size)) yield chain in
+    if len(chain.address)==size then DnsAnswer { ok=true,address=chain.address,ttl=chain.ttl,error=no_error() } else
+      dns_no_answer(2,if kind==28 then "DNS name has no IPv6 address" else "DNS name has no IPv4 address")
+fn dns_parse_kind(wire:Arr u8 n,id:i64,host:Arr u8 m,kind:i64) -> BytesResult
+  = let answer=dns_answer_kind(wire,id,host,kind) in if answer.ok then bytes_ok(answer.address) else bytes_error(answer.error.code,answer.error.message,0)
 ; The text of a 4-byte or 16-byte address; empty for any other size.
 fn dns_address(bytes:Arr u8 n) -> Arr u8 _ = net_address_text(bytes)
 effect(fs) fn dns_resolver() -> BytesResult
@@ -97,16 +116,26 @@ effect(net,time,process) fn dns_lookup_at_key(host:Arr u8 n,server:Arr u8 m,port
 ; One query for a record type: 1 gives an IPv4 address (4 bytes), 28 an IPv6
 ; address (16 bytes). An address literal of that family is returned as it is.
 effect(net,time,process) fn dns_lookup_kind_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,kind:i64,deadline:i64,identity:i64) -> BytesResult
-  = if kind!=1 && kind!=28 then bytes_error(22,"unsupported DNS record type",0) else
-    if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_address(name) in
-    if len(literal)==(if kind==28 then 16 else 4) then bytes_ok(literal) else
-    if len(literal)>0 then bytes_error(2,"address literal of the other family",0) else
-    if !dns_hostname(name) then bytes_error(22,"invalid DNS hostname",0) else
-      let entropy=random_bytes(2) in if !entropy.ok then entropy else let id=dns_u16(entropy.value,0) in
+  = let answer=dns_resolve_kind_at_key(host,server,port,kind,deadline,identity) in if answer.ok then bytes_ok(answer.address) else bytes_error(answer.error.code,answer.error.message,0)
+; As dns_lookup_kind_at_key, with the answer's time to live. An address literal
+; is returned with a day.
+effect(net,time,process) fn dns_resolve_kind_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,kind:i64,deadline:i64,identity:i64) -> DnsAnswer
+  = if kind!=1 && kind!=28 then dns_no_answer(22,"unsupported DNS record type") else
+    if net_is_cancelled(identity) then dns_no_answer(125,"DNS cancelled") else let name=dns_normalize(host) in let literal=net_address(name) in
+    if len(literal)==(if kind==28 then 16 else 4) then DnsAnswer { ok=true,address=literal,ttl=86400,error=no_error() } else
+    if len(literal)>0 then dns_no_answer(2,"address literal of the other family") else
+    if !dns_hostname(name) then dns_no_answer(22,"invalid DNS hostname") else
+      let entropy=random_bytes(2) in if !entropy.ok then dns_no_answer(entropy.error.code,entropy.error.message) else let id=dns_u16(entropy.value,0) in
       let query=concat(dns_word(id),"\x01\0\0\x01\0\0\0\0\0\0",dns_question_kind(name,kind)) in
-      let wire=dns_udp_key(server,port,query,deadline,identity) in if !wire.ok then wire else
-      let parsed=dns_parse_kind(wire.value,id,name,kind) in if parsed.ok || parsed.error.code!=90 then parsed else
-        let tcp=dns_tcp_key(server,port,query,deadline,identity) in if !tcp.ok then tcp else dns_parse_kind(tcp.value,id,name,kind)
+      let wire=dns_udp_key(server,port,query,deadline,identity) in if !wire.ok then dns_no_answer(wire.error.code,wire.error.message) else
+      let parsed=dns_answer_kind(wire.value,id,name,kind) in if parsed.ok || parsed.error.code!=90 then parsed else
+        let tcp=dns_tcp_key(server,port,query,deadline,identity) in if !tcp.ok then dns_no_answer(tcp.error.code,tcp.error.message) else dns_answer_kind(tcp.value,id,name,kind)
+; As dns_lookup_any_at_key, with the answer's time to live.
+effect(net,time,process) fn dns_resolve_any_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64,identity:i64) -> DnsAnswer
+  = let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then DnsAnswer { ok=true,address=literal,ttl=86400,error=no_error() } else
+    let first=dns_resolve_kind_at_key(name,server,port,1,deadline,identity) in if first.ok || first.error.code!=2 then first else
+    let second=dns_resolve_kind_at_key(name,server,port,28,deadline,identity) in if second.ok || second.error.code!=2 then second else
+      dns_no_answer(2,"DNS name has no address")
 ; An address of either family: the IPv4 address when the name has one,
 ; otherwise its IPv6 address. An address literal of either family is returned
 ; as it is. The result is 4 or 16 bytes; tcp_connect_address takes both.
@@ -141,3 +170,71 @@ effect(net,time,process) fn dns_lookup_any_at(host:Arr u8 n,server:Arr u8 m,port
 effect(fs,net,time,process) fn dns_lookup_any(host:Arr u8 n,deadline:i64) -> BytesResult = dns_lookup_any_key(host,deadline,0)
 effect(fs,net,time,process) fn dns_lookup_any_cancel(host:Arr u8 n,deadline:i64,cancellation:Cancellation) -> BytesResult
   = dns_lookup_any_key(host,deadline,cancellation_identity(cancellation))
+effect(net,time,process) fn dns_resolve_any_at(host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64) -> DnsAnswer = dns_resolve_any_at_key(host,server,port,deadline,0)
+; The system resolver's answer for either family, with its time to live.
+effect(fs,net,time,process) fn dns_resolve_any(host:Arr u8 n,deadline:i64) -> DnsAnswer
+  = let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then DnsAnswer { ok=true,address=literal,ttl=86400,error=no_error() } else
+    let resolver=dns_resolver() in if !resolver.ok then dns_no_answer(resolver.error.code,resolver.error.message) else dns_resolve_any_at_key(name,resolver.value,53,deadline,0)
+
+; ---- Cache --------------------------------------------------------------------
+
+; Answers kept for their time to live. The cache is a value: a lookup returns
+; the cache to use next. An answer is kept for its time to live, but at least
+; `least` and at most `most` milliseconds; "no such name" and "no address"
+; (error code 2) are kept for `negative` milliseconds; other failures, such as
+; a timeout, are not kept. When the cache is full the entry that expires
+; soonest gives way. hits and misses count lookups answered from the cache and
+; by a query; address literals count as neither.
+type DnsCacheEntry = { name:Arr u8 _, address:Arr u8 _, until:i64, code:i64, message:Arr u8 _ }
+type DnsCache = { entries:Arr DnsCacheEntry _, capacity:i64, least:i64, most:i64, negative:i64, hits:i64, misses:i64 }
+type DnsCached = { cache:DnsCache, address:BytesResult }
+; capacity: 1 to 4,096 names (other values give 64).
+fn dns_cache(capacity:i64) -> DnsCache
+  = DnsCache { entries=arr(i in 0..0) DnsCacheEntry { name="",address="",until=0,code=0,message="" },
+      capacity=if capacity<1 || capacity>4096 then 64 else capacity,least=5000,most=3600000,negative=5000,hits=0,misses=0 }
+private fn dns_cache_find(borrow entries:Arr DnsCacheEntry e,borrow name:Arr u8 n) -> i64
+  = loop(i=0,found= -1) while found<0 && i<e next(i+1,check i>=0 && i<e in if str_equal(entries[i].name,name) then i else -1) yield found
+private fn dns_cache_soonest(borrow entries:Arr DnsCacheEntry e) -> i64
+  = loop(i=0,best=0,least=9223372036854775807) while i<e next(i+1,check i>=0 && i<e in if entries[i].until<least then i else best,
+      check i>=0 && i<e in if entries[i].until<least then entries[i].until else least) yield best
+private fn dns_cache_put(cache:DnsCache,entry:DnsCacheEntry) -> DnsCache
+  = let count=len(cache.entries) in let known=dns_cache_find(cache.entries,entry.name) in
+    let at=if known>=0 then known else if count<cache.capacity then count else dns_cache_soonest(cache.entries) in
+    if at>=count then cache with { entries=push(cache.entries,entry) } else
+      cache with { entries=arr(i in 0..count) check i>=0 && i<len(cache.entries) in if i==at then entry else cache.entries[i] }
+; Drops what is kept for host, so that the next lookup asks again.
+fn dns_cache_forget(cache:DnsCache,host:Arr u8 n) -> DnsCache
+  = let name=dns_normalize(host) in let at=dns_cache_find(cache.entries,name) in if at<0 then cache else
+    let count=len(cache.entries) in check count>=1 in
+    cache with { entries=arr(i in 0..count-1) let from=if i<at then i else i+1 in check from>=0 && from<len(cache.entries) in cache.entries[from] }
+; The answer the cache holds for host at time now (monotonic milliseconds), if any.
+private fn dns_cache_held(borrow cache:DnsCache,borrow name:Arr u8 n,now:i64) -> DnsCacheEntry
+  = let at=dns_cache_find(cache.entries,name) in
+    if at<0 || at>=len(cache.entries) then DnsCacheEntry { name="",address="",until=0,code=0,message="" } else
+    if cache.entries[at].until<=now then DnsCacheEntry { name="",address="",until=0,code=0,message="" } else cache.entries[at]
+private fn dns_cache_keep(cache:DnsCache,name:Arr u8 n,answer:DnsAnswer,now:i64) -> DnsCache
+  = if answer.ok then
+      let wanted=if answer.ttl>4000000 then 4000000000 else answer.ttl*1000 in
+      let kept=if wanted<cache.least then cache.least else if wanted>cache.most then cache.most else wanted in
+      dns_cache_put(cache with { misses=cache.misses+1 },DnsCacheEntry { name=name,address=answer.address,until=now+kept,code=0,message="" })
+    else if answer.error.code==2 && cache.negative>0 then
+      dns_cache_put(cache with { misses=cache.misses+1 },DnsCacheEntry { name=name,address="",until=now+cache.negative,code=2,message=answer.error.message })
+    else cache with { misses=cache.misses+1 }
+private fn dns_cache_result(entry:DnsCacheEntry) -> BytesResult = if entry.code==0 then bytes_ok(entry.address) else bytes_error(entry.code,entry.message,0)
+private fn dns_cache_answer(answer:DnsAnswer) -> BytesResult = if answer.ok then bytes_ok(answer.address) else bytes_error(answer.error.code,answer.error.message,0)
+; dns_lookup_any_at through the cache.
+effect(net,time,process) fn dns_cache_lookup_any_at(cache:DnsCache,host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64) -> DnsCached
+  = let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then DnsCached { cache=cache,address=bytes_ok(literal) } else
+    let now=monotonic_ms() in if !now.ok then DnsCached { cache=cache,address=bytes_error(now.error.code,now.error.message,0) } else
+    let held=dns_cache_held(cache,name,now.value) in
+    if len(held.name)>0 then DnsCached { cache=cache with { hits=cache.hits+1 },address=dns_cache_result(held) } else
+    let answer=dns_resolve_any_at_key(name,server,port,deadline,0) in
+    DnsCached { cache=dns_cache_keep(cache,name,answer,now.value),address=dns_cache_answer(answer) }
+; dns_lookup_any (the system resolver) through the cache.
+effect(fs,net,time,process) fn dns_cache_lookup_any(cache:DnsCache,host:Arr u8 n,deadline:i64) -> DnsCached
+  = let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then DnsCached { cache=cache,address=bytes_ok(literal) } else
+    let now=monotonic_ms() in if !now.ok then DnsCached { cache=cache,address=bytes_error(now.error.code,now.error.message,0) } else
+    let held=dns_cache_held(cache,name,now.value) in
+    if len(held.name)>0 then DnsCached { cache=cache with { hits=cache.hits+1 },address=dns_cache_result(held) } else
+    let answer=dns_resolve_any(name,deadline) in
+    DnsCached { cache=dns_cache_keep(cache,name,answer,now.value),address=dns_cache_answer(answer) }

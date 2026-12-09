@@ -4,3 +4,9 @@ fn closure<C,A,R>(function:Fn(C,A)->R,capture:C) -> Closure<C,A,R>
   = Closure::<C,A,R> { function=function,capture=capture }
 fn closure_apply<C,A,R>(callback:Closure<C,A,R>,argument:A) -> R
   = let invoke=callback.function in invoke(callback.capture,argument)
+; The same for a function of two arguments.
+sealed type Closure2<C,A,B,R> = { function:Fn(C,A,B)->R,capture:C }
+fn closure2<C,A,B,R>(function:Fn(C,A,B)->R,capture:C) -> Closure2<C,A,B,R>
+  = Closure2::<C,A,B,R> { function=function,capture=capture }
+fn closure2_apply<C,A,B,R>(callback:Closure2<C,A,B,R>,first:A,second:B) -> R
+  = let invoke=callback.function in invoke(callback.capture,first,second)

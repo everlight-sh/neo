@@ -166,6 +166,12 @@ fn ps_type(move p:P) -> P
     else if t.kind==tk_ident() && ps_tok_is(p,t,"Ref") then
       let p=ps_type(ps_expect_sym(p,22)) in let inner=p.r in ps_node(ps_expect_sym(p,23),n_t_ref(),inner,-1,-1,-1,t.line,t.col)
     else if t.kind==tk_ident() && (ps_tok_is(p,t,"Fn") || ps_tok_is(p,t,"Effect")) then ps_type_fn(p,t)
+    ; `dyn Shape`: a value of any type that implements the interface. The
+    ; mark in field c is read, and cleared, before elaboration (dy_program).
+    else if t.kind==tk_ident() && ps_tok_is(p,t,"dyn") && ps_tok(p).kind==tk_ident() then
+      let u=ps_tok(p) in let p=ps_type_rec(ps_next(p),u) in let at=p.r*11+3 in
+      if !p.ok || at<0 || at>=len(p.nodes) then p else check at>=0 && at<len(p.nodes) in
+      if ps_list_count(p,ps_nodev(p,p.r).b)>0 then ps_fail(p,"an interface takes no type arguments",u.line,u.col) else p with { nodes=set(p.nodes,at,1) }
     else if t.kind==tk_ident() then ps_type_rec(p,t)
     else ps_fail_token(p,"expected type, got ",t)
 
@@ -373,7 +379,8 @@ fn ps_body(move p:P, first:i64, body:i64) -> P
 
 ; `fn(x:i64) -> i64 = x+1` in an expression: a function of its own, named
 ; after its place in the file, and `function(that name)` where it was written.
-; It sees its parameters only. p is at `fn`; caps is the capability list that
+; A name of the enclosing function that it uses is found when names are
+; resolved (md_rw_fn) and makes it a closure (lm_program). p is at `fn`; caps is the capability list that
 ; came before it, or -1.
 fn ps_lambda(move p:P, t:Tok, said:bool, caps:i64) -> P
   = let p=ps_str_bytes(ps_expect_kw(p,1),concat("lambda_",int_text(t.line),"_",int_text(t.col))) in let name=p.r in
@@ -385,7 +392,7 @@ fn ps_lambda(move p:P, t:Tok, said:bool, caps:i64) -> P
     let p=ps_type(ps_expect_sym(ps_expect_sym(p,14),4)) in let ret=p.r in
     let p=ps_preds(p) in let ret_preds=p.r in
     let first=len(p.nodes)/11 in let p=ps_expr(ps_expect_sym(p,21)) in let p=ps_body(p,first,p.r) in let body=p.r in
-    let p=ps_node8(p,n_fn(),name,params,ret,body,ret_preds,if said then fl_effect() else 0,caps,params_t,t.line,t.col) in let decl=p.r in
+    let p=ps_node8(p,n_fn(),name,params,ret,body,ret_preds,(if said then fl_effect() else 0)+fl_lambda(),caps,params_t,t.line,t.col) in let decl=p.r in
     if !p.ok then p else
     let p=ps_node(p with { fns=push(p.fns,decl) },n_var(),name,-1,-1,-1,t.line,t.col) in let target=p.r in
     let p=ps_list_of(p,push(tx_ints(),target)) in let args=p.r in

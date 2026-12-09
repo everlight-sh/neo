@@ -356,7 +356,8 @@ publication makes complete messages visible in order. Try operations return
 full/empty; blocking operations accept a monotonic deadline and Cancellation.
 Linux uses direct futex wait/wake; macOS uses bounded sleeps. Polling intervals
 are at most 1 ms, subject to OS scheduling. Sender close drains queued messages
-before EOF. Crash detection relies on deadlines. Only SPSC is supported; channels
+before EOF. Crash detection relies on deadlines. A channel is SPSC; for many
+senders use `std:mailbox` (see "Mailbox"). Channels
 copy message bytes instead of exposing arbitrary heap values to peers. Raw fork
 still has the inherited shared-mapping limitation described above.
 
@@ -507,9 +508,10 @@ fn main() -> i64
 `std:callback` supplies `Closure<C,A,R>` with an explicit capture value.
 Captures can own arrays and records. Callback values can live in vectors,
 queues, maps and records. A function can be written where it is used
-(`fn(x:i64) -> i64 = x+1`, see "Additions (2026-12-08)"); it sees its
-parameters only. There is no implicit lexical capture or language-level
-interface dispatch yet.
+(`fn(x:i64) -> i64 = x+1`, see "Additions (2026-12-08)"); when it uses a
+value of the function around it, it is a closure over that value (see
+"Functions that use outer values"). Values of different types that
+implement one interface share a type through `dyn` (see "Interface values").
 
 `std:arena` adds an affine `Arena` owner and copyable `Ref<Resource>` handles.
 `adopt(owner,arena)` consumes a named resource owner. The arena retains its
@@ -701,8 +703,9 @@ effect fn main() -> unit
 
 `fn(x:i64) -> i64 = x+1` in an expression is a function of its own and stands
 for `function(that function)`. `effect fn(...)` and `effect(fs,net) fn(...)`
-write an effect function. It sees its parameters only; pass other values as
-arguments or through `closure` from `std:callback`.
+write an effect function. One that uses only its parameters is a plain
+function value, `Fn(...)->R`. One that uses a value of the function around
+it is a closure (see "Functions that use outer values").
 
 ```neo
 fn fold(borrow values:Arr i64 n,f:Fn(i64,i64)->i64,start:i64) -> i64
@@ -764,6 +767,33 @@ origin changes), ask for gzip or deflate and decode it, and bound the time
 (`options.timeout`, 30 s) and the body (`options.limit`, 16 MiB).
 `http_url_parse` and `http_url_resolve` are available on their own.
 
+Requests go through an HTTP proxy when the options name one: `options.proxy`
+for `http://` URLs and `options.secure_proxy` for `https://` URLs, each as
+`http://host:port` or `http://user:password@host:port` (Basic credentials,
+sent to the proxy only). `options.no_proxy` lists hosts reached directly: names
+(a name covers its subdomains), addresses, `*`, each optionally with `:port`.
+`http_fetch_proxy_environment(options)` fills the three from `http_proxy`,
+`https_proxy`, `all_proxy` and `no_proxy` (lower case first, then upper case),
+as curl reads them. An `http://` URL is requested in absolute form; an
+`https://` URL goes through a `CONNECT` tunnel with TLS to the origin inside,
+so HTTP/2 and certificate checks are unchanged. The proxy itself is reached
+without TLS; `https://` and SOCKS proxies are not supported. A refused tunnel
+is error 111 and a proxy that wants credentials error 13 (for an `http://` URL
+the 407 response is returned). The lower layer is
+`http_client_proxy(client,host,port,authorization)` in `std:https_client`.
+
+`std:dns` keeps answers for their time to live. `dns_resolve_any(host,deadline)`
+returns the address with its time to live in seconds, the least of the records
+that led to it. A `DnsCache` is a value: `dns_cache(capacity)` makes one and
+`dns_cache_lookup_any(cache,host,deadline)` returns the address together with
+the cache to use next. An answer is kept at least `least` and at most `most`
+milliseconds (5 s and 1 hour by default), a name that does not exist for
+`negative` milliseconds (5 s), and a failure such as a timeout not at all;
+`dns_cache_forget(cache,host)` drops a name. An `HttpClient` keeps the address
+its host resolved to in this way, so reconnecting within the time to live
+sends no query (`http_client_lookups(client)` counts the queries), and asks
+again after a connection to that address fails.
+
 ### Compression in pieces
 
 `std:deflate` also works a piece at a time. `deflate_part(bytes,level)` gives
@@ -803,6 +833,91 @@ saving time is on; `tz_offset`, `tz_from_local` (a local time to an instant)
 and `tz_format` (RFC 3339 with the offset) build on it. Dates past the last
 change recorded in a zone file follow the file's own rule.
 
+## Additions (2026-12-09)
+
+### Interface values
+
+`dyn Shape` is a type: a value of any type that implements `Shape`. Use it
+where values of different types must share one array, vector, record field or
+result. `Shape(x)` makes one from a value of an implementing type; nothing is
+converted without it, so the two branches of an `if` that hold a `Circle` and
+a `Rect` are each written `Shape(...)`. A call of an interface function on a
+`dyn Shape` picks the function by the type the value holds, at run time. A
+function that returns `Self` gives a `dyn Shape` of the same type back.
+`dyn Shape` itself implements `Shape`, so it satisfies `<T: Shape>`.
+
+```neo
+fn total(borrow shapes:Arr dyn Shape n) -> i64
+  = loop (i=0, all=0) while i<n next (i+1,check i>=0 in all+area(shapes[i])) yield all
+fn pick(wide:bool) -> dyn Shape = if wide then Shape(Rect { width=9, height=1 }) else Shape(Circle { radius=2 })
+```
+
+How it is built: the compiler writes one enum per interface that is used with
+`dyn`, with an alternative for every type that implements the interface in
+the program, and each interface function over it as a `match`. So a call
+costs a branch on a tag, not a call through a table, and the functions behind
+it can still be inlined; the value is as large as the largest implementing
+type plus the tag. Only the types of the program being compiled are in it: a
+library cannot hold a value of a type that is written later unless it is
+compiled with it, which is how every Neo program is built.
+
+Limits. Every function of the interface takes `Self` once, as a parameter
+itself (not inside an array or record), and returns `Self` only as its whole
+result: `fn same(left:Self, right:Self) -> bool` cannot be called on two
+values whose types may differ, so `dyn` of that interface is an error, with
+the function named. A type that implements `Shape` cannot have a `dyn Shape`
+field (a value type cannot contain itself). With `borrow shape:Self`, every
+implementing type must be a record, enum or array, as for any `borrow`
+parameter. The type of a bare alternative is not inferred through
+`Shape(...)`: write `Shape::<Mark>(Cross(5))` or pass a value of a known type.
+At least one type must implement the interface.
+
+### Functions that use outer values
+
+A function written in place may use the values of the function around it:
+its parameters and the names bound by `let`, `match` and loops before it.
+
+```neo
+import "std:callback"
+fn map<C>(borrow values:Arr i64 n, f:Closure<C,i64,i64>) -> Arr i64 _ = arr(i in 0..n) closure_apply(f,values[i])
+fn scaled(borrow values:Arr i64 n, factor:i64, offset:i64) -> Arr i64 _ = map(values,fn(x:i64) -> i64 = x*factor+offset)
+```
+
+It is then a closure of `std:callback`, which must be imported: a function of
+one parameter is a `Closure<C,A,R>`, called with `closure_apply(f,a)`; one of
+two parameters is a `Closure2<C,A,B,R>`, called with `closure2_apply(f,a,b)`.
+`C` is a record of the values used, written by the compiler, so the receiving
+function is generic over it, as `map` is above; it is compiled once per
+function written, and the call is direct. The values are taken when the
+function is written: numbers are copied, arrays and records are shared like
+any other use of the name. A function inside such a function can use the
+same outer values. A function that uses nothing from outside stays a plain
+`Fn(...)->R` value and does not fit a `Closure` parameter.
+
+Limits. One or two parameters. Not for `effect fn` written in place: pass the
+values as arguments. Each function written has its own type, so a vector
+holds copies of one closure, not different ones (use an interface value or an
+enum for that), and a function cannot name the type of a closure it returns
+other than through a type parameter.
+
+### Mailbox
+
+`std:mailbox` is a bounded queue with many senders and one receiver, across
+`process_fork` and between the tasks of one process. `new_mailbox(capacity)`
+(1..1,024 messages of 0..4,096 bytes), `mailbox_try_send`, `mailbox_try_receive`,
+`mailbox_send` and `mailbox_receive` with a monotonic deadline and a
+Cancellation, `mailbox_waiting`, `mailbox_close`. Any process holding the
+mailbox may send; the first process to receive is the receiver and a second
+one gets error 16. Messages arrive whole, once, in the order senders claimed
+their places; the messages of one sender keep their order. Errors: 11 full or
+empty, 90 too large, 32 closed (the receiver gets the queued messages first;
+the receiver letting go of the mailbox closes it), 110 timed out, 125
+cancelled. There is no lock: a sender claims a place with one atomic
+compare-and-exchange, so senders never block each other. A sender that dies
+between claiming a place and publishing it stops the queue at that place;
+receivers find out through their deadline, as with `std:channel`. Messages are
+bytes, copied; heap values are not shared between processes.
+
 ## More additions (2026-12-08)
 
 ### Interfaces
@@ -816,9 +931,8 @@ interface's parameter and result types. A type parameter takes bounds,
 only types that implement them. A call of an interface function is resolved
 when the program is compiled, from the type of its `Self` argument: there is
 no table and no indirect call, and the function can be inlined. An interface
-is not a type; values of different types cannot share one array through it
-(an enum does that). Interfaces and implementations cross modules like other
-declarations.
+by itself is not a type; `dyn Shape` is (see "Interface values" below).
+Interfaces and implementations cross modules like other declarations.
 
 ```neo
 import "std:io"
@@ -943,8 +1057,40 @@ TLS_AES_128_GCM_SHA256 (preferred where the processor has AES instructions)
 or TLS_CHACHA20_POLY1305_SHA256, and ecdsa_secp256r1_sha256 certificates; a client
 that supports X25519 but sent no share gets a HelloRetryRequest, every other
 mismatch a fatal alert. Server keys must be P-256 (PKCS#8 or SEC1, DER or PEM,
-unencrypted): RSA server keys are not supported. There are no client
-certificates, no 0-RTT and no session tickets: every handshake is a full one.
+unencrypted): RSA server keys are not supported. There is no 0-RTT and no
+post-handshake authentication.
+
+`tls_server_config_clients(config, roots, required)` makes the server ask
+every client for a certificate. The chain it sends is verified against `roots`
+(parsed certificates, as for `tls_connect`; validity, CA and path-length
+constraints, and client authentication where a certificate limits its
+extended key usage) and its key is proven by the CertificateVerify signature
+(ECDSA P-256 or P-384, RSA-PSS with SHA-256 or SHA-384).
+`tls_peer_certificate(session)` then returns the client's certificate as DER
+(at most 15,000 bytes), for `x509_parse`. With `required` a client that sends
+none is refused (alert certificate_required); without it such a client is
+accepted and `tls_peer_certificate` is empty. A chain that does not verify is
+refused either way (bad_certificate). There is no revocation checking, and
+the server names no acceptable authorities in its request.
+
+`tls_server_config_tickets(config, key, lifetime)` turns on session tickets:
+after each handshake the server sends one ticket, sealed with `key` (32
+secret random bytes, for example from `random_bytes`), and a client that
+returns it within `lifetime` seconds (at most 604800) resumes without the
+certificate and its signature; `tls_resumed(session)` says so. The X25519
+exchange is still done, so a stolen ticket key does not open recorded
+sessions. The server keeps nothing: every process given the same key accepts
+the tickets, a ticket can be used any number of times until it expires, and
+changing the key ends them all (there is one key, with no overlap for
+rotation). A resumed session must ask for the same server name and get the
+same ALPN protocol; otherwise, and for a ticket the server cannot open, the
+handshake is a full one. A ticket of the server's own with a wrong binder is
+refused (decrypt_error). No ticket goes to a client that presented a
+certificate, and a server that requires certificates never resumes, so
+`tls_peer_certificate` is never empty there. Tested with openssl `s_client`,
+Go's `crypto/tls` and Neo's client (`tls-server-clients-tickets`); the
+server-side lifetime check is not covered by a test, because those clients
+drop an expired ticket themselves.
 
 `std:p256` gains deterministic ECDSA signing (RFC 6979):
 `ecdsa_p256_sign_sha256`, `ecdsa_p256_sign_digest32`, and `p256_signer(secret)`
@@ -1189,6 +1335,50 @@ escaped/duplicate names, parser depth limits and 100k-object allocation growth.
 Structured JSON writers format integers directly into their output and grow the
 container stack as needed. Scalar integer arrays require logarithmic allocation
 counts as their output grows; they do not allocate a decimal string per value.
+
+
+### HTTP/2 server
+
+`std:http2_server` is the server side of an HTTP/2 connection over any
+`HttpIO` transport: TLS after ALPN chose `h2` (put `"h2"` in the list given to
+`tls_server_config`, then check `tls_alpn(session)`), or cleartext with prior
+knowledge. `http2_server_connection(limit)` makes the state, `limit` bounding
+each request body. `http2_server_next(io,conn,deadline)` writes what is queued
+and returns the next event with the connection: `request` (a complete request
+on `stream`: method, path with its query, authority, scheme, header fields
+with lowercase names, and the whole body), `reset` (the client cancelled a
+request that was already reported), `closed`, `failed` or `timeout` (nothing
+came before the deadline; the connection is still good).
+`http2_server_respond(conn,stream,status,headers,body)` queues a response
+without I/O, in any order across streams; `http2_server_reply` takes a
+`WebResponse` and `http2_server_request(event,stamp)` gives the `WebRequest`
+that handlers written for `std:http_server` expect. `http2_server_shutdown`
+sends GOAWAY and lets the open streams finish; `http2_server_flush` writes
+without waiting.
+
+```neo
+let event=http2_server_next(io,conn,deadline) in
+if event.kind==http2_server_event_request() then
+  http2_server_reply(event.conn,event.stream,web_json("{\"ok\":true}"))
+else event.conn
+```
+
+A client may have 100 streams open; further ones are refused
+(REFUSED_STREAM). Requests may use HPACK's dynamic table, Huffman coding,
+CONTINUATION, padding and priority fields (ignored); trailers are dropped. A
+header block is bounded by 256 KiB. A body past `limit` is answered 413. A
+malformed request (a missing or repeated pseudo-header field, an uppercase
+name, a connection-specific field, a body that disagrees with
+`content-length`, CONNECT) resets its stream only; a broken connection ends
+with GOAWAY and the error code in the failure's `position`. Each stream may
+send 1 MiB before credit is returned and the connection 16 MiB; responses are
+sent within the client's windows in frames of its maximum size, the streams
+taking turns a frame each. Not provided: server push, CONNECT and WebSocket
+over HTTP/2, responses streamed piece by piece (a response is given whole),
+and the HTTP/1.1 upgrade (h2c). One connection is served by one loop; reads
+and writes are not concurrent, so a client must keep reading while it writes,
+as browsers, curl and Go do. Tested against Go's `net/http` (cleartext and
+TLS), curl and hand-written frames (`http2-server`).
 
 ### Data persistence barrier
 

@@ -13,7 +13,7 @@ import "std:dns"
 
 type X509Pss = { valid:bool,seen:i64,previous:i64 }
 type X509OidSpan = { first:i64,last:i64 }
-type X509Extensions = { valid:bool,ca:bool,path_limit:i64,ku:bool,digital:bool,sign:bool,eku:bool,server:bool,san:Arr u8 _,seen:Arr X509OidSpan _ }
+type X509Extensions = { valid:bool,ca:bool,path_limit:i64,ku:bool,digital:bool,sign:bool,eku:bool,server:bool,client:bool,san:Arr u8 _,seen:Arr X509OidSpan _ }
 sealed type Certificate = { valid:bool,der:Arr u8 _,tbs:Arr u8 _,issuer:Arr u8 _,subject:Arr u8 _,
   key:RsaKey,ec_key:Arr u8 _,signature:Arr u8 _,sig_mode:i64,not_before:i64,not_after:i64,extensions:X509Extensions }
 
@@ -80,7 +80,7 @@ private fn x509_time(wire:Arr u8 n,node:DerNode) -> i64
       let months=loop(i=1,days=0) while i<month next(i+1,days+x509_month_days(i,year)) yield days in
       let y=year-1 in let days=y*365+y/4-y/100+y/400-719162+months+day-1 in days*86400+hour*3600+minute*60+second
 private fn x509_extensions_initial() -> X509Extensions
-  = X509Extensions { valid=true,ca=false,path_limit=-1,ku=false,digital=false,sign=false,eku=false,server=false,san="",seen=arr(i in 0..0) X509OidSpan { first=0,last=0 } }
+  = X509Extensions { valid=true,ca=false,path_limit=-1,ku=false,digital=false,sign=false,eku=false,server=false,client=false,san="",seen=arr(i in 0..0) X509OidSpan { first=0,last=0 } }
 private fn x509_basic(state:X509Extensions,value:Arr u8 n) -> X509Extensions
   = let sequence=der_node(value,0,n) in let first=der_node(value,sequence.body,sequence.end) in
     let ca=first.ok && first.tag==1 && first.end-first.body==1 && str_byte(value,first.body)==255 in
@@ -96,11 +96,12 @@ private fn x509_usage(state:X509Extensions,value:Arr u8 n) -> X509Extensions
     state with { valid=state.valid && valid,ku=true,digital=bit_and(byte,128)!=0,sign=bit_and(byte,4)!=0 }
 private fn x509_extended_usage(state:X509Extensions,value:Arr u8 n) -> X509Extensions
   = let sequence=der_node(value,0,n) in
-    let result=loop(at=sequence.body,valid=sequence.ok && sequence.tag==48 && sequence.end==n && sequence.body<sequence.end,server=false) while valid && at<sequence.end
+    let result=loop(at=sequence.body,valid=sequence.ok && sequence.tag==48 && sequence.end==n && sequence.body<sequence.end,server=false,client=false) while valid && at<sequence.end
       next(der_node(value,at,sequence.end).end,der_node(value,at,sequence.end).ok && der_node(value,at,sequence.end).tag==6,
-        server || der_oid(value,der_node(value,at,sequence.end),"\x2b\x06\x01\x05\x05\x07\x03\x01") || der_oid(value,der_node(value,at,sequence.end),"\x55\x1d\x25\0"))
-      yield IntResult { ok=valid,value=if server then 1 else 0,error=no_error() } in
-    state with { valid=state.valid && result.ok,eku=true,server=result.value==1 }
+        server || der_oid(value,der_node(value,at,sequence.end),"\x2b\x06\x01\x05\x05\x07\x03\x01") || der_oid(value,der_node(value,at,sequence.end),"\x55\x1d\x25\0"),
+        client || der_oid(value,der_node(value,at,sequence.end),"\x2b\x06\x01\x05\x05\x07\x03\x02") || der_oid(value,der_node(value,at,sequence.end),"\x55\x1d\x25\0"))
+      yield IntResult { ok=valid,value=(if server then 1 else 0)+(if client then 2 else 0),error=no_error() } in
+    state with { valid=state.valid && result.ok,eku=true,server=bit_and(result.value,1)!=0,client=bit_and(result.value,2)!=0 }
 private fn x509_extension(move state:X509Extensions,wire:Arr u8 n,extension:DerNode) -> X509Extensions
   = let oid=der_node(wire,extension.body,extension.end) in let first=der_node(wire,oid.end,extension.end) in
     let has_critical=first.ok && first.tag==1 in let critical=has_critical && str_byte(wire,first.body)==255 in
@@ -176,27 +177,37 @@ fn x509_tls13_signature_valid(certificate:Certificate,scheme:i64,message:Arr u8 
      if scheme==1283 then ec==97 && ecdsa_p384_verify_sha384(certificate.ec_key,message,signature) else
      if scheme==2052 then rsa_verify_pss_sha256(certificate.key,message,signature) else
      if scheme==2053 then rsa_verify_pss_sha384(certificate.key,message,signature) else false)
-private fn x509_ca(certificate:Certificate,now:i64,below:i64) -> bool
+; `client`: the chain is a client's, so an extended key usage must allow client authentication.
+private fn x509_ca(certificate:Certificate,now:i64,below:i64,client:bool) -> bool
   = certificate.valid && certificate.not_before<=now && certificate.not_after>=now && certificate.extensions.ca &&
-    (!certificate.extensions.ku || certificate.extensions.sign) && (!certificate.extensions.eku || certificate.extensions.server) &&
+    (!certificate.extensions.ku || certificate.extensions.sign) && (!certificate.extensions.eku || (if client then certificate.extensions.client else certificate.extensions.server)) &&
     (certificate.extensions.path_limit<0 || certificate.extensions.path_limit>=below)
 type X509Path = { valid:bool,trusted:bool }
 ; chain[depth] is a trust anchor itself, or is issued by one that allows depth intermediates below it.
-private fn x509_anchored(certificate:Certificate,roots:Arr Certificate m,now:i64,depth:i64) -> bool
+private fn x509_anchored(certificate:Certificate,roots:Arr Certificate m,now:i64,depth:i64,client:bool) -> bool
   = loop(j=0,found=false) while !found && j<m
       next(j+1,check j>=0 && j<m in
-        if str_equal(certificate.der,roots[j].der) then x509_ca(roots[j],now,if depth>0 then depth-1 else 0) else
-          str_equal(certificate.issuer,roots[j].subject) && x509_ca(roots[j],now,depth) && x509_signed_by(certificate,roots[j])) yield found
+        if str_equal(certificate.der,roots[j].der) then x509_ca(roots[j],now,if depth>0 then depth-1 else 0,client) else
+          str_equal(certificate.issuer,roots[j].subject) && x509_ca(roots[j],now,depth,client) && x509_signed_by(certificate,roots[j])) yield found
 ; The ordered chain is followed from the leaf until the first certificate that is, or is issued
 ; by, a trust anchor; certificates served after it (such as a cross-sign towards a root that is
 ; no longer trusted) are ignored. Every link below that point is verified.
+private fn x509_path(chain:Arr Certificate n,roots:Arr Certificate m,now:i64,client:bool) -> bool
+  = loop(i=0,path=X509Path { valid=true,trusted=false }) while path.valid && !path.trusted && i<n
+      next(i+1,
+        check i>=0 && i<n in let trusted=x509_anchored(chain[i],roots,now,i,client) in
+        X509Path { valid=trusted || i<n-1 && (check i+1<n in x509_ca(chain[i+1],now,i,client) && x509_signed_by(chain[i],chain[i+1])),trusted=trusted })
+      yield path.valid && path.trusted
 fn x509_verify(chain:Arr Certificate n,roots:Arr Certificate m,hostname:Arr u8 k,now:i64) -> bool
   = if n<1 || n>8 || m<1 || m>256 then false else check n>0 in
     let leaf=chain[0] in
     leaf.valid && x509_host(leaf,hostname) && leaf.not_before<=now && leaf.not_after>=now && !leaf.extensions.ca &&
-      (!leaf.extensions.ku || leaf.extensions.digital) && (!leaf.extensions.eku || leaf.extensions.server) &&
-    loop(i=0,path=X509Path { valid=true,trusted=false }) while path.valid && !path.trusted && i<n
-      next(i+1,
-        check i>=0 && i<n in let trusted=x509_anchored(chain[i],roots,now,i) in
-        X509Path { valid=trusted || i<n-1 && (check i+1<n in x509_ca(chain[i+1],now,i) && x509_signed_by(chain[i],chain[i+1])),trusted=trusted })
-      yield path.valid && path.trusted
+      (!leaf.extensions.ku || leaf.extensions.digital) && (!leaf.extensions.eku || leaf.extensions.server) && x509_path(chain,roots,now,false)
+; A client's chain (RFC 8446 4.4.2, RFC 5280): the same path building with no
+; name to match; the leaf must not be a CA, must allow digitalSignature when it
+; has a key usage, and client authentication when it has an extended key usage.
+fn x509_verify_client(chain:Arr Certificate n,roots:Arr Certificate m,now:i64) -> bool
+  = if n<1 || n>8 || m<1 || m>256 then false else check n>0 in
+    let leaf=chain[0] in
+    leaf.valid && leaf.not_before<=now && leaf.not_after>=now && !leaf.extensions.ca &&
+      (!leaf.extensions.ku || leaf.extensions.digital) && (!leaf.extensions.eku || leaf.extensions.client) && x509_path(chain,roots,now,true)

@@ -1,0 +1,108 @@
+; HTTP proxies and the name cache: std:http_fetch's proxy, secure_proxy and
+; no_proxy options and http_fetch_proxy_environment, and std:dns's cache, with
+; tests/fixtures/language_http_proxy.neo against tests/fixtures/http_proxy_peer.go
+; (an HTTP origin, an HTTPS origin with HTTP/2, a forward proxy and a name
+; server). What the client printed and what the proxy and the name server saw
+; are both compared in full.
+import "std:io"
+import "std:process"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/test_process.neo"
+import "../../compiler/src/text.neo"
+
+type Px = { dir:Arr u8 _, client:Arr u8 _, peer:Arr u8 _ }
+
+; The four ports of the peer's first line ("port A B C D").
+fn px_ports(borrow c:NwChild) -> Arr Arr u8 _ _
+  = let end=str_find(c.output,"\n") in if !str_starts(c.output,"port ") || !end.present then md_words() else nw_split(pt_slice(c.output,5,end.value),32)
+
+; text with the first key replaced by value.
+fn px_fill(borrow text:Arr u8 _, borrow key:Arr u8 _, borrow value:Arr u8 _) -> Arr u8 _
+  = let at=nw_find_from(text,key,0) in if at<0 then pt_slice(text,0,len(text)) else concat(pt_slice(text,0,at),value,pt_slice(text,at+len(key),len(text)))
+
+; Runs the client in mode against a fresh peer and returns what is wrong: the
+; client's output against wanted, the peer's notes against seen. environment
+; holds NAME=value entries for the client, "|"-separated, "@" standing for the
+; proxy's port.
+effect fn px_run(borrow t:Px, borrow mode:Arr u8 _, borrow user:Arr u8 _, borrow environment:Arr u8 _, borrow wanted:Arr u8 _, borrow seen:Arr u8 _) -> Arr u8 _
+  = let base=push(push(push(push(md_words(),"-cert"),pt_join(t.dir,"leaf.pem")),"-key"),pt_join(t.dir,"leaf.key")) in
+    let args=if len(user)==0 then base else push(push(base,"-user"),user) in
+    using peer=process_start(t.peer,args,dv_environment(md_words())) in
+    let up=nw_await(peer,nw_child(),"\n",10000) in let ports=px_ports(up) in
+    if len(ports)!=4 then concat(mode,": the peer did not start: ",up.errors,"\n") else
+    let entries=nw_split(environment,124) in
+    let extra=loop (i=0, out=md_words()) while i<len(entries) next (i+1,let entry=md_word(entries,i) in
+      if len(entry)==0 then out else push(out,px_fill(entry,"@",md_word(ports,2)))) yield out in
+    let client=push(push(push(push(push(push(md_words(),mode),md_word(ports,0)),md_word(ports,1)),md_word(ports,2)),md_word(ports,3)),pt_join(t.dir,"ca.der")) in
+    let result=dv_run(t.client,client,extra,"",60000,1048576) in
+    let done=nw_peer_finish(peer,up) in
+    let first=str_find(done.output,"\n") in let notes=pt_slice(done.output,if first.present then first.value+1 else 0,len(done.output)) in
+    if !result.ok || result.code!=0 then concat(mode,": the client failed: ",nt_diagnostic(result),"\n") else
+    concat(if str_equal(result.output,wanted) then tx_empty() else concat(mode,": the client printed:\n",result.output,"wanted:\n",wanted),
+      if str_equal(notes,seen) then tx_empty() else concat(mode,": the peer saw:\n",notes,"wanted:\n",seen))
+
+effect fn px_pass(borrow problems:Arr u8 _, borrow line:Arr u8 _) -> Arr u8 _
+  = if len(problems)>0 then problems else (let shown=print_out(concat("PASS ",line,"\n")) in tx_empty())
+
+effect fn main() -> unit
+  = let tools=dv_tools() in let dir=dv_temp("httpproxy") in let client=pt_join(dir,"client") in
+    let built=dv_build(tools,pt_join(tools.here,"../fixtures/language_http_proxy.neo"),client,md_words()) in
+    let certificates=nw_certificates(dir) in
+    let peer=pt_join(dir,"http-proxy-peer") in
+    let go=nw_tool("go",push(push(push(push(push(md_words(),"build"),"-trimpath"),"-o"),peer),pt_join(tools.here,"../fixtures/http_proxy_peer.go")),
+      push(push(md_words(),"GOWORK=off"),"CGO_ENABLED=0")) in
+    let t=Px { dir=dir, client=client, peer=peer } in
+    let plain="[http GET HTTP/1.1 via=1.1 peer proxy-auth= body=]\n" in let direct="[http GET HTTP/1.1 via= proxy-auth= body=]\n" in
+    let safe="[https GET HTTP/2.0 via= proxy-auth= body=]\n" in
+    let a=px_run(t,"open","","",concat(
+      "http: 200 http/1.1 hops=0 ",plain,
+      "http post: 200 http/1.1 hops=0 [http POST HTTP/1.1 via=1.1 peer proxy-auth= body=posted]\n",
+      "https: 200 h2 hops=0 ",safe,
+      "https post: 200 h2 hops=0 [https POST HTTP/2.0 via= proxy-auth= body=posted]\n",
+      "no_proxy name: 200 http/1.1 hops=0 ",direct,
+      "no_proxy other port: 200 http/1.1 hops=0 ",plain,
+      "no_proxy star: 200 h2 hops=0 ",safe,
+      concat("redirect to https: 200 h2 hops=1 ",safe,
+      "redirect to http: 200 http/1.1 hops=1 ",plain,
+      "tunnel refused: error 111 proxy refused the tunnel: status 403\n",
+      "proxy without scheme: 200 http/1.1 hops=0 ",plain,
+      "https proxy: error 22 invalid proxy URL: only http:// proxies are supported\n",
+      "closed proxy port: error\n",
+      concat("first: 127.0.0.1 hits=0 misses=1 kept=1\n",
+      "same name, other spelling: 127.0.0.1 hits=1 misses=1 kept=1\n",
+      "short: 127.0.0.1 hits=1 misses=2 kept=2\n",
+      "short again: 127.0.0.1 hits=2 misses=2 kept=2\n",
+      "short after its second: 127.0.0.1 hits=2 misses=3 kept=2\n",
+      "missing: error 2 hits=2 misses=4 kept=3\n",
+      "missing again: error 2 hits=3 misses=4 kept=3\n",
+      concat("missing after the negative time: error 2 hits=3 misses=5 kept=3\n",
+      "IPv6 only: ::1 hits=3 misses=6 kept=3\n",
+      "IPv6 only again: ::1 hits=4 misses=6 kept=3\n",
+      "forgotten: 127.0.0.1 hits=4 misses=7 kept=3\n",
+      "literal: 127.0.0.9 hits=4 misses=7 kept=3\n",
+      "alias: 127.0.0.1 ttl=2\n",
+      "least time holds a short answer: 127.0.0.1 hits=1 misses=1 kept=1\n")))),concat(
+      "proxy GET /hello auth=none -> 200\nproxy POST /hello auth=none -> 200\nproxy CONNECT origin auth=none -> 200\nproxy CONNECT origin auth=none -> 200\n",
+      "proxy GET /hello auth=none -> 200\nproxy GET /redirect auth=none -> 302\nproxy CONNECT origin auth=none -> 200\nproxy GET /hello auth=none -> 200\n",
+      "proxy CONNECT localhost auth=none -> 403\nproxy GET /hello auth=none -> 200\n",
+      "dns cached.test 1\ndns short.test 1\ndns short.test 1\ndns missing.test 1\ndns missing.test 28\ndns missing.test 1\ndns missing.test 28\n",
+      "dns six.test 1\ndns six.test 28\ndns cached.test 1\ndns alias.test 1\ndns short.test 1\ndone\n")) in
+    let pa=px_pass(a,"through a proxy: absolute form for http, a CONNECT tunnel with HTTP/2 inside for https, no_proxy, redirects across schemes, a refused tunnel; the name cache: time to live, negative answers, IPv6, forgetting") in
+    let b=px_run(t,"auth","neo:p@ss","",concat(
+      "http without credentials: 407\n",
+      "https without credentials: error 13 proxy requires authentication (407)\n",
+      "http with credentials: 200 http/1.1 hops=0 ",plain,
+      "https with credentials: 200 h2 hops=0 ",safe,
+      "https with wrong credentials: error 13 proxy requires authentication (407)\n"),
+      "proxy GET auth=none -> 407\nproxy CONNECT auth=none -> 407\nproxy GET /hello auth=sent -> 200\nproxy CONNECT origin auth=sent -> 200\nproxy CONNECT auth=sent -> 407\ndone\n") in
+    let pb=px_pass(b,"a proxy that wants credentials: 407 without them, Basic credentials from the proxy URL, kept from the origin") in
+    let c=px_run(t,"environment","","http_proxy=http://127.0.0.1:@|HTTP_PROXY=http://127.0.0.1:1|ALL_PROXY=127.0.0.1:@|NO_PROXY=example.org,127.0.0.1",concat(
+      "http_proxy: 200 http/1.1 hops=0 ",plain,"all_proxy for https: 200 h2 hops=0 ",safe,"no_proxy address: 200 http/1.1 hops=0 ",direct),
+      "proxy GET /hello auth=none -> 200\nproxy CONNECT origin auth=none -> 200\ndone\n") in
+    let pc=px_pass(c,"proxies from the environment: http_proxy before HTTP_PROXY, ALL_PROXY for https, NO_PROXY") in
+    let problems=concat(pa,pb,pc) in
+    let checked=dv_expect(len(problems)==0,problems) in
+    dv_clean(dir)

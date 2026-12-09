@@ -1,0 +1,42 @@
+; Functions written in place that use values of the function around them:
+; each is a closure of std:callback over the values it uses.
+import "std:io"
+import "std:strings"
+import "std:callback"
+import "std:vec"
+type Rate = { percent:i64, label:Arr u8 _ }
+fn map<C>(borrow values:Arr i64 n, f:Closure<C,i64,i64>) -> Arr i64 _ = arr(i in 0..n) closure_apply(f,values[i])
+fn fold<C>(borrow values:Arr i64 n, f:Closure2<C,i64,i64,i64>, start:i64) -> i64
+  = loop (i=0, all=start) while i<n next (i+1,check i>=0 in closure2_apply(f,all,values[i])) yield all
+fn total(borrow values:Arr i64 n) -> i64 = loop (i=0, all=0) while i<n next (i+1,check i>=0 in all+values[i]) yield all
+fn text<C>(count:i64, f:Closure<C,i64,Arr u8 _>) -> Arr u8 _ = loop (i=0, out="") while i<count next (i+1,concat(out,closure_apply(f,i))) yield out
+; A closure made in one function and returned for another to call is not
+; possible: its type names a record only the compiler knows. It is passed on.
+fn scaled(borrow values:Arr i64 n, factor:i64, offset:i64) -> Arr i64 _ = map(values,fn(x:i64) -> i64 = x*factor+offset)
+; The same function in a generic one: the captured type differs per use.
+fn repeat<T>(item:T, count:i64, f:Fn(T)->Arr u8 _) -> Arr u8 _ = text(count,fn(i:i64) -> Arr u8 _ = concat(int_text(i),":",f(item)," "))
+fn keep<F>(item:F) -> Vec<F> = vec_push(vec_push(vec_empty::<F>(),item),item)
+fn show_i64(value:i64) -> Arr u8 _ = int_text(value)
+fn show_text(value:Arr u8 _) -> Arr u8 _ = concat("'",value,"'")
+effect fn main() -> unit
+  = let values=arr(i in 0..5) i+1 in
+    let a=total(scaled(values,10,1))==155 in
+    ; One captured number; a captured record and array; nothing captured stays a plain function value.
+    let limit=3 in let rate=Rate { percent=50, label="half" } in let weights=arr(i in 0..5) 5-i in
+    let b=fold(values,fn(all:i64,value:i64) -> i64 = if value>limit then all+value else all,0)==9 in
+    let c=total(map(values,fn(x:i64) -> i64 = x*rate.percent/100+len(rate.label)+len(weights)))==0+1+1+2+2+20+25 in
+    let d=str_equal(text(3,fn(i:i64) -> Arr u8 _ = concat(rate.label,int_text(i+limit),";")),"half3;half4;half5;") in
+    let plain=fn(x:i64) -> i64 = x+1 in let e=plain(41)==42 in
+    ; A captured function value is called by its name. A closure can be kept in a vector and used later; each
+    ; function written has a type of its own, so one vector holds copies of one of them (keep is generic over it).
+    let twice=fn(x:i64) -> i64 = plain(plain(x)) in let f=closure_apply(twice,5)==7 in
+    let kept=keep(fn(x:i64) -> i64 = x*limit) in
+    let g=(match vec_get(kept,0) { None => 0, Some(first) => closure_apply(first,7) })==21 && (match vec_get(kept,1) { None => 0, Some(second) => closure_apply(second,8) })==24 in
+    ; The value is taken when the function is written: a later binding of the same name changes nothing.
+    let base=100 in let add=fn(x:i64) -> i64 = x+base in let base=1 in let h=closure_apply(add,1)==101 && base==1 in
+    ; A function inside a function: the inner one uses a parameter of the outer one and a value both see.
+    let i=total(map(values,fn(x:i64) -> i64 = fold(arr(k in 0..(if x>0 then x else 0)) k,fn(all:i64,value:i64) -> i64 = all+value*limit+x,0)))==1+4+3+9+9+16+18+25+30 in
+    let j=str_equal(repeat(7,2,function(show_i64)),"0:7 1:7 ") && str_equal(repeat("x",2,function(show_text)),"0:'x' 1:'x' ") in
+    let shown=print_out(if a && b && c && d && e && f && g && h && i && j then "capturing functions OK\n" else
+      concat("capturing functions failed: ",if a then "" else "a",if b then "" else "b",if c then "" else "c",if d then "" else "d",if e then "" else "e",
+        if f then "" else "f",if g then "" else "g",if h then "" else "h",if i then "" else "i",if j then "" else "j","\n")) in noop()

@@ -26,8 +26,14 @@ fn http_tls_transport(socket:Ref<Socket>,session:Ref<TlsSession>) -> HttpIO<TLSH
 ; when a connection closes and offered once by the next one, which then resumes
 ; without a certificate exchange; resumptions counts those. http_client_disconnect
 ; closes the connection and keeps the ticket; http_client_close forgets it.
+; The address the host's name resolved to is kept for its time to live (names),
+; so a new connection within that time asks no name server; lookups counts the
+; queries sent. With a proxy (http_client_proxy) the connection goes to the
+; proxy: an https origin through a CONNECT tunnel, with TLS to the origin
+; inside it, and an http origin by requests in absolute form.
 type HttpClient = { host:Arr u8 _,address:Arr u8 _,port:i64,tls:bool,roots:Arr Certificate _,
-  socket:Option<Ref<Socket>>,session:Option<Ref<TlsSession>>,connections:i64,ticket:TlsTicket,resumptions:i64,h2:Http2 }
+  socket:Option<Ref<Socket>>,session:Option<Ref<TlsSession>>,connections:i64,ticket:TlsTicket,resumptions:i64,h2:Http2,
+  proxy:Arr u8 _,proxy_port:i64,proxy_authorization:Arr u8 _,names:DnsCache }
 ; headers: the response's header fields, names in lowercase; protocol: "h2" or
 ; "http/1.1", or "" when no response arrived.
 type HttpExchange = { client:HttpClient,response:HttpResult,headers:Arr HttpHeader _,protocol:Arr u8 _ }
@@ -47,12 +53,24 @@ fn http_socket_transport(socket:Ref<Socket>) -> HttpIO<SocketHTTPCapture>
 ; Plain HTTP to host:port, resolved when the client connects.
 fn http_client(host:Arr u8 n,port:i64) -> HttpClient
   = HttpClient { host=host,address="",port=port,tls=false,roots=arr(i in 0..0) x509_parse(""),
-      socket=None::<Ref<Socket>>(),session=None::<Ref<TlsSession>>(),connections=0,ticket=tls_no_ticket(),resumptions=0,h2=http2_connection() }
+      socket=None::<Ref<Socket>>(),session=None::<Ref<TlsSession>>(),connections=0,ticket=tls_no_ticket(),resumptions=0,h2=http2_connection(),
+      proxy="",proxy_port=0,proxy_authorization="",names=dns_cache(2) }
 ; HTTPS to host:port, trusting roots.
 fn https_client(host:Arr u8 n,port:i64,roots:Arr Certificate m) -> HttpClient = http_client(host,port) with { tls=true,roots=roots }
 ; Connects to an IPv4 or IPv6 address instead of resolving the host, which still names
 ; the server in Host and to TLS.
 fn http_client_at(move client:HttpClient,address:Arr u8 n) -> HttpClient = client with { address=address }
+
+; Sends the client's requests through an HTTP proxy at host:port (a name or an
+; address; the proxy itself is reached without TLS). authorization, when not
+; empty, is the value of Proxy-Authorization, such as "Basic dXNlcjpwYXNz"; it
+; goes to the proxy only: in the CONNECT request for an https origin, in each
+; request for an http origin. An empty host removes the proxy. Set it before the
+; first request, or after http_client_disconnect.
+fn http_client_proxy(move client:HttpClient,host:Arr u8 n,port:i64,authorization:Arr u8 m) -> HttpClient
+  = client with { proxy=host,proxy_port=port,proxy_authorization=authorization }
+; The number of name server queries the client has sent.
+fn http_client_lookups(borrow client:HttpClient) -> i64 = client.names.misses
 
 ; Closes the client's connection, if any, and forgets its TLS session ticket; the
 ; next request opens a new connection with a full handshake.
@@ -69,15 +87,46 @@ effect(fs,net,process) fn http_client_disconnect(move client:HttpClient) -> Http
 
 private fn http_replayable(method:Arr u8 n) -> bool = str_equal(method,"GET") || str_equal(method,"HEAD") || str_equal(method,"OPTIONS")
 
+private type HttpTunnel = { wire:Arr u8 _,done:bool,error:Error }
+; Asks the proxy for a tunnel to the origin and reads its answer: any 2xx opens
+; the tunnel, and nothing may follow the answer's header.
+private effect(net,time) fn http_client_tunnel(socket:Socket,borrow client:HttpClient,deadline:i64) -> IntResult
+  = let target=http_authority(client.host,client.port) in
+    if len(client.proxy_authorization)>0 && !http_field_value(client.proxy_authorization) then int_error(22,"invalid proxy authorization",0) else
+    let request=concat("CONNECT ",target," HTTP/1.1\r\nHost: ",target,"\r\n",
+      if len(client.proxy_authorization)>0 then concat("Proxy-Authorization: ",client.proxy_authorization,"\r\n") else "","\r\n") in
+    let written=socket_write(socket,request,deadline) in if !written.ok then written else
+    let answer=loop(state=HttpTunnel { wire="",done=false,error=no_error() }) while !state.done next(
+      let chunk=socket_read(socket,deadline) in
+      if !chunk.ok then state with { done=true,error=chunk.error } else
+      if len(chunk.value)==0 then state with { done=true,error=Error { code=5,message="proxy closed the connection before answering CONNECT",position=0 } } else
+      let wire=concat(state.wire,chunk.value) in
+      if str_find(wire,"\r\n\r\n").present then HttpTunnel { wire=wire,done=true,error=no_error() } else
+      if len(wire)>16384 then state with { done=true,error=Error { code=27,message="proxy answer exceeds 16 KiB",position=0 } } else HttpTunnel { wire=wire,done=false,error=no_error() }) yield state in
+    if answer.error.code!=0 then int_error(answer.error.code,answer.error.message,0) else
+    let status=net_status(answer.wire) in let end=str_find(answer.wire,"\r\n\r\n") in
+    if !status.ok then int_error(1,"invalid answer to CONNECT from the proxy",0) else
+    if status.value==407 then int_error(13,"proxy requires authentication (407)",407) else
+    if status.value<200 || status.value>299 then int_error(111,concat("proxy refused the tunnel: status ",int_text(status.value)),status.value) else
+    if end.value+4!=len(answer.wire) then int_error(1,"unexpected bytes after the proxy's answer to CONNECT",0) else int_ok(status.value)
+
 private effect(fs,net,time,process) fn http_client_connect(arena:Arena,move client:HttpClient,deadline:i64) -> HttpConnect
-  = let address=if len(client.address)>0 then
-        let literal=net_address(client.address) in if len(literal)>0 then bytes_ok(literal) else bytes_error(22,"invalid connection address",0)
-      else dns_lookup_any(http_bare_host(client.host),deadline) in
+  = let proxied=len(client.proxy)>0 in
+    if proxied && (client.proxy_port<1 || client.proxy_port>65535) then HttpConnect { client=client,ok=false,error=Error { code=22,message="invalid proxy port",position=0 } } else
+    let name=if proxied then http_bare_host(client.proxy) else http_bare_host(client.host) in
+    let looked=if !proxied && len(client.address)>0 then
+        let literal=net_address(client.address) in DnsCached { cache=client.names,address=if len(literal)>0 then bytes_ok(literal) else bytes_error(22,"invalid connection address",0) }
+      else dns_cache_lookup_any(client.names,name,deadline) in
+    let address=looked.address in let client=client with { names=looked.cache } in
     if !address.ok then HttpConnect { client=client,ok=false,error=address.error } else
-    using socket=tcp_connect_address(address.value,client.port,deadline) in
-    let connected=socket_status(socket) in let socket_ref=adopt(socket,arena) in
+    using socket=tcp_connect_address(address.value,if proxied then client.proxy_port else client.port,deadline) in
+    let connected=socket_status(socket) in
+    let tunnel=if connected.ok && proxied && client.tls then http_client_tunnel(socket,client,deadline) else int_ok(0) in
+    let socket_ref=adopt(socket,arena) in
     let client=client with { socket=Some::<Ref<Socket>>(socket_ref),connections=client.connections+1 } in
-    if !connected.ok then HttpConnect { client=http_client_disconnect(client),ok=false,error=connected.error } else
+    ; An address that does not answer is asked for again next time.
+    if !connected.ok then HttpConnect { client=http_client_disconnect(client with { names=dns_cache_forget(client.names,name) }),ok=false,error=connected.error } else
+    if !tunnel.ok then HttpConnect { client=http_client_disconnect(client),ok=false,error=tunnel.error } else
     if !client.tls then HttpConnect { client=client,ok=true,error=no_error() } else
     ; The ticket is offered once, whether or not the server accepts it.
     using session=tls_connect_h2(borrow_ref(socket_ref),http_bare_host(client.host),client.roots,deadline,client.ticket) in
@@ -120,7 +169,11 @@ private effect(net,time,process) fn http_client_exchange(client:HttpClient,metho
     match client.socket {
       None => HttpOutcome { response=net_error(9,"HTTP client is not connected"),headers=http_no_fields(),reusable=false,retry=false,unprocessed=false,h2=client.h2 },
       Some(socket) => match client.session {
-        None => http_exchange_io(http_socket_transport(socket),socket,None::<Ref<TlsSession>>(),method,path,host,body,deadline,limit,headers),
+        ; Through a proxy an http origin is named in the request line, and the
+        ; proxy's credentials travel with every request.
+        None => if len(client.proxy)==0 then http_exchange_io(http_socket_transport(socket),socket,None::<Ref<TlsSession>>(),method,path,host,body,deadline,limit,headers) else
+          http_exchange_io(http_socket_transport(socket),socket,None::<Ref<TlsSession>>(),method,concat("http://",host,path),host,body,deadline,limit,
+            if len(client.proxy_authorization)==0 then headers else push(headers,HttpHeader { name="Proxy-Authorization",value=client.proxy_authorization })),
         Some(session) => if client.h2.active then http2_outcome(http_tls_transport(socket,session),client.h2,method,path,host,body,deadline,limit,headers)
           else http_exchange_io(http_tls_transport(socket,session),socket,Some::<Ref<TlsSession>>(session),method,path,host,body,deadline,limit,headers) } }
 private effect(fs,net,time,process) fn http_client_attempt(arena:Arena,move client:HttpClient,method:Arr u8 m,path:Arr u8 k,body:Arr u8 q,deadline:i64,limit:i64,headers:Arr HttpHeader count) -> HttpAttempt

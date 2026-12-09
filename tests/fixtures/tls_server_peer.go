@@ -40,6 +40,9 @@ var (
 	curves     = flag.String("curves", "", "comma-separated key-exchange preference: x25519, p256")
 	kind       = flag.String("case", "ok", "raw mode: what to send")
 	bulk       = flag.Int("bulk", 0, "client mode: bytes to send and expect back")
+	certFile   = flag.String("cert", "", "client mode: PEM client certificate chain")
+	keyFile    = flag.String("key", "", "client mode: its PEM key")
+	resume     = flag.Int("resume", 0, "client mode: connections to make, each resuming the one before")
 )
 
 func fail(format string, args ...any) {
@@ -83,6 +86,25 @@ func client() {
 			config.CurvePreferences = append(config.CurvePreferences, tls.CurveP256)
 		}
 	}
+	if *certFile != "" {
+		pair, err := tls.LoadX509KeyPair(*certFile, *keyFile)
+		if err != nil {
+			fail("%v", err)
+		}
+		config.Certificates = []tls.Certificate{pair}
+	}
+	if *resume > 0 {
+		// One connection after another, each offering the ticket of the one before.
+		config.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+		for i := 0; i < *resume; i++ {
+			connect(config, true)
+		}
+		return
+	}
+	connect(config, false)
+}
+
+func connect(config *tls.Config, resuming bool) {
 	plain, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", *port), 5*time.Second)
 	if err != nil {
 		fail("%v", err)
@@ -95,6 +117,9 @@ func client() {
 	}
 	state := conn.ConnectionState()
 	fmt.Printf("hrr %v\n", len(wire.first) >= 43 && bytes.Equal(wire.first[11:43], retryRandom))
+	if resuming {
+		fmt.Printf("resumed %v\n", state.DidResume)
+	}
 	fmt.Printf("suite %s\nalpn %s\n", tls.CipherSuiteName(state.CipherSuite), state.NegotiatedProtocol)
 	if *bulk > 0 {
 		// Against the fixture's mirror mode: random bytes out in one write (many
@@ -128,7 +153,7 @@ func u24(v int) []byte { return []byte{byte(v >> 16), byte(v >> 8), byte(v)} }
 func cat(parts ...[]byte) []byte {
 	return bytes.Join(parts, nil)
 }
-func extension(kind int, body []byte) []byte { return cat(u16(kind), u16(len(body)), body) }
+func extension(kind int, body []byte) []byte  { return cat(u16(kind), u16(len(body)), body) }
 func handshake(kind byte, body []byte) []byte { return cat([]byte{kind}, u24(len(body)), body) }
 func record(kind byte, body []byte) []byte {
 	return cat([]byte{kind, 3, 3}, u16(len(body)), body)

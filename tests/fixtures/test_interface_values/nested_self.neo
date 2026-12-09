@@ -1,0 +1,4 @@
+interface Split { fn halves(whole:Self) -> Arr Self _ }
+type Line = { length:i64 }
+impl Split for Line { fn halves(whole:Line) -> Arr Line _ = arr(i in 0..2) Line { length=whole.length/2 } }
+fn main() -> i64 = len(halves(Split(Line { length=4 })))

@@ -1,0 +1,5 @@
+interface Same { fn same(left:Self, right:Self) -> bool }
+type Circle = { radius:i64 }
+impl Same for Circle { fn same(left:Circle, right:Circle) -> bool = left.radius==right.radius }
+fn both(borrow items:Arr dyn Same n) -> bool = n>1
+fn main() -> i64 = 0

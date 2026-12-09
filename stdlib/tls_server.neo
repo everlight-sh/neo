@@ -1,6 +1,7 @@
 import "std:p256"
 import "std:x509"
 import "std:base64"
+import "std:chacha20"
 
 ; The parts of the TLS 1.3 server (RFC 8446) that need no connection: PEM, the
 ; server's configuration and the ClientHello. The handshake itself, tls_accept,
@@ -45,9 +46,36 @@ fn p256_private_key_pem(text:Arr u8 n) -> BytesResult
 ; extensions), the leaf's P-256 signing key, and the ALPN protocols it speaks
 ; as a wire list, most preferred first. Built once and used for every
 ; connection; `error` says why an invalid one is invalid.
-sealed type TlsServerConfig = { valid:bool,error:Arr u8 _,certificate:Arr u8 _,signer:P256Signer,alpn:Arr u8 _ }
+; `clients`: 0 no client certificates, 1 asked for, 2 required, verified
+; against `roots`. `ticket_key` (32 bytes, or empty for no tickets) seals the
+; session tickets, valid for `ticket_lifetime` seconds.
+sealed type TlsServerConfig = { valid:bool,error:Arr u8 _,certificate:Arr u8 _,signer:P256Signer,alpn:Arr u8 _,
+  clients:i64,roots:Arr Certificate _,ticket_key:Arr u8 _,ticket_lifetime:i64 }
 private fn tls_config_error(message:Arr u8 n) -> TlsServerConfig
-  = TlsServerConfig { valid=false,error=message,certificate="",signer=p256_signer(""),alpn="" }
+  = TlsServerConfig { valid=false,error=message,certificate="",signer=p256_signer(""),alpn="",clients=0,roots=arr(i in 0..0) x509_parse(""),ticket_key="",ticket_lifetime=0 }
+; Client certificates (RFC 8446 4.3.2, 4.4.2): the server asks every client
+; for one and verifies the chain it sends against `roots` (1 to 256 parsed
+; certificates, as for tls_connect). With `required` a client that sends none
+; is refused (alert certificate_required); without, it is accepted and
+; tls_peer_certificate is empty. A chain that does not verify is always
+; refused. A server that requires certificates never resumes a session.
+fn tls_server_config_clients(config:TlsServerConfig,roots:Arr Certificate m,required:bool) -> TlsServerConfig
+  = if !config.valid then config else
+    if m<1 || m>256 then tls_config_error("1 to 256 trust anchors are required to verify client certificates") else
+      config with { clients=if required then 2 else 1,roots=roots }
+; Session tickets (RFC 8446 2.2, 4.6.1): after each handshake the server sends
+; one ticket, sealed with `key` (32 secret random bytes, ChaCha20-Poly1305),
+; that lets the client resume within `lifetime` seconds (1 to 604800) without
+; the certificate and its signature; the key exchange is still done
+; (psk_dhe_ke), so resumed sessions keep forward secrecy against a later theft
+; of `key`. The server keeps no state: a ticket can be used any number of
+; times until it expires, and every server given the same key accepts it.
+; Changing the key (a new configuration) ends all its tickets. No 0-RTT.
+fn tls_server_config_tickets(config:TlsServerConfig,key:Arr u8 n,lifetime:i64) -> TlsServerConfig
+  = if !config.valid then config else
+    if n!=32 then tls_config_error("the ticket key must be 32 bytes") else
+    if lifetime<1 || lifetime>604800 then tls_config_error("the ticket lifetime must be 1 to 604800 seconds") else
+      config with { ticket_key=key,ticket_lifetime=lifetime }
 private fn tls_config_u24(value:i64) -> Arr u8 _ = arr(i in 0..3) u8(shift_right(value,(2-i)*8))
 private fn tls_config_entries(chain:Arr Arr u8 _ _) -> Arr u8 _
   = loop(i=0,out="") while i<len(chain) next(i+1,check i>=0 && i<len(chain) in concat(out,tls_config_u24(len(chain[i])),chain[i],"\0\0")) yield out
@@ -69,7 +97,7 @@ fn tls_server_config(chain:Arr Arr u8 _ _,key:Arr u8 k,alpn:Arr Arr u8 _ _) -> T
     if !leaf.valid || !crypto_equal(leaf.ec_key,signer.public) then tls_config_error("the private key does not match the leaf certificate (only P-256 keys are supported)") else
     let entries=tls_config_entries(chain) in if len(entries)>65000 then tls_config_error("the certificate chain exceeds 65,000 bytes") else
     TlsServerConfig { valid=true,error="",certificate=concat("\x0b",tls_config_u24(len(entries)+4),"\0",tls_config_u24(len(entries)),entries),
-      signer=signer,alpn=tls_config_alpn(alpn) }
+      signer=signer,alpn=tls_config_alpn(alpn),clients=0,roots=arr(i in 0..0) x509_parse(""),ticket_key="",ticket_lifetime=0 }
 ; The same from PEM text: every CERTIFICATE block of `chain`, and the key of p256_private_key_pem.
 fn tls_server_config_pem(chain:Arr u8 n,key:Arr u8 k,alpn:Arr Arr u8 _ _) -> TlsServerConfig
   = let blocks=pem_decode(chain,"CERTIFICATE") in if !blocks.ok || len(blocks.blocks)==0 then tls_config_error("no CERTIFICATE block, or an invalid one") else
@@ -77,6 +105,9 @@ fn tls_server_config_pem(chain:Arr u8 n,key:Arr u8 k,alpn:Arr Arr u8 _ _) -> Tls
 
 ; A ClientHello (RFC 8446 4.1.2) as far as this server reads it. `alert` is 0
 ; for a usable one, else the fatal alert to answer with and `reason`.
+; `dhe` says the client resumes with a key exchange (psk_dhe_ke); `identity`
+; and `binder` are the first PSK it offers and `binders` the size of its
+; binders list, which ends the message (0 when it offers none).
 ; `share` is the client's X25519 key share, empty when it sent none (the
 ; server then asks for one with a HelloRetryRequest); `name` its server name,
 ; lower case; `alpn` its protocol list as sent. Extension bits in `seen`:
@@ -84,7 +115,8 @@ fn tls_server_config_pem(chain:Arr u8 n,key:Arr u8 k,alpn:Arr Arr u8 _ _) -> Tls
 ; supported_versions 16, psk_key_exchange_modes 32, key_share 64,
 ; pre_shared_key 128.
 type TlsClientHello = { alert:i64,reason:Arr u8 _,random:Arr u8 _,sid:Arr u8 _,suites:Arr u8 _,aes:bool,chacha:bool,
-  seen:i64,count:i64,tls13:bool,x25519:bool,ecdsa:bool,share:Arr u8 _,name:Arr u8 _,alpn:Arr u8 _ }
+  seen:i64,count:i64,tls13:bool,x25519:bool,ecdsa:bool,share:Arr u8 _,name:Arr u8 _,alpn:Arr u8 _,
+  dhe:bool,identity:Arr u8 _,binder:Arr u8 _,binders:i64 }
 private fn tls_ch_u16(bytes:Arr u8 n,at:i64) -> i64 = if at<0 || at>=n-1 then -1 else str_byte(bytes,at)*256+str_byte(bytes,at+1)
 private fn tls_ch_fail(state:TlsClientHello,alert:i64,reason:Arr u8 n) -> TlsClientHello = state with { alert=alert,reason=reason }
 private fn tls_ch_bit(kind:i64) -> i64
@@ -135,11 +167,15 @@ private fn tls_ch_extension(state:TlsClientHello,bytes:Arr u8 n,at:i64,start:i64
       (if size<4 || tls_ch_u16(bytes,body)!=size-2 || !tls_ch_alpn_valid(bytes,body+2,size-2) then tls_ch_fail(state,50,"malformed ALPN extension") else state with { alpn=str_slice(bytes,body+2,body+size) }) else
     if kind==43 then
       (if size<3 || size%2!=1 || str_byte(bytes,body)!=size-1 then tls_ch_fail(state,50,"malformed supported_versions extension") else state with { tls13=tls_ch_has(bytes,body+1,size-1,772) }) else
-    if kind==45 then (if size<2 || str_byte(bytes,body)!=size-1 then tls_ch_fail(state,50,"malformed psk_key_exchange_modes extension") else state) else
+    if kind==45 then (if size<2 || str_byte(bytes,body)!=size-1 then tls_ch_fail(state,50,"malformed psk_key_exchange_modes extension") else
+      state with { dhe=loop(i=body+1,found=false) while !found && i<body+size next(i+1,str_byte(bytes,i)==1) yield found }) else
     if kind==51 then tls_ch_shares(state,bytes,body,size) else
     if kind==41 then
       (let identities=tls_ch_u16(bytes,body) in let binders=tls_ch_u16(bytes,body+2+identities) in
-       if identities<7 || binders<33 || size!=4+identities+binders then tls_ch_fail(state,50,"malformed pre_shared_key extension") else state) else state
+       if identities<7 || binders<33 || size!=4+identities+binders then tls_ch_fail(state,50,"malformed pre_shared_key extension") else
+       let width=tls_ch_u16(bytes,body+2) in let proof=str_byte(bytes,body+4+identities) in
+       if width<1 || width+6>identities || proof<32 || proof+1>binders then tls_ch_fail(state,50,"malformed pre_shared_key extension") else
+         state with { identity=str_slice(bytes,body+4,body+4+width),binder=str_slice(bytes,body+5+identities,body+5+identities+proof),binders=binders }) else state
 ; `bytes` is one whole handshake message, header included. Checks, in order:
 ; the layout (decode_error 50, or unexpected_message 10 for another message),
 ; every extension's layout and that none repeats (50, illegal_parameter 47),
@@ -147,10 +183,11 @@ private fn tls_ch_extension(state:TlsClientHello,bytes:Arr u8 n,at:i64,start:i64
 ; and null compression only (47), one of the two suites (handshake_failure
 ; 40), the extensions a certificate handshake needs (missing_extension 109),
 ; X25519 among the groups and ecdsa_secp256r1_sha256 among the schemes (40).
-; PSKs are parsed and never accepted: every handshake is a full one.
+; An offered PSK is parsed here; tls_accept decides whether it is a ticket of
+; its own.
 fn tls_parse_client_hello(bytes:Arr u8 n) -> TlsClientHello
   = let initial=TlsClientHello { alert=0,reason="",random=str_slice(bytes,6,38),sid="",suites="",aes=false,chacha=false,
-      seen=0,count=0,tls13=false,x25519=false,ecdsa=false,share="",name="",alpn="" } in
+      seen=0,count=0,tls13=false,x25519=false,ecdsa=false,share="",name="",alpn="",dhe=false,identity="",binder="",binders=0 } in
     let sid=str_byte(bytes,38) in let suites_at=39+sid in let suites=tls_ch_u16(bytes,suites_at) in let methods_at=suites_at+2+suites in
     let methods=str_byte(bytes,methods_at) in let extensions_at=methods_at+1+methods in let extensions=tls_ch_u16(bytes,extensions_at) in let start=extensions_at+2 in
     if n<4 || str_byte(bytes,0)!=1 then tls_ch_fail(initial,10,"expected a ClientHello") else
@@ -184,3 +221,23 @@ fn tls_alpn_select(offered:Arr u8 n,preferred:Arr u8 m) -> TlsAlpnChoice
       next(i+1+(if str_byte(preferred,i)>0 then str_byte(preferred,i) else 0),
         if tls_alpn_offered(offered,str_slice(preferred,i+1,i+1+str_byte(preferred,i))) then i else -1) yield found in
     if at<0 then TlsAlpnChoice { ok=false,name="" } else TlsAlpnChoice { ok=true,name=str_slice(preferred,at+1,at+1+str_byte(preferred,at)) }
+
+; A session ticket (RFC 8446 4.6.1), opaque to the client: a 12-byte nonce and
+; the ChaCha20-Poly1305 sealing, under the configuration's ticket key, of
+; version 1, the time of issue (seconds, 8 bytes), the 32-byte resumption PSK,
+; and the ALPN protocol and server name of the session, each with a length
+; byte. A resumed session must ask for the same name and get the same protocol.
+type TlsTicketContent = { ok:bool,issued:i64,psk:Arr u8 _,alpn:Arr u8 _,name:Arr u8 _ }
+private fn tls_ticket_u64(value:i64) -> Arr u8 _ = arr(i in 0..8) u8(shift_right(value,(7-i)*8))
+fn tls_ticket_seal(key:Arr u8 k,nonce:Arr u8 n,issued:i64,psk:Arr u8 p,alpn:Arr u8 a,name:Arr u8 m) -> Arr u8 _
+  = concat(nonce,chacha20_poly1305_seal(key,nonce,"neo tls ticket 1",concat("\x01",tls_ticket_u64(issued),psk,arr(i in 0..1) u8(a),alpn,arr(i in 0..1) u8(m),name)))
+fn tls_ticket_open(key:Arr u8 k,ticket:Arr u8 n) -> TlsTicketContent
+  = let none=TlsTicketContent { ok=false,issued=0,psk="",alpn="",name="" } in
+    if k!=32 || n<12+43+16 || n>1024 then none else
+    let opened=chacha20_poly1305_open(key,str_slice(ticket,0,12),"neo tls ticket 1",str_slice(ticket,12,n)) in if !opened.ok then none else
+    let plain=opened.value in let size=len(plain) in
+    if size<43 || str_byte(plain,0)!=1 then none else
+    let alpn=str_byte(plain,41) in let name=str_byte(plain,42+alpn) in
+    if alpn<0 || name<0 || size!=43+alpn+name then none else
+    let issued=loop(i=1,value=0) while i<9 next(i+1,value*256+str_byte(plain,i)) yield value in
+      TlsTicketContent { ok=issued>=0,issued=issued,psk=str_slice(plain,9,41),alpn=str_slice(plain,42,42+alpn),name=str_slice(plain,43+alpn,size) }

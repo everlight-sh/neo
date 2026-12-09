@@ -1,5 +1,5 @@
 ; A TLS 1.3 server for tests/drivers/tls_server_language.neo:
-;   tls_server CHAIN.pem KEY.pem MODE ALPN COUNT MILLISECONDS
+;   tls_server CHAIN.pem KEY.pem MODE ALPN COUNT MILLISECONDS [CLIENTS ROOTS.pem [TICKET-KEY LIFETIME]]
 ; It listens on 127.0.0.1, prints "port N", serves COUNT connections one after
 ; another (each with its own deadline) and prints what happened to each:
 ; "accepted suite=S alpn=A sni=N", "received TEXT" for every read, "closed" or
@@ -7,7 +7,11 @@
 ; answers every read with "echo " and what it read until the client closes;
 ; MODE http reads a request head and answers it once; MODE mirror writes back
 ; every byte it reads and prints only the total ("mirrored N"). ALPN is a
-; comma-separated preference list, or "-" for none.
+; comma-separated preference list, or "-" for none. CLIENTS is "request" or
+; "require" (client certificates verified against ROOTS.pem; then a line
+; "client certificate SHA256" or "no client certificate" follows "accepted"),
+; or "-". TICKET-KEY is 64 hex digits (session tickets valid for LIFETIME
+; seconds; a resumed connection prints "resumed"), or "-".
 import "std:tls"
 import "std:io"
 import "std:debug"
@@ -19,6 +23,10 @@ fn split(text:Arr u8 n) -> Arr Arr u8 _ _
     let state=loop(i=0,state=Split { at=0,parts=words() }) while i<=n
       next(i+1,if i==n || str_byte(text,i)==44 then Split { at=i+1,parts=push(state.parts,str_slice(text,state.at,i)) } else state) yield state in state.parts
 
+fn hex(bytes:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..2*n) (check i/2>=0 && i/2<n in let v=if i%2==0 then i64(bytes[i/2])/16 else i64(bytes[i/2])%16 in u8(if v<10 then 48+v else 87+v))
+fn unhex(text:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..n/2) u8(let a=str_byte(text,2*i) in let b=str_byte(text,2*i+1) in (if a<58 then a-48 else a-87)*16+(if b<58 then b-48 else b-87))
 effect(fs,net,time) fn echo(socket:Socket,session:TlsSession,deadline:i64) -> unit
   = let last=loop(chunk=tls_read(socket,session,deadline),turns=0) while chunk.ok && len(chunk.value)>0 && turns<64
       next(let shown=print_out(concat("received ",chunk.value,if str_byte(chunk.value,len(chunk.value)-1)==10 then "" else "\n")) in
@@ -42,7 +50,7 @@ effect(fs,net,time) fn mirror(socket:Socket,session:TlsSession,deadline:i64) -> 
       next(let sent=tls_write(socket,session,chunk.value,deadline) in
         if sent.ok then tls_read(socket,session,deadline) else bytes_error(sent.error.code,sent.error.message,0),count+len(chunk.value)) yield count in
     let shown=print_out(concat("mirrored ",int_text(total),"\n")) in let closed=tls_close(socket,session,deadline) in noop()
-effect(fs,net,time,process) fn serve_one(listener:Listener,cancellation:Cancellation,config:TlsServerConfig,mode:Arr u8 m,milliseconds:i64) -> unit
+effect(fs,net,time,process) fn serve_one(listener:Listener,cancellation:Cancellation,config:TlsServerConfig,mode:Arr u8 m,milliseconds:i64,clients:bool) -> unit
   = let waiting=deadline_after(60000) in using socket=listener_accept(listener,waiting.value,cancellation) in
     let accepted=socket_status(socket) in if !accepted.ok then let failed=print_out("accept failed\n") in noop() else
     let deadline=deadline_after(milliseconds) in
@@ -55,16 +63,26 @@ effect(fs,net,time,process) fn serve_one(listener:Listener,cancellation:Cancella
       let ended=socket_close_write(socket) in let brief=deadline_after(200) in
       let drained=loop(chunk=socket_read(socket,brief.value),turns=0) while chunk.ok && len(chunk.value)>0 && turns<64 next(socket_read(socket,brief.value),turns+1) yield turns in noop() else
     let shown=print_out(concat("accepted suite=",int_text(tls_suite(session))," alpn=",tls_alpn(session)," sni=",tls_server_name(session),"\n")) in
+    let peer=tls_peer_certificate(session) in
+    let known=if !clients then int_ok(0) else print_out(if len(peer)>0 then concat("client certificate ",hex(sha256(peer)),"\n") else "no client certificate\n") in
+    let again=if tls_resumed(session) then print_out("resumed\n") else int_ok(0) in
     if str_equal(mode,"http") then http(socket,session,deadline.value) else
     if str_equal(mode,"mirror") then mirror(socket,session,deadline.value) else echo(socket,session,deadline.value)
 effect(fs,net,time,process,env) fn main() -> unit
   = let chain=fs_read(cli_arg(1).value) in let key=fs_read(cli_arg(2).value) in let mode=cli_arg(3) in let alpn=cli_arg(4) in
     let count=int_parse(cli_arg(5).value) in let milliseconds=int_parse(cli_arg(6).value) in
     check chain.ok && key.ok && mode.present && alpn.present && count.ok && milliseconds.ok in
-    let config=tls_server_config_pem(chain.value,key.value,split(alpn.value)) in
+    let asked=cli_arg(7) in let anchors=cli_arg(8) in let ticket=cli_arg(9) in let lifetime=cli_arg(10) in
+    let clients=asked.present && !str_equal(asked.value,"-") in
+    let plain=tls_server_config_pem(chain.value,key.value,split(alpn.value)) in
+    let authenticated=if !clients then plain else
+      (let text=fs_read(anchors.value) in check text.ok in let blocks=pem_decode(text.value,"CERTIFICATE") in
+       tls_server_config_clients(plain,arr(i in 0..len(blocks.blocks)) x509_parse(blocks.blocks[i]),str_equal(asked.value,"require"))) in
+    let config=if !ticket.present || str_equal(ticket.value,"-") then authenticated else
+      (let seconds=int_parse(lifetime.value) in check seconds.ok in tls_server_config_tickets(authenticated,unhex(ticket.value),seconds.value)) in
     if !config.valid then let shown=print_out(concat("configuration rejected: ",config.error,"\n")) in noop() else
     let baseline=live_resources() in
     let served=(using cancellation=new_cancellation() in using listener=tcp_listen("127.0.0.1",0,16) in
       let port=listener_port(listener) in check port.ok in let shown=print_out(concat("port ",int_text(port.value),"\n")) in
-      loop(i=0) while i<count.value next(let one=serve_one(listener,cancellation,config,mode.value,milliseconds.value) in i+1) yield i) in
+      loop(i=0) while i<count.value next(let one=serve_one(listener,cancellation,config,mode.value,milliseconds.value,clients) in i+1) yield i) in
     let live=live_resources() in let done=print_out(if live==baseline then "done\n" else "leaked resources\n") in noop()

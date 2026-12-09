@@ -1,0 +1,67 @@
+; Interface values: `dyn Shape` holds a value of any type that implements
+; Shape; a call on it picks the function by the value's type at run time.
+import "std:io"
+import "std:strings"
+import "std:vec"
+interface Shape {
+  fn area(borrow shape:Self) -> i64
+  fn scaled(shape:Self, factor:i64) -> Self
+  fn label(borrow shape:Self, borrow prefix:Arr u8 _) -> Arr u8 _
+}
+type Circle = { radius:i64 }
+type Rect = { width:i64, height:i64 }
+type Path = { points:Arr i64 _, name:Arr u8 _ }
+enum Mark { Dot, Cross(i64) }
+impl Shape for Circle {
+  fn area(borrow c:Circle) -> i64 = c.radius*c.radius*3
+  fn scaled(c:Circle, factor:i64) -> Circle = Circle { radius=c.radius*factor }
+  fn label(borrow c:Circle, borrow prefix:Arr u8 _) -> Arr u8 _ = concat(prefix,"circle ",int_text(c.radius))
+}
+impl Shape for Rect {
+  fn area(borrow r:Rect) -> i64 = r.width*r.height
+  fn scaled(r:Rect, factor:i64) -> Rect = Rect { width=r.width*factor, height=r.height*factor }
+  fn label(borrow r:Rect, borrow prefix:Arr u8 _) -> Arr u8 _ = concat(prefix,"rect ",int_text(r.width),"x",int_text(r.height))
+}
+; A type that owns arrays, an enum and a number type implement it too.
+impl Shape for Path {
+  fn area(borrow p:Path) -> i64 = loop (i=0, total=0) while i<len(p.points) next (i+1,check i>=0 in total+p.points[i]) yield total
+  fn scaled(p:Path, factor:i64) -> Path = Path { points=arr(i in 0..len(p.points)) p.points[i]*factor, name=concat(p.name,"*") }
+  fn label(borrow p:Path, borrow prefix:Arr u8 _) -> Arr u8 _ = concat(prefix,"path ",p.name)
+}
+impl Shape for Mark {
+  fn area(borrow m:Mark) -> i64 = match m { Dot => 1, Cross(size) => size*2 }
+  fn scaled(m:Mark, factor:i64) -> Mark = match m { Dot => Cross(factor), Cross(size) => Cross(size*factor) }
+  fn label(borrow m:Mark, borrow prefix:Arr u8 _) -> Arr u8 _ = concat(prefix,"mark")
+}
+; An interface over values taken whole, for number types too.
+interface Named { fn name(value:Self) -> Arr u8 _ }
+impl Named for i64 { fn name(value:i64) -> Arr u8 _ = concat("i64 ",int_text(value)) }
+impl Named for bool { fn name(value:bool) -> Arr u8 _ = if value then "yes" else "no" }
+impl Named for Circle { fn name(value:Circle) -> Arr u8 _ = "a circle" }
+fn names(borrow values:Arr dyn Named n) -> Arr u8 _ = loop (i=0, out="") while i<n next (i+1,check i>=0 in concat(out,name(values[i]),";")) yield out
+; Functions over interface values, and a generic one they also satisfy.
+fn total(borrow shapes:Arr dyn Shape n) -> i64 = loop (i=0, all=0) while i<n next (i+1,check i>=0 in all+area(shapes[i])) yield all
+fn labels(borrow shapes:Arr dyn Shape n) -> Arr u8 _
+  = loop (i=0, out="") while i<n next (i+1,check i>=0 in concat(out,label(shapes[i],if i==0 then "" else ", "))) yield out
+fn doubled<T: Shape>(item:T) -> i64 = area(scaled(item,2))
+type Drawing = { title:Arr u8 _, main:dyn Shape, rest:Vec<dyn Shape> }
+; The type of a bare alternative is not inferred through a call, as for any generic function.
+fn dot() -> Mark = Dot()
+fn pick(wide:bool) -> dyn Shape = if wide then Shape(Rect { width=9, height=1 }) else Shape(Circle { radius=2 })
+effect fn main() -> unit
+  = let shapes=arr(i in 0..5) if i==0 then Shape(Circle { radius=1 }) else if i==1 then Shape(Rect { width=2, height=3 })
+      else if i==2 then Shape(Path { points=arr(j in 0..4) j+1, name="p" }) else if i==3 then Shape::<Mark>(Cross(5)) else Shape(dot()) in
+    let a=total(shapes)==3+6+10+10+1 in
+    let b=str_equal(labels(shapes),"circle 1, rect 2x3, path p, mark, mark") in
+    ; A method that returns Self gives an interface value of the same type back.
+    let bigger=arr(i in 0..5) scaled(shapes[i],3) in
+    let c=total(bigger)==27+54+30+30+6 && str_equal(labels(bigger),"circle 3, rect 6x9, path p*, mark, mark") in
+    ; An interface value satisfies the interface's bound, and converting one again changes nothing.
+    let d=doubled(pick(true))==36 && doubled(pick(false))==48 && doubled(Circle { radius=1 })==12 && area(Shape(pick(true)))==9 in
+    ; In records and vectors.
+    let drawing=Drawing { title="t", main=pick(false), rest=vec_push(vec_push(vec_empty::<dyn Shape>(),Shape(dot())),pick(true)) } in
+    let e=area(drawing.main)==12 && vec_len(drawing.rest)==2 &&
+      (match vec_get(drawing.rest,1) { None => false, Some(shape) => str_equal(label(shape,"> "),"> rect 9x1") }) in
+    let f=str_equal(names(arr(i in 0..3) if i==0 then Named(41+1) else if i==1 then Named(true) else Named(Circle { radius=1 })),"i64 42;yes;a circle;") in
+    let shown=print_out(if a && b && c && d && e && f then "interface values OK\n" else
+      concat("interface values failed: ",if a then "" else "a",if b then "" else "b",if c then "" else "c",if d then "" else "d",if e then "" else "e",if f then "" else "f","\n")) in noop()

@@ -1,0 +1,94 @@
+; The client of tests/drivers/http_proxy_language.neo, against
+; tests/fixtures/http_proxy_peer.go:
+;   language_http_proxy MODE ORIGIN TLS PROXY DNS CA.der
+; MODE open: requests through the proxy (absolute form and CONNECT), no_proxy,
+; a redirect from the http origin to the https origin, a refused tunnel, proxy
+; URLs, and the name cache against the peer's name server. MODE auth: a proxy
+; that wants credentials. MODE environment: the proxies named by the
+; environment. It prints one line per case.
+import "std:io"
+import "std:http_fetch"
+import "std:arena"
+
+fn show(borrow label:Arr u8 n,result:HttpFetch) -> Arr u8 _
+  = concat(label,": ",if !result.ok then concat("error ",int_text(result.error.code)," ",result.error.message) else
+      concat(int_text(result.status)," ",result.protocol," hops=",int_text(result.redirects)," [",result.body,"]"),"\n")
+fn no_headers() -> Arr HttpHeader _ = arr(i in 0..0) HttpHeader { name="",value="" }
+
+effect(fs,net,time,process) fn open(arena:Arena,origin:i64,secure:i64,proxy:i64,roots:Arr Certificate r) -> Arr u8 _
+  = let plain=concat("http://localhost:",int_text(origin)) in let safe=concat("https://localhost:",int_text(secure)) in
+    let via=concat("http://127.0.0.1:",int_text(proxy)) in
+    let direct=http_fetch_options() with { timeout=10000 } in let options=direct with { proxy=via,secure_proxy=via } in
+    let a=http_fetch(arena,"GET",concat(plain,"/hello"),"",no_headers(),roots,options) in
+    let b=http_fetch(arena,"POST",concat(plain,"/hello"),"posted",no_headers(),roots,options) in
+    let c=http_fetch(arena,"GET",concat(safe,"/hello"),"",no_headers(),roots,options) in
+    let d=http_fetch(arena,"POST",concat(safe,"/hello"),"posted",no_headers(),roots,options) in
+    let e=http_fetch(arena,"GET",concat(plain,"/hello"),"",no_headers(),roots,options with { no_proxy="example.org, localhost" }) in
+    let f=http_fetch(arena,"GET",concat(plain,"/hello"),"",no_headers(),roots,options with { no_proxy="localhost:1,.example.org" }) in
+    let g=http_fetch(arena,"GET",concat(safe,"/hello"),"",no_headers(),roots,options with { no_proxy="*" }) in
+    let h=http_fetch(arena,"GET",concat(plain,"/redirect"),"",no_headers(),roots,options) in
+    let i=http_fetch(arena,"GET",concat(safe,"/plain"),"",no_headers(),roots,options with { secure_proxy="" }) in
+    let j=http_fetch(arena,"GET",concat("https://localhost:",int_text(origin),"/hello"),"",no_headers(),roots,options) in
+    let k=http_fetch(arena,"GET",concat(plain,"/hello"),"",no_headers(),roots,direct with { proxy=concat("127.0.0.1:",int_text(proxy)) }) in
+    let l=http_fetch(arena,"GET",concat(plain,"/hello"),"",no_headers(),roots,direct with { proxy="https://127.0.0.1:1" }) in
+    let m=http_fetch(arena,"GET",concat(plain,"/hello"),"",no_headers(),roots,direct with { proxy="http://127.0.0.1:1" }) in
+    concat(show("http",a),show("http post",b),show("https",c),show("https post",d),show("no_proxy name",e),show("no_proxy other port",f),show("no_proxy star",g),
+      concat(show("redirect to https",h),show("redirect to http",i),show("tunnel refused",j),show("proxy without scheme",k),show("https proxy",l),
+        if !m.ok && m.error.code!=0 then "closed proxy port: error\n" else "closed proxy port: no error\n"))
+
+fn told(looked:DnsCached) -> Arr u8 _
+  = concat(if looked.address.ok then dns_address(looked.address.value) else concat("error ",int_text(looked.address.error.code)),
+      " hits=",int_text(looked.cache.hits)," misses=",int_text(looked.cache.misses)," kept=",int_text(len(looked.cache.entries)))
+effect(fs,net,time,process) fn names(port:i64) -> Arr u8 _
+  = let deadline=deadline_after(10000) in let start=dns_cache(3) with { least=0,negative=400 } in
+    let a=dns_cache_lookup_any_at(start,"cached.test","127.0.0.1",port,deadline.value) in
+    let b=dns_cache_lookup_any_at(a.cache,"Cached.Test.","127.0.0.1",port,deadline.value) in
+    let c=dns_cache_lookup_any_at(b.cache,"short.test","127.0.0.1",port,deadline.value) in
+    let d=dns_cache_lookup_any_at(c.cache,"short.test","127.0.0.1",port,deadline.value) in
+    let paused=sleep_ms(1200) in
+    let e=dns_cache_lookup_any_at(d.cache,"short.test","127.0.0.1",port,deadline.value) in
+    let f=dns_cache_lookup_any_at(e.cache,"missing.test","127.0.0.1",port,deadline.value) in
+    let g=dns_cache_lookup_any_at(f.cache,"missing.test","127.0.0.1",port,deadline.value) in
+    let waited=sleep_ms(500) in
+    let h=dns_cache_lookup_any_at(g.cache,"missing.test","127.0.0.1",port,deadline.value) in
+    let i=dns_cache_lookup_any_at(h.cache,"six.test","127.0.0.1",port,deadline.value) in
+    let j=dns_cache_lookup_any_at(i.cache,"six.test","127.0.0.1",port,deadline.value) in
+    let k=dns_cache_lookup_any_at(dns_cache_forget(j.cache,"CACHED.test"),"cached.test","127.0.0.1",port,deadline.value) in
+    let l=dns_cache_lookup_any_at(k.cache,"127.0.0.9","127.0.0.1",port,deadline.value) in
+    let alias=dns_resolve_any_at("alias.test","127.0.0.1",port,deadline.value) in
+    let kept=dns_cache_lookup_any_at(dns_cache(4) with { least=60000 },"short.test","127.0.0.1",port,deadline.value) in
+    let later=sleep_ms(1200) in let still=dns_cache_lookup_any_at(kept.cache,"short.test","127.0.0.1",port,deadline.value) in
+    concat("first: ",told(a),"\nsame name, other spelling: ",told(b),"\nshort: ",told(c),"\nshort again: ",told(d),"\nshort after its second: ",told(e),
+      concat("\nmissing: ",told(f),"\nmissing again: ",told(g),"\nmissing after the negative time: ",told(h),"\nIPv6 only: ",told(i),"\nIPv6 only again: ",told(j),
+        concat("\nforgotten: ",told(k),"\nliteral: ",told(l),"\nalias: ",if alias.ok then concat(dns_address(alias.address)," ttl=",int_text(alias.ttl)) else "error",
+          "\nleast time holds a short answer: ",told(still),"\n")))
+
+effect(fs,net,time,process) fn auth(arena:Arena,origin:i64,secure:i64,proxy:i64,roots:Arr Certificate r) -> Arr u8 _
+  = let plain=concat("http://localhost:",int_text(origin),"/hello") in let safe=concat("https://localhost:",int_text(secure),"/hello") in
+    let bare=concat("http://127.0.0.1:",int_text(proxy)) in let named=concat("http://neo:p%40ss@127.0.0.1:",int_text(proxy)) in
+    let wrong=concat("http://neo:other@127.0.0.1:",int_text(proxy)) in
+    let direct=http_fetch_options() with { timeout=10000 } in
+    let a=http_fetch(arena,"GET",plain,"",no_headers(),roots,direct with { proxy=bare }) in
+    let b=http_fetch(arena,"GET",safe,"",no_headers(),roots,direct with { secure_proxy=bare }) in
+    let c=http_fetch(arena,"GET",plain,"",no_headers(),roots,direct with { proxy=named }) in
+    let d=http_fetch(arena,"GET",safe,"",no_headers(),roots,direct with { secure_proxy=named }) in
+    let e=http_fetch(arena,"GET",safe,"",no_headers(),roots,direct with { secure_proxy=wrong }) in
+    concat(if a.ok then concat("http without credentials: ",int_text(a.status),"\n") else show("http without credentials",a),show("https without credentials",b),
+      show("http with credentials",c),show("https with credentials",d),show("https with wrong credentials",e))
+
+effect(fs,net,time,process,env) fn environment(arena:Arena,origin:i64,secure:i64,roots:Arr Certificate r) -> Arr u8 _
+  = let options=http_fetch_proxy_environment(http_fetch_options() with { timeout=10000 }) in
+    let a=http_fetch(arena,"GET",concat("http://localhost:",int_text(origin),"/hello"),"",no_headers(),roots,options) in
+    let b=http_fetch(arena,"GET",concat("https://localhost:",int_text(secure),"/hello"),"",no_headers(),roots,options) in
+    let c=http_fetch(arena,"GET",concat("http://127.0.0.1:",int_text(origin),"/hello"),"",no_headers(),roots,options) in
+    concat(show("http_proxy",a),show("all_proxy for https",b),show("no_proxy address",c))
+
+effect(fs,net,time,process,env) fn main() -> unit
+  = let mode=cli_arg(1) in let origin=int_parse(cli_arg(2).value) in let secure=int_parse(cli_arg(3).value) in
+    let proxy=int_parse(cli_arg(4).value) in let dns=int_parse(cli_arg(5).value) in let trust=cli_arg(6) in
+    check mode.present && origin.ok && secure.ok && proxy.ok && dns.ok && trust.present in
+    let der=fs_read(trust.value) in check der.ok in let roots=arr(i in 0..1) x509_parse(der.value) in
+    let out=using arena=new_arena(64) in
+      if str_equal(mode.value,"open") then concat(open(arena,origin.value,secure.value,proxy.value,roots),names(dns.value)) else
+      if str_equal(mode.value,"auth") then auth(arena,origin.value,secure.value,proxy.value,roots) else environment(arena,origin.value,secure.value,roots) in
+    let shown=print_out(out) in noop()

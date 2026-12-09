@@ -1,0 +1,129 @@
+; Client certificates and session tickets on the TLS 1.3 server
+; (tls_server_config_clients, tls_server_config_tickets, tls_peer_certificate,
+; tls_resumed): tests/fixtures/tls_server.neo against openssl s_client, Go's
+; crypto/tls (tests/fixtures/tls_server_peer.go) and Neo's own client
+; (tests/fixtures/language_tls_resume.neo). The server's notes say what it saw
+; of each connection.
+import "std:io"
+import "std:process"
+import "std:time"
+import "std:sha256"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/test_process.neo"
+import "../../compiler/src/text.neo"
+
+type TaPaths = { dir:Arr u8 _, server:Arr u8 _, peer:Arr u8 _, client:Arr u8 _ }
+type TaRun = { output:Arr u8 _, notes:Arr u8 _ }
+
+; "|"-separated words; "@name" is dir/name and PORT the server's port.
+fn ta_words(borrow dir:Arr u8 _, borrow line:Arr u8 _, port:i64) -> Arr Arr u8 _ _
+  = let words=nw_split(line,124) in
+    loop (i=0, out=md_words()) while i<len(words)
+      next (i+1,let w=nt_replace(md_word(words,i),"PORT",int_text(port)) in push(out,if str_starts(w,"@") then pt_join(dir,nw_after(w,1)) else w)) yield out
+; The server's arguments: the P-256 leaf, MODE, no ALPN, COUNT connections of
+; 8 seconds each, then `options`: CLIENTS ROOTS [TICKET-KEY LIFETIME].
+fn ta_server(borrow t:TaPaths, borrow mode:Arr u8 _, count:i64, borrow options:Arr u8 _) -> Arr Arr u8 _ _
+  = ta_words(t.dir,concat("@ec-leaf.pem|@ec-leaf.key|",mode,"|-|",int_text(count),"|8000|",options),0)
+fn ta_show(borrow name:Arr u8 _, borrow r:TaRun) -> Arr u8 _ = concat(name,": ",tx_repr(r.output,true)," server: ",tx_repr(r.notes,true))
+fn ta_has(borrow r:TaRun, borrow client:Arr u8 _, borrow server:Arr u8 _) -> bool
+  = nw_contains(r.output,client) && nw_contains(r.notes,server) && nw_contains(r.notes,"\ndone\n")
+; A client that runs to its end on its own, against a server for `count` connections.
+effect fn ta_run(borrow t:TaPaths, borrow mode:Arr u8 _, count:i64, borrow options:Arr u8 _, borrow tool:Arr u8 _, borrow line:Arr u8 _) -> TaRun
+  = using server=process_start(t.server,ta_server(t,mode,count,options),dv_environment(md_words())) in
+    let up=nw_await(server,nw_child(),"\n",10000) in let port=nw_peer_port(up) in
+    let result=nt_process_input(tool,ta_words(t.dir,line,port),dv_environment(md_words()),"",40000,4194304) in
+    let done=nw_await(server,up,"\ndone\n",10000) in
+    TaRun { output=concat(result.output,result.errors), notes=done.output }
+effect fn ta_expect(borrow t:TaPaths, borrow name:Arr u8 _, borrow mode:Arr u8 _, count:i64, borrow options:Arr u8 _, borrow tool:Arr u8 _, borrow line:Arr u8 _,
+                    borrow client:Arr u8 _, borrow server:Arr u8 _) -> TaRun
+  = let r=ta_run(t,mode,count,options,tool,line) in let checked=dv_expect(ta_has(r,client,server),ta_show(name,r)) in r
+; openssl s_client against the echo server: it sends "hello" once the
+; handshake is done, waits for the echo, and closes.
+effect fn ta_openssl(borrow t:TaPaths, borrow options:Arr u8 _, borrow extra:Arr u8 _) -> TaRun
+  = using server=process_start(t.server,ta_server(t,"echo",1,options),dv_environment(md_words())) in
+    let up=nw_await(server,nw_child(),"\n",10000) in let port=nw_peer_port(up) in
+    let args=ta_words(t.dir,concat("s_client|-connect|127.0.0.1:PORT|-CAfile|@ec-ca.pem|-verify_return_error|-tls1_3",if len(extra)>0 then "|" else "",extra),port) in
+    let said=(using client=process_start(bd_find_tool("openssl"),args,dv_environment(md_words())) in
+      let ready=nw_await(client,nw_child(),"Verify return code",5000) in
+      let sent=process_try_write(client,"hello\n",0) in let answered=nw_await(client,ready,"echo hello\n",3000) in
+      let closed=process_close_input(client) in nw_finish(client,answered,5000)) in
+    let done=nw_await(server,up,"\ndone\n",10000) in
+    TaRun { output=concat(said.output,said.errors), notes=done.output }
+effect fn ta_openssl_expect(borrow t:TaPaths, borrow name:Arr u8 _, borrow options:Arr u8 _, borrow extra:Arr u8 _, borrow client:Arr u8 _, borrow other:Arr u8 _, borrow server:Arr u8 _) -> TaRun
+  = let r=ta_openssl(t,options,extra) in
+    let checked=dv_expect((nw_contains(r.output,client) || len(other)>0 && nw_contains(r.output,other)) && nw_contains(r.notes,server) && nw_contains(r.notes,"\ndone\n"),ta_show(name,r)) in r
+fn ta_print(borrow der:Arr u8 _) -> Arr u8 _ = concat("client certificate ",dv_hex(sha256(der)),"\n")
+fn ta_count(borrow text:Arr u8 _, borrow needle:Arr u8 _) -> i64
+  = loop (at=0, count=0) while nw_find_from(text,needle,at)>=0 next (nw_find_from(text,needle,at)+len(needle),count+1) yield count
+
+effect fn main() -> unit
+  = let tools=dv_tools() in let dir=dv_temp("tls-server-auth") in
+    let t=TaPaths { dir=dir, server=pt_join(dir,"server"), peer=pt_join(dir,"client-peer"), client=pt_join(dir,"neo-client") } in
+    let a=dv_build(tools,pt_join(tools.here,"../fixtures/tls_server.neo"),t.server,md_words()) in
+    let b=dv_build(tools,pt_join(tools.here,"../fixtures/language_tls_resume.neo"),t.client,md_words()) in
+    let c=nw_tool("go",push(push(push(push(push(md_words(),"build"),"-trimpath"),"-o"),t.peer),pt_join(tools.here,"../fixtures/tls_server_peer.go")),
+      push(push(md_words(),"GOWORK=off"),"CGO_ENABLED=0")) in
+    ; nw_certificates' roots and server leaf, and clients: a P-256 one under
+    ; the P-256 root, the same key under a P-256 intermediate, and nw_certificates'
+    ; RSA one with clientAuth (wrong-eku, its key leaf.key) under the RSA root.
+    let certificates=nw_certificates(dir) in
+    let usage="basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n" in
+    let d=nw_openssl(dir,"req|-new|-newkey|ec|-pkeyopt|ec_paramgen_curve:P-256|-nodes|-keyout|@ec-client.key|-out|@ec-client.csr|-subj|/CN=Neo Test Client") in
+    let e=nw_issue(dir,"ec-client","ec-client","ec-ca",usage) in
+    let f=nw_openssl(dir,"req|-new|-newkey|ec|-pkeyopt|ec_paramgen_curve:P-256|-nodes|-keyout|@ec-middle.key|-out|@ec-middle.csr|-subj|/CN=Neo EC Test Intermediate") in
+    let g=nw_issue(dir,"ec-middle","ec-middle","ec-ca","basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n") in
+    let h=nw_issue(dir,"ec-middle-client","ec-client","ec-middle",usage) in
+    let both=fs_write(pt_join(dir,"both-roots.pem"),concat(dv_read(pt_join(dir,"ec-ca.pem")),dv_read(pt_join(dir,"ca.pem")))) in
+    let chained=fs_write(pt_join(dir,"ec-client-chain.pem"),concat(dv_read(pt_join(dir,"ec-middle-client.pem")),dv_read(pt_join(dir,"ec-middle.pem")))) in
+    let ec=ta_print(dv_read(pt_join(dir,"ec-client.der"))) in let rsa=ta_print(dv_read(pt_join(dir,"wrong-eku.der"))) in let middle=ta_print(dv_read(pt_join(dir,"ec-middle-client.der"))) in
+    let require="require|@both-roots.pem" in
+
+    ; Client certificates.
+    let i=ta_openssl_expect(t,"s_client, P-256 client certificate",require,"-cert|@ec-client.pem|-key|@ec-client.key","echo hello\n","",concat(ec,"received hello\n")) in
+    let j=ta_openssl_expect(t,"s_client, RSA client certificate",require,"-cert|@wrong-eku.pem|-key|@leaf.key","echo hello\n","",concat(rsa,"received hello\n")) in
+    let k=ta_openssl_expect(t,"s_client, client chain with an intermediate",require,"-cert|@ec-middle-client.pem|-key|@ec-client.key|-cert_chain|@ec-middle.pem","echo hello\n","",concat(middle,"received hello\n")) in
+    let l=ta_openssl_expect(t,"s_client, no certificate, required",require,"","certificate required","alert number 116","rejected alert=116 code=13: the client sent no certificate\n") in
+    let m=ta_openssl_expect(t,"s_client, no certificate, requested","request|@both-roots.pem","","echo hello\n","","no client certificate\nreceived hello\n") in
+    let n=ta_openssl_expect(t,"s_client, a certificate under another root","require|@ec-ca.pem","-cert|@wrong-eku.pem|-key|@leaf.key","bad certificate","alert number 42","rejected alert=42 code=74: client certificate chain or time rejected\n") in
+    let o=ta_openssl_expect(t,"s_client, a server certificate as the client's",require,"-cert|@ec-leaf.pem|-key|@ec-leaf.key","bad certificate","alert number 42","rejected alert=42 code=74: client certificate chain or time rejected\n") in
+    let p=ta_openssl_expect(t,"s_client, a requested certificate that does not verify","request|@ec-ca.pem","-cert|@wrong-eku.pem|-key|@leaf.key","bad certificate","alert number 42","rejected alert=42 code=74: ") in
+    let go="-mode|client|-port|PORT|-ca|@ec-ca.pem" in
+    let q=ta_expect(t,"Go, client certificate","echo",1,require,t.peer,concat(go,"|-cert|@ec-client.pem|-key|@ec-client.key"),"reply echo Go TLS\n",concat(ec,"received Go TLS\nclosed\n")) in
+    let r=ta_expect(t,"Go, client chain","echo",1,require,t.peer,concat(go,"|-cert|@ec-client-chain.pem|-key|@ec-client.key"),"reply echo Go TLS\n",concat(middle,"received Go TLS\nclosed\n")) in
+    let s=ta_expect(t,"Go, no certificate, required","echo",1,require,t.peer,go,"certificate required","rejected alert=116 code=13: ") in
+    let shown=print_out("PASS client certificates: P-256, RSA and a chain with an intermediate from openssl s_client and Go; none when required, another root and a server certificate refused; none accepted when only requested\n") in
+
+    ; Session tickets.
+    let key="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" in let tickets=concat("-|-|",key,"|3600") in
+    let u=ta_expect(t,"Go, resumption","echo",3,tickets,t.peer,concat(go,"|-resume|3"),"resumed false\n","accepted") in
+    let u2=dv_expect(ta_count(u.output,"resumed true\n")==2 && ta_count(u.output,"hrr false\n")==3 && ta_count(u.notes,"\nresumed\n")==2 && ta_count(u.notes,"received Go TLS\n")==3,ta_show("Go, resumption",u)) in
+    let w=ta_expect(t,"Go, no ticket key","echo",2,"-|-",t.peer,concat(go,"|-resume|2"),"resumed false\n","accepted") in
+    let w2=dv_expect(ta_count(w.output,"resumed false\n")==2 && ta_count(w.notes,"\nresumed\n")==0,ta_show("Go, no ticket key",w)) in
+    ; A server that requires certificates issues no tickets and never resumes;
+    ; one that requests them gives a ticket only to a client that sent none.
+    let x=ta_expect(t,"Go, certificates required","echo",2,concat("require|@both-roots.pem|",key,"|3600"),t.peer,concat(go,"|-resume|2|-cert|@ec-client.pem|-key|@ec-client.key"),"resumed false\n",ec) in
+    let x2=dv_expect(ta_count(x.output,"resumed false\n")==2 && ta_count(x.notes,ec)==2 && ta_count(x.notes,"\nresumed\n")==0,ta_show("Go, certificates required",x)) in
+    let y=ta_expect(t,"Go, certificates requested, sent","echo",2,concat("request|@both-roots.pem|",key,"|3600"),t.peer,concat(go,"|-resume|2|-cert|@ec-client.pem|-key|@ec-client.key"),"resumed false\n",ec) in
+    let y2=dv_expect(ta_count(y.output,"resumed false\n")==2 && ta_count(y.notes,ec)==2,ta_show("Go, certificates requested, sent",y)) in
+    let z=ta_expect(t,"Go, certificates requested, none","echo",2,concat("request|@both-roots.pem|",key,"|3600"),t.peer,concat(go,"|-resume|2"),"resumed true\n","no client certificate\nresumed\n") in
+    ; openssl: a session saved from one server process resumes on another with the same key, and not with another key.
+    let session=ta_openssl_expect(t,"s_client, session saved",tickets,"-sess_out|@session","New, TLSv1.3","","received hello\n") in
+    let reused=ta_openssl_expect(t,"s_client, session resumed by another process",tickets,"-sess_in|@session","Reused, TLSv1.3","","resumed\nreceived hello\n") in
+    ; Asked for X25519 after a P-256 share, s_client resumes across the HelloRetryRequest: the binder covers both ClientHellos.
+    let retry=ta_openssl_expect(t,"s_client, resumed after a HelloRetryRequest",tickets,"-sess_in|@session|-groups|P-256:X25519|-msg","Reused, TLSv1.3","","resumed\nreceived hello\n") in
+    let retry2=dv_expect(ta_count(retry.output,", ServerHello\n")==2 && ta_count(retry.output,", ClientHello\n")==2,ta_show("s_client, resumed after a HelloRetryRequest",retry)) in
+    let other=ta_openssl_expect(t,"s_client, another ticket key","-|-|ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f|3600","-sess_in|@session","New, TLSv1.3","","received hello\n") in
+    let other2=dv_expect(ta_count(other.notes,"\nresumed\n")==0,ta_show("s_client, another ticket key",other)) in
+    ; Neo's client: full, resumed, a ticket the server cannot open, one the
+    ; client holds back as expired, one for another name, and a wrong PSK.
+    let neo=ta_expect(t,"Neo client","http",7,tickets,t.client,"PORT|@ec-ca.der|tls|/",concat(
+      "full resumed=0 suite=4865 group=29 ticket=1 server=- HTTP/1.1 200 OK\nresumed resumed=1 suite=4865 group=29 ticket=1 server=- HTTP/1.1 200 OK\n",
+      "tampered resumed=0 suite=4865 group=29 ticket=1 server=- HTTP/1.1 200 OK\nexpired resumed=0 suite=4865 group=29 ticket=1 server=- HTTP/1.1 200 OK\n",
+      "other-host resumed=0 suite=4865 group=29 ticket=1 server=- HTTP/1.1 200 OK\nsame-host resumed=1 suite=4865 group=29 ticket=1 server=- HTTP/1.1 200 OK\nwrong-psk rejected: "),
+      "rejected alert=51 code=74: TLS PSK binder rejected\n") in
+    let neo2=dv_expect(ta_count(neo.notes,"\nresumed\n")==2,ta_show("Neo client",neo)) in
+    let shown=print_out("PASS session tickets: resumed by Go, by openssl s_client across server processes (also after a HelloRetryRequest) and by the Neo client; not without a ticket key, with another key, a changed ticket, another name, or where certificates are required; a wrong binder refused\n") in
+    dv_clean(dir)

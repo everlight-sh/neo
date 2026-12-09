@@ -49,6 +49,11 @@ fn http_method_valid(method:Arr u8 n) -> bool
 fn http_request_target(path:Arr u8 n) -> bool
   = n>0 && n<=4096 && str_starts(path,"/") && loop(i=0,valid=true) while valid && i<n
       next(i+1,let byte=str_byte(path,i) in byte>=33 && byte<=126 && byte!=35) yield valid
+; As http_request_target, or the absolute form a request through a proxy
+; carries: "http://host/path".
+fn http_request_line_target(path:Arr u8 n) -> bool
+  = http_request_target(path) || n>7 && n<=4096 && str_starts(path,"http://") && str_byte(path,7)!=47 && loop(i=0,valid=true) while valid && i<n
+      next(i+1,let byte=str_byte(path,i) in byte>=33 && byte<=126 && byte!=35) yield valid
 effect(net,time) fn http_start(socket:Socket,method:Arr u8 n,path:Arr u8 m,host:Arr u8 k,body:Arr u8 q,deadline:i64,limit:i64) -> HttpReader
   = let initial=http_reader_initial(limit) in
     if !http_method_valid(method) || !http_request_target(path) || k<1 || k>512 || !http_field_value(host) || str_find(host,"\t").present || str_find(host," ").present || limit<0 || limit>1073741824 || q>1073741824 then
@@ -170,7 +175,7 @@ private effect(net,time,process) fn http_headers_io<C>(io:HttpIO<C>,initial:Arr 
 
 private effect(net,time,process) fn http_start_connection_io<C>(io:HttpIO<C>,method:Arr u8 n,path:Arr u8 m,host:Arr u8 k,body:Arr u8 q,deadline:i64,limit:i64,headers:Arr HttpHeader h,keep_alive:bool) -> HttpReader
   = let extra=http_headers_encode(headers) in let initial=http_reader_initial(limit) in
-    if !extra.ok || !http_method_valid(method) || !http_request_target(path) || k<1 || k>512 || !http_field_value(host) || str_find(host,"\t").present || str_find(host," ").present || limit<0 || limit>1073741824 || q>1073741824 then
+    if !extra.ok || !http_method_valid(method) || !http_request_line_target(path) || k<1 || k>512 || !http_field_value(host) || str_find(host,"\t").present || str_find(host," ").present || limit<0 || limit>1073741824 || q>1073741824 then
       http_reader_error(initial,22,"invalid HTTP method, target, host or limit") else
       let request=concat(method," ",path," HTTP/1.1\r\nHost: ",host,"\r\nContent-Length: ",int_text(q),"\r\nConnection: ",if keep_alive then "keep-alive" else "close","\r\n",extra.value,"\r\n") in
       let written=http_io_write(io,request,deadline) in let payload=if written.ok then http_io_write(io,body,deadline) else written in

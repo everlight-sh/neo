@@ -62,7 +62,11 @@ type Mods = { stdlib:Arr u8 _, runtime:Arr u8 _, entry:Arr u8 _,
               handed:Arr u8 _,
               ; fused: a byte per node, bit 1 for a function with a word copy and bit 2
               ; for one with an appending copy (fuse.neo); empty before lowering.
-              fused:Arr u8 _ }
+              fused:Arr u8 _,
+              ; capturing: the function written in an expression whose body is being
+              ; resolved, or -1. captured: pairs of such a function and a name its
+              ; body uses that only the function around it can have.
+              capturing:i64, captured:Arr i64 _ }
 
 fn md_words() -> Arr Arr u8 _ _ = tx_words()
 fn md_lists() -> Arr Arr i64 _ _ = arr(i in 0..0) tx_ints()
@@ -364,18 +368,30 @@ fn md_rw_arm(move m:Mods, k:i64, borrow bound:Arr i64 _, borrow params:Arr i64 _
       if to<0 then md_fail(m,concat("unknown or private alternative ",variant),md_path(m,k),at.line,at.col) else md_set(m,id,1,to) in
     md_rw_expr(m,k,md_with_all(bound,md_ids(m,arm.b)),params,arm.c)
 
+; `function(inner)` in the body of a function written in place, where inner
+; is another one: the outer names inner uses, unless bound here, are names
+; the function being resolved uses too.
+fn md_rw_inner(move m:Mods, k:i64, borrow bound:Arr i64 _, n:Node) -> Mods
+  = let arg=md_node(m,ast_list_at(m.ast,n.b,0)) in
+    if m.capturing<0 || !tx_equal(md_str(m,n.a),"function") || ast_list_len(m.ast,n.b)!=1 || arg.kind!=n_var() then m else
+    let inner=md_lookup(m,k,md_str(m,arg.a)) in let own=m.capturing in
+    loop (i=0, m=m) while i+1<len(m.captured)
+      next (i+2,let name=tx_at(m.captured,i+1) in
+        if tx_at(m.captured,i)!=inner || inner==own || md_in(m,bound,md_str(m,name)) then m else m with { captured=push(push(m.captured,own),name) }) yield m
 fn md_rw_expr(move m:Mods, k:i64, borrow bound:Arr i64 _, borrow params:Arr i64 _, id:i64) -> Mods
   = if !m.ok || id<0 then m else let n=md_node(m,id) in let kind=n.kind in
     if kind==n_var() then
       let name=pt_copy(md_str(m,n.a)) in
       if md_in(m,bound,name) then m else let to=md_lookup(m,k,name) in
       if to>=0 then md_set(m,id,1,to) else if md_is_builtin(m,name) then m
+      else if m.capturing>=0 then m with { captured=push(push(m.captured,m.capturing),n.a) }
       else md_fail(m,concat("unknown or private value ",name),md_path(m,k),n.line,n.col)
     else if kind==n_call() then
       let name=pt_copy(md_str(m,n.a)) in
       let m=if md_is_builtin(m,name) || md_in(m,bound,name) || tx_equal(name,"$bound") then m else let to=md_lookup(m,k,name) in
-        if to<0 then md_fail(m,concat("unknown or private function ",name),md_path(m,k),n.line,n.col) else md_set(m,id,1,to) in
-      md_rw_exprs(md_rw_types(m,k,params,n.c),k,bound,params,n.b)
+        if to>=0 then md_set(m,id,1,to) else if m.capturing>=0 then m with { captured=push(push(m.captured,m.capturing),n.a) }
+        else md_fail(m,concat("unknown or private function ",name),md_path(m,k),n.line,n.col) in
+      md_rw_exprs(md_rw_types(md_rw_inner(m,k,bound,n),k,params,n.c),k,bound,params,n.b)
     else if kind==n_reclit() then
       let name=pt_copy(md_str(m,n.a)) in let to=md_lookup(m,k,name) in
       let m=if to<0 then md_fail(m,concat("unknown or private type ",name),md_path(m,k),n.line,n.col) else md_set(m,id,1,to) in
@@ -423,7 +439,7 @@ fn md_rw_fn(move m:Mods, k:i64, id:i64) -> Mods
     let m=loop (s=m, i:i64{i>=0}=0) while s.ok && i<len(plist) next (md_rw_exprs(s,k,bound,params,md_node(s,plist[i]).c), i+1) yield s in
     let m=md_rw_type(m,k,params,n.c) in
     let m=md_rw_exprs(m,k,md_with(bound,m.result),params,n.e) in
-    let m=md_rw_expr(m,k,bound,params,n.d) in
+    let m=if ast_flag(n,fl_lambda()) then md_rw_expr(m with { capturing=tx_at(m.canon,id) },k,bound,params,n.d) with { capturing=-1 } else md_rw_expr(m,k,bound,params,n.d) in
     if !m.ok then m else md_rename(m,id)
 
 fn md_rewrite(move m:Mods, k:i64) -> Mods
@@ -443,7 +459,7 @@ effect(fs,unsafe) fn md_load_overlay(borrow root:Arr u8 _, borrow entry:Arr u8 _
                  active=md_words(), done=hashmap_empty::<Arr u8 _,i64>(29,31),
                  paths=md_words(), toks=md_lists(), texts=md_words(), sources=md_words(), imports=md_lists(), aliases=md_words(),
                  ast=ast_empty(), types=md_lists(), fns=md_lists(), prefixes=md_words(), canon=tx_ints(), display=tx_ints(), owners=tx_ints(),
-                 local=bk_empty(), imported=bk_empty(), surface=bk_empty(), base=bk_empty(), builtins=md_builtins(), result=-1,stable_symbols=false,traced=false,shared=tx_ints(),threaded=tx_empty(),handed=tx_empty(),fused=tx_empty() } in
+                 local=bk_empty(), imported=bk_empty(), surface=bk_empty(), base=bk_empty(), builtins=md_builtins(), result=-1,stable_symbols=false,traced=false,shared=tx_ints(),threaded=tx_empty(),handed=tx_empty(),fused=tx_empty(),capturing=-1,captured=tx_ints() } in
     let count=md_runtime_count(target) in
     let m=loop (s=m, k=0) while s.ok && k<count
       next (md_visit(s,pt_realpath(pt_join(s.runtime,md_runtime_file(k,target))),tx_empty(),1,1), k+1) yield s in

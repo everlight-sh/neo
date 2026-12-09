@@ -1711,3 +1711,80 @@ exit = 1
 stdout = ""
 stderr = "neo: trap: integer overflow at square:5\n  at square\n  at middle\n  at outer\n  at main\n"
 build-env.NEO_TRACE = "1"
+
+[[test]]
+name = "interface-values-not-interface"
+file = "fixtures/test_interface_values/not_interface.neo"
+reject = true
+exit = 1
+diagnostic = "dyn Circle: not an interface"
+
+[[test]]
+name = "interface-values-two-selves"
+file = "fixtures/test_interface_values/two_selves.neo"
+reject = true
+exit = 1
+diagnostic = "Same cannot be the type of a value: same takes Self in more than one place"
+
+[[test]]
+name = "interface-values-nested-self"
+file = "fixtures/test_interface_values/nested_self.neo"
+reject = true
+exit = 1
+diagnostic = "Split cannot be the type of a value: halves returns Self inside another type"
+
+[[test]]
+name = "interface-values-unimplemented"
+file = "fixtures/test_interface_values/unimplemented.neo"
+reject = true
+exit = 1
+diagnostic = "Square does not implement Shape: no dyn Shape for it"
+
+[[test]]
+name = "interface-values-nothing"
+file = "fixtures/test_interface_values/nothing.neo"
+reject = true
+exit = 1
+diagnostic = "dyn Shape: no type implements Shape in this program"
+
+[[test]]
+name = "interface-values-mixed"
+file = "fixtures/test_interface_values/mixed.neo"
+reject = true
+exit = 1
+diagnostic = "branches differ"
+
+[[test]]
+name = "capturing-functions-effect"
+file = "fixtures/test_closures/effect.neo"
+reject = true
+exit = 1
+diagnostic = "an effect function written in place cannot use prefix of the function around it: pass it as an argument"
+
+[[test]]
+name = "capturing-functions-three"
+file = "fixtures/test_closures/three.neo"
+reject = true
+exit = 1
+diagnostic = "a function that uses base of the function around it takes one or two parameters"
+
+[[test]]
+name = "capturing-functions-no-import"
+file = "fixtures/test_closures/no_import.neo"
+reject = true
+exit = 1
+diagnostic = "needs import \"std:callback\""
+
+[[test]]
+name = "capturing-functions-unknown"
+file = "fixtures/test_closures/unknown.neo"
+reject = true
+exit = 1
+diagnostic = "unknown or private value nowhere"
+
+[[test]]
+name = "capturing-functions-plain"
+file = "fixtures/test_closures/plain_as_closure.neo"
+reject = true
+exit = 1
+diagnostic = "cannot infer C"

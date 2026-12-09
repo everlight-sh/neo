@@ -1,0 +1,73 @@
+; The HTTP/2 server (std:http2_server): tests/fixtures/http2_server.neo against
+; independent clients. Go's net/http over cleartext and over TLS (ALPN h2),
+; curl, and frames written out by hand in tests/fixtures/http2_server_peer.go
+; for what no real client sends. Each connection gets a server process of its
+; own; the line it prints says how the connection ended.
+import "std:io"
+import "std:process"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/test_process.neo"
+import "../../compiler/src/text.neo"
+
+type Hs = { dir:Arr u8 _, server:Arr u8 _, peer:Arr u8 _ }
+
+; "|"-separated words; "@name" is dir/name and PORT the server's port.
+fn hs_words(borrow dir:Arr u8 _, borrow line:Arr u8 _, port:i64) -> Arr Arr u8 _ _
+  = let words=nw_split(line,124) in
+    loop (i=0, out=md_words()) while i<len(words)
+      next (i+1,let w=nt_replace(md_word(words,i),"PORT",int_text(port)) in push(out,if str_starts(w,"@") then pt_join(dir,nw_after(w,1)) else w)) yield out
+; One connection: the client `tool` with `line`, against a server in `mode`.
+; Returns what is wrong: the client must print `wanted` (in full when `exact`)
+; and the server `seen`.
+effect fn hs_run(borrow t:Hs, borrow mode:Arr u8 _, borrow tool:Arr u8 _, borrow line:Arr u8 _, exact:bool, borrow wanted:Arr u8 _, borrow seen:Arr u8 _) -> Arr u8 _
+  = using server=process_start(t.server,hs_words(t.dir,concat(mode,"|1|8000|@ec-leaf.pem|@ec-leaf.key"),0),dv_environment(md_words())) in
+    let up=nw_await(server,nw_child(),"\n",10000) in let port=nw_peer_port(up) in
+    let result=nt_process_input(tool,hs_words(t.dir,line,port),dv_environment(md_words()),"",120000,16777216) in
+    let done=nw_await(server,up,"\ndone\n",15000) in
+    let first=str_find(done.output,"\n") in let notes=pt_slice(done.output,if first.present then first.value+1 else 0,len(done.output)) in
+    let output=concat(result.output,result.errors) in
+    concat(if (if exact then str_equal(output,wanted) else nw_contains(output,wanted)) then tx_empty() else concat(line,": the client printed:\n",tx_repr(output,true),"\nwanted:\n",wanted),
+      if str_equal(notes,concat(seen,"done\n")) then tx_empty() else concat(line,": the server printed:\n",notes,"wanted:\n",seen))
+effect fn hs_pass(borrow problems:Arr u8 _, borrow line:Arr u8 _) -> Arr u8 _
+  = if len(problems)>0 then problems else (let shown=print_out(concat("PASS ",line,"\n")) in tx_empty())
+
+effect fn main() -> unit
+  = let tools=dv_tools() in let dir=dv_temp("http2-server") in
+    let t=Hs { dir=dir, server=pt_join(dir,"server"), peer=pt_join(dir,"client-peer") } in
+    let a=dv_build(tools,pt_join(tools.here,"../fixtures/http2_server.neo"),t.server,md_words()) in
+    let b=nw_tool("go",push(push(push(push(push(md_words(),"build"),"-trimpath"),"-o"),t.peer),pt_join(tools.here,"../fixtures/http2_server_peer.go")),
+      push(push(md_words(),"GOWORK=off"),"CGO_ENABLED=0")) in
+    let certificates=nw_certificates(dir) in
+    let go=concat("ok GET with header fields\nok 60 requests at once on one connection\nok POST of 700000 bytes echoed\nok GET of 5000000 bytes\nok HEAD, 204 and 404\n",
+      "ok a body over the limit is answered 413\nok responses in another order than their requests\nok a WebRequest handler answered through the bridge\n") in
+    let served="connection: requests=73 resets=0 open=0 end=closed\n" in
+    let p1=hs_pass(hs_run(t,"plain",t.peer,"go|PORT",true,go,served),
+      "Go net/http, cleartext: 60 requests at once, 700000 bytes up, 5000000 bytes down, HEAD, 204, 404, 413 past the body limit, responses out of order, a WebRequest handler") in
+    let p2=hs_pass(hs_run(t,"tls",t.peer,"go|PORT|@ec-ca.pem",true,go,served),"Go net/http over TLS with ALPN h2: the same") in
+    let curl=bd_find_tool("curl") in
+    let p3=hs_pass(concat(
+      hs_run(t,"plain",curl,"-s|--http2-prior-knowledge|-w|[%{http_version} %{http_code}]|http://127.0.0.1:PORT/hello",true,"hello over h2\n[2 200]","connection: requests=1 resets=0 open=0 end=closed\n"),
+      hs_run(t,"tls",curl,"-s|--http2|--cacert|@ec-ca.pem|-d|posted|-w|[%{http_version} %{http_code}]|https://localhost:PORT/echo",true,"posted[2 200]","connection: requests=1 resets=0 open=0 end=closed\n")),
+      "curl: GET with prior knowledge, POST over TLS") in
+    let p4=hs_pass(concat(
+      hs_run(t,"plain",t.peer,"raw|PORT|frames",true,concat("ok SETTINGS exchanged and PING answered\nok padded HEADERS with a priority field, continued in two frames\nok malformed requests end their stream only\n",
+        "ok padded DATA, an empty DATA frame and trailers\nok a stream cancelled by the client gets no response\nok GOAWAY from the client ends the connection in order\n"),"connection: requests=5 resets=1 open=0 end=closed\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|windows",true,"ok a response waits for stream credit\nok two responses share the connection window, a frame each in turn\nok an upload of 901120 bytes in 16 KiB frames, its credit returned\n",
+        "connection: requests=4 resets=0 open=0 end=closed\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|many",true,"ok 100 streams at once, further ones refused (REFUSED_STREAM)\n","connection: requests=101 resets=1 open=0 end=closed\n")),
+      "frames by hand: SETTINGS and PING, CONTINUATION, padding, priority, trailers, malformed requests reset, a cancelled stream, stream and connection flow control both ways, 100 streams and the 101st refused") in
+    let p5=hs_pass(concat(
+      hs_run(t,"plain",t.peer,"raw|PORT|preface",true,"ok a connection without the preface ends with GOAWAY\n","connection: requests=0 resets=0 open=0 end=failed 1 not an HTTP/2 client preface\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|oversized",true,"ok a frame over the frame size ends the connection (FRAME_SIZE_ERROR)\n","connection: requests=0 resets=0 open=0 end=failed 6 HTTP/2 frame exceeds the frame size\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|zero",true,"ok a WINDOW_UPDATE of zero ends the connection\n","connection: requests=0 resets=0 open=0 end=failed 1 HTTP/2 WINDOW_UPDATE of zero\n"),
+      concat(hs_run(t,"plain",t.peer,"raw|PORT|even",true,"ok HEADERS on a server stream id end the connection\n","connection: requests=0 resets=0 open=0 end=failed 1 HTTP/2 HEADERS on an invalid stream\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|backwards",true,"ok a stream id that goes backwards ends the connection (STREAM_CLOSED)\n","connection: requests=1 resets=0 open=0 end=failed 5 HTTP/2 HEADERS on a closed stream\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|interleaved",true,"ok a frame inside a header block ends the connection\n","connection: requests=0 resets=0 open=0 end=failed 1 HTTP/2 frame inside a header block\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|hpack",true,"ok an undecodable header block ends the connection (COMPRESSION_ERROR)\n","connection: requests=0 resets=0 open=0 end=failed 9 invalid HTTP/2 header block\n"))),
+      "connection errors end with GOAWAY: no preface, an oversized frame, a WINDOW_UPDATE of zero, a server stream id, a stream id going backwards, a frame inside a header block, an undecodable header block") in
+    let problems=concat(p1,p2,p3,p4,p5) in
+    let checked=dv_expect(len(problems)==0,problems) in
+    dv_clean(dir)

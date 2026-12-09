@@ -1,0 +1,353 @@
+import "std:http_client"
+import "std:http_server"
+import "std:hpack"
+import "std:vec"
+
+; The server side of an HTTP/2 connection (RFC 9113) over any HttpIO transport:
+; TLS after ALPN chose h2 (tls_server_config with "h2" in its list, then
+; tls_alpn), or cleartext with prior knowledge.
+;
+; http2_server_next returns the next complete request (its header fields and
+; whole body), whatever stream it is on; http2_server_respond queues a
+; response for a stream, and the next call to http2_server_next or
+; http2_server_flush sends it. Requests are multiplexed: a client may have 100
+; streams open at once, and responses may be given in any order.
+;
+; Requests may use HPACK's dynamic table and Huffman coding, CONTINUATION
+; frames, padding, priority fields (ignored) and trailers (dropped). A request
+; body is bounded by the connection's limit: past it the stream is answered
+; 413 and closed. A header block and its decoded list are bounded by 256 KiB.
+; Flow control: each stream may send 1 MiB before credit is returned and the
+; connection 16 MiB; responses are sent within the client's stream and
+; connection windows, in frames of its SETTINGS_MAX_FRAME_SIZE, the streams
+; taking turns a frame each. PING is answered. A malformed request ends its
+; stream (RST_STREAM); a broken connection ends with GOAWAY. Response fields
+; are sent as literals or static-table references. Not here: server push,
+; CONNECT and extended CONNECT (WebSocket over HTTP/2), responses streamed
+; piece by piece, and the upgrade from HTTP/1.1 (h2c), which browsers never
+; used.
+;
+; Reads and writes are not concurrent: the server writes while it can and
+; reads when it cannot, so a client must go on reading while it writes, as
+; browsers, curl, nghttp2 and Go's net/http do.
+
+; One stream (internal). phase: 1 its body is arriving, 2 the request was
+; reported and waits for its response, 3 its response body is being sent.
+type Http2ServerStream = { id:i64,phase:i64,method:Arr u8 _,path:Arr u8 _,authority:Arr u8 _,scheme:Arr u8 _,headers:Arr HttpHeader _,length:i64,
+  chunks:Vec<Arr u8 _>,received:i64,consumed:i64,window:i64,out:Arr u8 _,sent:i64 }
+sealed type Http2Server = { greeted:bool,started:bool,buffer:Arr u8 _,at:i64,table:HpackTable,frame:i64,window:i64,credit:i64,consumed:i64,
+  streams:Arr Http2ServerStream _,highest:i64,block:Arr u8 _,owner:i64,ending:bool,continuing:bool,out:Arr u8 _,leaving:bool,finished:bool,failure:Error,limit:i64,turn:i64 }
+; What http2_server_next reports, by kind (the http2_server_event_ functions):
+;   request  a complete request on `stream`: method, path (with its query),
+;            authority, scheme, headers (lowercase names) and body
+;   reset    the client cancelled `stream` after its request was reported; a
+;            response to it would be dropped
+;   closed   the connection ended in order; nothing more will come
+;   failed   the connection broke (`error`); each later call reports it again
+;   timeout  nothing arrived before the deadline; the connection is still good
+type Http2ServerEvent = { conn:Http2Server,kind:i64,stream:i64,method:Arr u8 _,path:Arr u8 _,authority:Arr u8 _,scheme:Arr u8 _,headers:Arr HttpHeader _,body:Arr u8 _,error:Error }
+fn http2_server_event_request() -> i64 = 1
+fn http2_server_event_reset() -> i64 = 2
+fn http2_server_event_closed() -> i64 = 3
+fn http2_server_event_failed() -> i64 = 4
+fn http2_server_event_timeout() -> i64 = 5
+
+private fn h2s_none() -> Arr HttpHeader _ = arr(i in 0..0) HttpHeader { name="",value="" }
+private fn h2s_free() -> Http2ServerStream
+  = Http2ServerStream { id=0,phase=0,method="",path="",authority="",scheme="",headers=h2s_none(),length= -1,chunks=vec_empty::<Arr u8 _>(),received=0,consumed=0,window=0,out="",sent=0 }
+; A new connection's state. limit bounds each request body (1 byte to 64 MiB).
+fn http2_server_connection(limit:i64) -> Http2Server
+  = Http2Server { greeted=false,started=false,buffer="",at=0,table=hpack_table(4096),frame=16384,window=65535,credit=65535,consumed=0,
+      streams=arr(i in 0..0) h2s_free(),highest=0,block="",owner=0,ending=false,continuing=false,out="",leaving=false,finished=false,failure=no_error(),
+      limit=if limit<1 then 1 else if limit>67108864 then 67108864 else limit,turn=0 }
+; Streams whose request is not answered in full yet.
+fn http2_server_open(borrow conn:Http2Server) -> i64 = len(conn.streams)
+
+private fn h2s_u32(value:i64) -> Arr u8 _ = arr(i in 0..4) u8(shift_right(value,(3-i)*8))
+private fn h2s_get32(bytes:Arr u8 n,at:i64) -> i64
+  = if at<0 || at>n-4 then -1 else str_byte(bytes,at)*16777216+str_byte(bytes,at+1)*65536+str_byte(bytes,at+2)*256+str_byte(bytes,at+3)
+private fn h2s_frame(kind:i64,flags:i64,stream:i64,payload:Arr u8 n) -> Arr u8 _
+  = concat(arr(i in 0..3) u8(shift_right(n,(2-i)*8)),arr(i in 0..2) u8(if i==0 then kind else flags),h2s_u32(stream),payload)
+private fn h2s_stream_window() -> i64 = 1048576
+private fn h2s_connection_window() -> i64 = 16777216
+private fn h2s_list_limit() -> i64 = 262144
+; SETTINGS (100 concurrent streams, a 1 MiB stream window, a 256 KiB header
+; list) and the connection WINDOW_UPDATE to 16 MiB.
+private fn h2s_greeting() -> Arr u8 _
+  = concat(h2s_frame(4,0,0,concat("\0\x03",h2s_u32(100),"\0\x04",h2s_u32(h2s_stream_window()),"\0\x06",h2s_u32(h2s_list_limit()))),
+      h2s_frame(8,0,0,h2s_u32(h2s_connection_window()-65535)))
+private fn h2s_queue(move conn:Http2Server,bytes:Arr u8 n) -> Http2Server
+  = let out=conn.out in conn with { out=if len(out)==0 then bytes else concat(out,bytes) }
+; A connection error: GOAWAY with an HTTP/2 error code, and the end.
+private fn h2s_fail(move conn:Http2Server,code:i64,message:Arr u8 n) -> Http2Server
+  = if conn.failure.code!=0 then conn else
+    h2s_queue(conn,h2s_frame(7,0,0,concat(h2s_u32(conn.highest),h2s_u32(code)))) with { failure=Error { code=71,message=message,position=code },leaving=true }
+private fn h2s_find(borrow streams:Arr Http2ServerStream n,id:i64) -> i64
+  = loop(i=0,found= -1) while found<0 && i<n next(i+1,check i>=0 && i<n in if streams[i].id==id then i else -1) yield found
+private fn h2s_get(borrow conn:Http2Server,at:i64) -> Http2ServerStream
+  = if at<0 || at>=len(conn.streams) then h2s_free() else check at>=0 && at<len(conn.streams) in conn.streams[at]
+private fn h2s_put(move conn:Http2Server,at:i64,stream:Http2ServerStream) -> Http2Server
+  = let streams=conn.streams in if at<0 || at>=len(streams) then conn else check at>=0 && at<len(streams) in conn with { streams=set(streams,at,stream) }
+private fn h2s_drop(move conn:Http2Server,at:i64) -> Http2Server
+  = let streams=conn.streams in let count=len(streams) in if at<0 || at>=count then conn else
+    conn with { streams=arr(i in 0..count-1) if i<at then (check i>=0 && i<count in streams[i]) else (check i+1>=0 && i+1<count in streams[i+1]) }
+; A stream error: RST_STREAM, and the stream is forgotten.
+private fn h2s_reset(move conn:Http2Server,id:i64,code:i64) -> Http2Server
+  = let at=h2s_find(conn.streams,id) in h2s_drop(h2s_queue(conn,h2s_frame(3,0,id,h2s_u32(code))),at)
+
+; ---- Requests ---------------------------------------------------------------
+
+private fn h2s_name_valid(name:Arr u8 n) -> bool
+  = n>0 && !str_equal(name,"connection") && !str_equal(name,"keep-alive") && !str_equal(name,"proxy-connection") &&
+    !str_equal(name,"transfer-encoding") && !str_equal(name,"upgrade") &&
+    loop(i=0,valid=true) while valid && i<n next(i+1,let c=str_byte(name,i) in !(c>=65 && c<=90) && c>32 && c!=127 && c!=58) yield valid
+private type H2sRequest = { ok:bool,regular:bool,method:Arr u8 _,path:Arr u8 _,authority:Arr u8 _,scheme:Arr u8 _,host:Arr u8 _,fields:Arr HttpHeader _,length:i64 }
+; Request header fields (RFC 9113 8.3): pseudo-header fields first and once,
+; lowercase names, no connection-specific fields, te only "trailers".
+private fn h2s_field(move state:H2sRequest,header:HttpHeader) -> H2sRequest
+  = let name=header.name in let value=header.value in let bad=state with { ok=false } in
+    if !http_field_value(value) then bad else
+    if str_starts(name,":") then
+      if state.regular then bad else
+      if str_equal(name,":method") then (if len(state.method)>0 || !http_token(value) then bad else state with { method=value }) else
+      if str_equal(name,":path") then (if len(state.path)>0 || len(value)==0 then bad else state with { path=value }) else
+      if str_equal(name,":scheme") then (if len(state.scheme)>0 || len(value)==0 then bad else state with { scheme=value }) else
+      if str_equal(name,":authority") then (if len(state.authority)>0 || len(value)==0 then bad else state with { authority=value }) else bad else
+    if !h2s_name_valid(name) || str_equal(name,"te") && !str_equal(value,"trailers") then bad else
+    if str_equal(name,"host") then state with { regular=true,host=value } else
+    if str_equal(name,"content-length") then
+      let declared=int_parse(value) in let sign=str_byte(value,0) in
+      if !declared.ok || declared.value<0 || sign==43 || sign==45 || state.length>=0 && state.length!=declared.value then bad else
+        state with { regular=true,length=declared.value,fields=push(state.fields,header) } else
+      state with { regular=true,fields=push(state.fields,header) }
+private fn h2s_request(headers:Arr HttpHeader n) -> H2sRequest
+  = let read=loop(i=0,state=H2sRequest { ok=true,regular=false,method="",path="",authority="",scheme="",host="",fields=h2s_none(),length= -1 }) while state.ok && i<n
+      next(i+1,check i>=0 && i<n in h2s_field(state,headers[i])) yield state in
+    let authority=if len(read.authority)>0 then read.authority else read.host in
+    read with { authority=authority,ok=read.ok && len(read.method)>0 && len(read.scheme)>0 && !str_equal(read.method,"CONNECT") &&
+      (str_starts(read.path,"/") || str_equal(read.path,"*") && str_equal(read.method,"OPTIONS")) &&
+      (len(read.authority)==0 || len(read.host)==0 || str_equal(read.authority,read.host)) }
+
+; What handling one frame led to: 0 nothing to report, 1 the request on
+; `stream` is complete, 2 the client reset `stream`.
+private type H2sStep = { conn:Http2Server,kind:i64,stream:i64 }
+private fn h2s_quiet(move conn:Http2Server) -> H2sStep = H2sStep { conn=conn,kind=0,stream=0 }
+private fn h2s_broken(move conn:Http2Server,code:i64,message:Arr u8 n) -> H2sStep = h2s_quiet(h2s_fail(conn,code,message))
+; A response with no body that also asks the client to stop sending.
+private fn h2s_refuse(move conn:Http2Server,id:i64,status:i64) -> Http2Server
+  = let block=concat(hpack_encode_field(":status",int_text(status)),hpack_encode_field("content-length","0")) in
+    h2s_reset(h2s_queue(conn,h2s_frame(1,5,id,block)),id,0)
+; A whole header block has arrived for stream conn.owner.
+private fn h2s_block(move conn:Http2Server) -> H2sStep
+  = let id=conn.owner in let ending=conn.ending in
+    let decoded=hpack_decode(conn.table,conn.block,h2s_list_limit()) in
+    if !decoded.ok then h2s_broken(conn with { block="",continuing=false },9,"invalid HTTP/2 header block") else
+    let conn=conn with { table=decoded.table,block="",continuing=false,owner=0,ending=false } in
+    let at=h2s_find(conn.streams,id) in
+    if at>=0 then
+      ; Trailers: they must end the stream; their fields are dropped.
+      let stream=h2s_get(conn,at) in
+      if stream.phase!=1 || !ending then h2s_quiet(h2s_reset(conn,id,1)) else
+      if stream.length>=0 && stream.length!=stream.received then h2s_quiet(h2s_reset(conn,id,1)) else
+        H2sStep { conn=h2s_put(conn,at,stream with { phase=2 }),kind=1,stream=id } else
+    if id<=conn.highest then h2s_broken(conn,5,"HTTP/2 HEADERS on a closed stream") else
+    let conn=conn with { highest=id } in
+    if conn.leaving then h2s_quiet(h2s_queue(conn,h2s_frame(3,0,id,h2s_u32(7)))) else
+    if len(conn.streams)>=100 then h2s_quiet(h2s_queue(conn,h2s_frame(3,0,id,h2s_u32(7)))) else
+    let request=h2s_request(decoded.headers) in
+    if !request.ok then h2s_quiet(h2s_queue(conn,h2s_frame(3,0,id,h2s_u32(1)))) else
+    if request.length>conn.limit then h2s_quiet(h2s_queue(h2s_queue(conn,h2s_frame(1,5,id,concat(hpack_encode_field(":status","413"),hpack_encode_field("content-length","0")))),h2s_frame(3,0,id,h2s_u32(0)))) else
+    if ending && request.length>0 then h2s_quiet(h2s_queue(conn,h2s_frame(3,0,id,h2s_u32(1)))) else
+    let window=conn.window in
+    let stream=h2s_free() with { id=id,phase=if ending then 2 else 1,method=request.method,path=request.path,authority=request.authority,scheme=request.scheme,
+      headers=request.fields,length=request.length,window=window } in
+    H2sStep { conn=conn with { streams=push(conn.streams,stream) },kind=if ending then 1 else 0,stream=id }
+; HEADERS or CONTINUATION: gathers the block until END_HEADERS.
+private fn h2s_headers(move conn:Http2Server,kind:i64,flags:i64,id:i64,payload:Arr u8 size) -> H2sStep
+  = if kind==9 then
+      if !conn.continuing || id!=conn.owner then h2s_broken(conn,1,"unexpected HTTP/2 CONTINUATION") else
+      if len(conn.block)+size>h2s_list_limit() then h2s_broken(conn,11,"HTTP/2 header block exceeds the limit") else
+      let gathered=conn with { block=concat(conn.block,payload) } in
+      if bit_and(flags,4)!=0 then h2s_block(gathered) else h2s_quiet(gathered) else
+    if id==0 || id%2==0 then h2s_broken(conn,1,"HTTP/2 HEADERS on an invalid stream") else
+    let padded=bit_and(flags,8)!=0 in let prior=bit_and(flags,32)!=0 in
+    let pad=if padded then str_byte(payload,0) else 0 in let start=(if padded then 1 else 0)+(if prior then 5 else 0) in
+    if size<start || (padded && size<1) || start+pad>size then h2s_broken(conn,1,"invalid HTTP/2 HEADERS padding") else
+    let gathered=conn with { block=str_slice(payload,start,size-pad),owner=id,ending=bit_and(flags,1)!=0,continuing=true } in
+    if bit_and(flags,4)!=0 then h2s_block(gathered) else h2s_quiet(gathered)
+; Returns connection credit once 1 MiB has been read.
+private fn h2s_credit(move conn:Http2Server,size:i64) -> Http2Server
+  = let used=conn.consumed+size in
+    if used<1048576 then conn with { consumed=used } else h2s_queue(conn with { consumed=0 },h2s_frame(8,0,0,h2s_u32(used)))
+private fn h2s_data(move conn:Http2Server,flags:i64,id:i64,payload:Arr u8 size) -> H2sStep
+  = if id==0 || id%2==0 || id>conn.highest then h2s_broken(conn,1,"HTTP/2 DATA on an idle stream") else
+    let padded=bit_and(flags,8)!=0 in let pad=if padded then str_byte(payload,0) else 0 in let start=if padded then 1 else 0 in
+    if (padded && size<1) || start+pad>size then h2s_broken(conn,1,"invalid HTTP/2 DATA padding") else
+    let conn=h2s_credit(conn,size) in let at=h2s_find(conn.streams,id) in
+    ; A stream this side already closed: the client may not have heard yet.
+    if at<0 then h2s_quiet(conn) else
+    let stream=h2s_get(conn,at) in
+    if stream.phase!=1 then h2s_quiet(h2s_reset(conn,id,5)) else
+    let data=str_slice(payload,start,size-pad) in let received=stream.received+len(data) in let ending=bit_and(flags,1)!=0 in
+    if received>conn.limit then h2s_quiet(h2s_refuse(conn,id,413)) else
+    if ending && stream.length>=0 && stream.length!=received || stream.length>=0 && received>stream.length then h2s_quiet(h2s_reset(conn,id,1)) else
+    let used=stream.consumed+size in let refill= !ending && used>=262144 in
+    let grown=stream with { chunks=if len(data)>0 then vec_push(stream.chunks,data) else stream.chunks,received=received,consumed=if refill then 0 else used,phase=if ending then 2 else 1 } in
+    let conn=if refill then h2s_queue(conn,h2s_frame(8,0,id,h2s_u32(used))) else conn in
+    H2sStep { conn=h2s_put(conn,at,grown),kind=if ending then 1 else 0,stream=id }
+private fn h2s_setting(payload:Arr u8 n,id:i64,current:i64) -> i64
+  = loop(at=0,value=current) while at+6<=n next(at+6,if str_byte(payload,at)*256+str_byte(payload,at+1)==id then h2s_get32(payload,at+2) else value) yield value
+private fn h2s_settings(move conn:Http2Server,flags:i64,id:i64,payload:Arr u8 size) -> H2sStep
+  = if id!=0 || (bit_and(flags,1)!=0 && size!=0) || size%6!=0 then h2s_broken(conn,6,"invalid HTTP/2 SETTINGS frame") else
+    if bit_and(flags,1)!=0 then h2s_quiet(conn) else
+    let push=h2s_setting(payload,2,0) in let window=h2s_setting(payload,4,conn.window) in let frame=h2s_setting(payload,5,conn.frame) in
+    if push>1 || frame<16384 || frame>16777215 then h2s_broken(conn,1,"invalid HTTP/2 SETTINGS value") else
+    if window>2147483647 then h2s_broken(conn,3,"HTTP/2 SETTINGS overflow the stream window") else
+    let delta=window-conn.window in
+    let shifted=loop(i=0,conn=conn) while i<len(conn.streams) next(i+1,let stream=h2s_get(conn,i) in h2s_put(conn,i,stream with { window=stream.window+delta })) yield conn in
+    h2s_quiet(h2s_queue(shifted with { window=window,frame=frame },h2s_frame(4,1,0,"")))
+private fn h2s_window(move conn:Http2Server,id:i64,payload:Arr u8 size) -> H2sStep
+  = let increment=bit_and(h2s_get32(payload,0),2147483647) in
+    if size!=4 then h2s_broken(conn,6,"invalid HTTP/2 WINDOW_UPDATE frame") else
+    if id==0 then
+      (if increment==0 then h2s_broken(conn,1,"HTTP/2 WINDOW_UPDATE of zero") else
+       if conn.credit+increment>2147483647 then h2s_broken(conn,3,"HTTP/2 connection window overflow") else h2s_quiet(conn with { credit=conn.credit+increment })) else
+    if id>conn.highest && id%2==1 then h2s_broken(conn,1,"HTTP/2 WINDOW_UPDATE on an idle stream") else
+    let at=h2s_find(conn.streams,id) in if at<0 then h2s_quiet(conn) else
+    let stream=h2s_get(conn,at) in
+    if increment==0 then h2s_quiet(h2s_reset(conn,id,1)) else
+    if stream.window+increment>2147483647 then h2s_quiet(h2s_reset(conn,id,3)) else h2s_quiet(h2s_put(conn,at,stream with { window=stream.window+increment }))
+private fn h2s_handle(move conn:Http2Server,kind:i64,flags:i64,id:i64,payload:Arr u8 size) -> H2sStep
+  = if conn.continuing && kind!=9 then h2s_broken(conn,1,"HTTP/2 frame inside a header block") else
+    if kind==0 then h2s_data(conn,flags,id,payload) else
+    if kind==1 || kind==9 then h2s_headers(conn,kind,flags,id,payload) else
+    if kind==2 then (if size!=5 then h2s_broken(conn,6,"invalid HTTP/2 PRIORITY frame") else if id==0 then h2s_broken(conn,1,"HTTP/2 PRIORITY on stream 0") else h2s_quiet(conn)) else
+    if kind==3 then
+      if size!=4 then h2s_broken(conn,6,"invalid HTTP/2 RST_STREAM frame") else
+      if id==0 || id>conn.highest && id%2==1 then h2s_broken(conn,1,"HTTP/2 RST_STREAM on an idle stream") else
+      let at=h2s_find(conn.streams,id) in let reported=h2s_get(conn,at).phase>=2 in
+      H2sStep { conn=h2s_drop(conn,at),kind=if at>=0 && reported then 2 else 0,stream=id } else
+    if kind==4 then h2s_settings(conn,flags,id,payload) else
+    if kind==5 then h2s_broken(conn,1,"HTTP/2 PUSH_PROMISE from a client") else
+    if kind==6 then
+      if id!=0 then h2s_broken(conn,1,"HTTP/2 PING on a stream") else if size!=8 then h2s_broken(conn,6,"invalid HTTP/2 PING frame") else
+      if bit_and(flags,1)!=0 then h2s_quiet(conn) else h2s_quiet(h2s_queue(conn,h2s_frame(6,1,0,payload))) else
+    if kind==7 then (if id!=0 || size<8 then h2s_broken(conn,1,"invalid HTTP/2 GOAWAY frame") else h2s_quiet(conn with { leaving=true })) else
+    if kind==8 then h2s_window(conn,id,payload) else h2s_quiet(conn)
+
+; ---- Responses --------------------------------------------------------------
+
+private fn h2s_lower(name:Arr u8 n) -> Arr u8 _ = arr(i in 0..n) if name[i]>='A' && name[i]<='Z' then u8(i64(name[i])+32) else name[i]
+; HEADERS, continued in CONTINUATION frames past the client's frame size.
+private fn h2s_head(id:i64,block:Arr u8 n,ending:bool,frame:i64) -> Arr u8 _
+  = if n<=frame then h2s_frame(1,if ending then 5 else 4,id,block) else
+    loop(at=frame,out=h2s_frame(1,if ending then 1 else 0,id,str_slice(block,0,frame))) while at<n
+      next(at+frame,concat(out,h2s_frame(9,if at+frame>=n then 4 else 0,id,str_slice(block,at,if at+frame>=n then n else at+frame)))) yield out
+; Queues the response to the request reported on `stream`: status 200 to 599,
+; header fields (names in any case; connection-specific ones and
+; content-length are left out, the length is added) and the whole body. A
+; HEAD request, 204 and 304 get no body. Nothing happens when the stream is
+; not waiting for a response (reset by the client, or answered already).
+fn http2_server_respond(move conn:Http2Server,stream:i64,status:i64,headers:Arr HttpHeader n,body:Arr u8 m) -> Http2Server
+  = let at=h2s_find(conn.streams,stream) in let current=h2s_get(conn,at) in
+    if at<0 || current.phase!=2 || conn.failure.code!=0 then conn else
+    let code=if status<200 || status>599 then 500 else status in
+    let bodiless=str_equal(current.method,"HEAD") || code==204 || code==304 in
+    let fields=loop(i=0,out=concat(hpack_encode_field(":status",int_text(code)),if code==204 || code==304 then "" else hpack_encode_field("content-length",int_text(m)))) while i<n next(i+1,
+      check i>=0 && i<n in let name=h2s_lower(headers[i].name) in
+      if !h2s_name_valid(name) || str_equal(name,"content-length") || str_equal(name,"host") || !http_field_value(headers[i].value) then out else concat(out,hpack_encode_field(name,headers[i].value))) yield out in
+    let ending=bodiless || m==0 in
+    let queued=h2s_queue(conn,h2s_head(stream,fields,ending,conn.frame)) in
+    if ending then h2s_drop(queued,at) else h2s_put(queued,at,current with { phase=3,out=body,sent=0,chunks=vec_empty::<Arr u8 _>() })
+; The same from a WebResponse: its status, content type, headers and body, with
+; the defaults an HTTP/1.1 response gets (Cache-Control, nosniff, the content
+; security policy).
+fn http2_server_reply(move conn:Http2Server,stream:i64,response:WebResponse) -> Http2Server
+  = let wire=web_encode(response,true) in let boundary=str_find(wire,"\r\n\r\n") in let end=if boundary.present then boundary.value+2 else len(wire) in
+    let fields=loop(at=http_line_end(wire,0)+2,out=h2s_none()) while at>=2 && at<end next(
+      let stop=http_line_end(wire,at) in if stop<at then end else stop+2,
+      let stop=http_line_end(wire,at) in let line=str_slice(wire,at,if stop<at then end else stop) in let colon=str_find(line,":") in
+      if !colon.present then out else push(out,HttpHeader { name=str_slice(line,0,colon.value),value=str_trim(str_slice(line,colon.value+1,len(line))) })) yield out in
+    http2_server_respond(conn,stream,response.status,fields,response.body)
+; The request of an event as a WebRequest, for the web_ functions and handlers
+; written for the HTTP/1.1 server.
+fn http2_server_request(event:Http2ServerEvent,stamp:i64) -> WebRequest
+  = let fields=loop(i=0,out="") while i<len(event.headers) next(i+1,check i>=0 && i<len(event.headers) in concat(out,event.headers[i].name,": ",event.headers[i].value,"\r\n")) yield out in
+    web_request(concat(event.method," ",event.path," HTTP/1.1\r\nhost: ",event.authority,"\r\n",fields,"\r\n",event.body),stamp)
+
+; One DATA frame of the stream at `at`, as its window, the connection's and
+; the frame size allow; false when it cannot send now.
+private type H2sSend = { conn:Http2Server,sent:bool }
+private fn h2s_send(move conn:Http2Server,at:i64) -> H2sSend
+  = let stream=h2s_get(conn,at) in let left=len(stream.out)-stream.sent in
+    let room=if stream.window<conn.credit then stream.window else conn.credit in
+    let size=if left<room then left else room in let size=if size>conn.frame then conn.frame else size in
+    if stream.phase!=3 || size<=0 then H2sSend { conn=conn,sent=false } else
+    let last=size==left in
+    let queued=h2s_queue(conn,h2s_frame(0,if last then 1 else 0,stream.id,str_slice(stream.out,stream.sent,stream.sent+size))) with { credit=conn.credit-size } in
+    H2sSend { sent=true,conn=if last then h2s_drop(queued,at) else h2s_put(queued,at,stream with { sent=stream.sent+size,window=stream.window-size }) }
+; Moves response bodies into frames, the streams taking turns, until nothing
+; can be sent or 256 KiB wait to be written.
+private fn h2s_pump(move conn:Http2Server) -> Http2Server
+  = loop(conn=conn,idle=0) while len(conn.streams)>0 && idle<len(conn.streams) && len(conn.out)<262144 next(
+      let at=conn.turn%len(conn.streams) in let step=h2s_send(conn,at) in step.conn with { turn=if len(step.conn.streams)<len(conn.streams) then at else at+1 },
+      let at=conn.turn%len(conn.streams) in if h2s_send(conn,at).sent then 0 else idle+1) yield conn
+private effect(net,time,process) fn h2s_write<C>(io:HttpIO<C>,move conn:Http2Server,deadline:i64) -> Http2Server
+  = if len(conn.out)==0 then conn else
+    let write=io.write in let sent=write(io.context,conn.out,deadline) in
+    if sent.ok && sent.value==len(conn.out) then conn with { out="" } else
+      conn with { out="",leaving=true,failure=if conn.failure.code!=0 then conn.failure else if sent.ok then Error { code=5,message="short HTTP/2 write",position=0 } else sent.error }
+; Sends what is queued: responses as far as flow control allows now. The rest
+; goes out as the client returns credit, during http2_server_next.
+effect(net,time,process) fn http2_server_flush<C>(io:HttpIO<C>,move conn:Http2Server,deadline:i64) -> Http2Server
+  = let greeted=if conn.greeted then conn else h2s_queue(conn with { greeted=true,out="" },concat(h2s_greeting(),conn.out)) in
+    loop(conn=h2s_write(io,h2s_pump(greeted),deadline),more=true) while more && conn.failure.code==0 next(
+      h2s_write(io,h2s_pump(conn),deadline),len(h2s_pump(conn).out)>0) yield conn
+; Stops taking new streams (GOAWAY with no error); the open ones can still be
+; answered, and http2_server_next reports closed when they are done.
+fn http2_server_shutdown(move conn:Http2Server) -> Http2Server
+  = if conn.leaving then conn else h2s_queue(conn,h2s_frame(7,0,0,concat(h2s_u32(conn.highest),h2s_u32(0)))) with { leaving=true }
+
+private fn h2s_event(move conn:Http2Server,kind:i64,stream:i64,error:Error) -> Http2ServerEvent
+  = Http2ServerEvent { conn=conn,kind=kind,stream=stream,method="",path="",authority="",scheme="",headers=h2s_none(),body="",error=error }
+private fn h2s_join(chunks:Vec<Arr u8 _>) -> Arr u8 _
+  = loop(i=0,out="") while i<vec_len(chunks) next(i+1,match vec_get(chunks,i) { None => out,Some(chunk) => http_body_append(out,chunk) }) yield out
+; The request event of a stream whose request is complete.
+private fn h2s_report(move conn:Http2Server,id:i64) -> Http2ServerEvent
+  = let at=h2s_find(conn.streams,id) in let stream=h2s_get(conn,at) in
+    Http2ServerEvent { conn=h2s_put(conn,at,stream with { chunks=vec_empty::<Arr u8 _>(),headers=h2s_none() }),kind=1,stream=id,method=stream.method,path=stream.path,
+      authority=stream.authority,scheme=stream.scheme,headers=stream.headers,body=h2s_join(stream.chunks),error=no_error() }
+private type H2sTurn = { conn:Http2Server,kind:i64,stream:i64,error:Error }
+; One step: write what can be written, then handle a frame or read more.
+private effect(net,time,process) fn h2s_turn<C>(io:HttpIO<C>,move conn:Http2Server,deadline:i64) -> H2sTurn
+  = let none=H2sTurn { conn=conn,kind=0,stream=0,error=no_error() } in
+    let conn=http2_server_flush(io,conn,deadline) in
+    if conn.failure.code!=0 then H2sTurn { conn=conn with { finished=true },kind=4,stream=0,error=conn.failure } else
+    let available=len(conn.buffer)-conn.at in
+    if !conn.started && available>=24 then
+      if !str_equal(str_slice(conn.buffer,conn.at,conn.at+24),"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") then H2sTurn { conn=h2s_fail(conn,1,"not an HTTP/2 client preface"),kind=0,stream=0,error=no_error() } else
+        H2sTurn { conn=conn with { started=true,at=conn.at+24 },kind=0,stream=0,error=no_error() } else
+    let size=if available>=9 then str_byte(conn.buffer,conn.at)*65536+str_byte(conn.buffer,conn.at+1)*256+str_byte(conn.buffer,conn.at+2) else -1 in
+    if conn.started && size>16384 then H2sTurn { conn=h2s_fail(conn,6,"HTTP/2 frame exceeds the frame size"),kind=0,stream=0,error=no_error() } else
+    if conn.started && size>=0 && available>=9+size then
+      let start=conn.at in let kind=str_byte(conn.buffer,start+3) in let flags=str_byte(conn.buffer,start+4) in
+      let id=bit_and(h2s_get32(conn.buffer,start+5),2147483647) in let payload=str_slice(conn.buffer,start+9,start+9+size) in
+      let rest=start+9+size in let whole=len(conn.buffer) in
+      let advanced=if rest>=whole then conn with { buffer="",at=0 } else if rest>=262144 then conn with { buffer=str_slice(conn.buffer,rest,whole),at=0 } else conn with { at=rest } in
+      let step=h2s_handle(advanced,kind,flags,id,payload) in H2sTurn { conn=step.conn,kind=step.kind,stream=step.stream,error=no_error() } else
+    if conn.leaving && len(conn.streams)==0 then H2sTurn { conn=conn with { finished=true },kind=3,stream=0,error=no_error() } else
+    let read=io.read in let chunk=read(io.context,deadline) in
+    if !chunk.ok then
+      (if chunk.error.code==110 || chunk.error.code==62 || chunk.error.code==60 then H2sTurn { conn=conn,kind=5,stream=0,error=chunk.error } else
+       ; A client that hangs up with nothing open, even without TLS's closing alert, has only left.
+       if chunk.error.code==5 && len(conn.streams)==0 && available==0 then H2sTurn { conn=conn with { finished=true,leaving=true },kind=3,stream=0,error=no_error() } else
+        H2sTurn { conn=conn with { finished=true,leaving=true,failure=chunk.error },kind=4,stream=0,error=chunk.error }) else
+    if len(chunk.value)==0 then
+      (if len(conn.streams)==0 && available==0 then H2sTurn { conn=conn with { finished=true,leaving=true },kind=3,stream=0,error=no_error() } else
+        let error=Error { code=5,message="HTTP/2 connection closed with streams open",position=0 } in H2sTurn { conn=conn with { finished=true,leaving=true,failure=error },kind=4,stream=0,error=error }) else
+      H2sTurn { conn=conn with { buffer=if available==0 then chunk.value else concat(str_slice(conn.buffer,conn.at,len(conn.buffer)),chunk.value),at=0 },kind=0,stream=0,error=no_error() }
+; Sends what is queued and waits for the next event (see Http2ServerEvent).
+effect(net,time,process) fn http2_server_next<C>(io:HttpIO<C>,move conn:Http2Server,deadline:i64) -> Http2ServerEvent
+  = if conn.finished then h2s_event(conn,if conn.failure.code!=0 then 4 else 3,0,conn.failure) else
+    let turn=loop(turn=h2s_turn(io,conn,deadline)) while turn.kind==0 next(h2s_turn(io,turn.conn,deadline)) yield turn in
+    if turn.kind==1 then h2s_report(turn.conn,turn.stream) else h2s_event(turn.conn,turn.kind,turn.stream,turn.error)

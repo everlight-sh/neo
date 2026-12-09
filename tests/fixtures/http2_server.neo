@@ -1,0 +1,72 @@
+; An HTTP/2 server on std:http2_server for tests/drivers/http2_server_language.neo.
+;   http2_server plain|tls CONNECTIONS MILLISECONDS [CHAIN KEY]
+; Prints "port N", then one line for each connection it served, then "done".
+; Request bodies are limited to 1 MiB.
+import "std:http2_server"
+import "std:https_client"
+import "std:tls_server"
+import "std:arena"
+import "std:vec"
+import "std:io"
+
+type Held = { stream:i64, tag:Arr u8 _ }
+type Served = { conn:Http2Server, held:Vec<Held>, requests:i64, resets:i64, end:Arr u8 _ }
+
+fn field(borrow headers:Arr HttpHeader n, borrow name:Arr u8 _) -> Arr u8 _
+  = loop (i=0, found="") while i<n next (i+1,check i>=0 && i<n in if str_equal(headers[i].name,name) then headers[i].value else found) yield found
+fn pattern(count:i64) -> Arr u8 _ = if count<=0 then "" else check count>=0 in arr(i in 0..count) u8(i%251)
+fn text(move conn:Http2Server, stream:i64, status:i64, borrow body:Arr u8 _) -> Http2Server
+  = http2_server_respond(conn,stream,status,arr(i in 0..2) if i==0 then HttpHeader { name="Content-Type", value="text/plain" } else HttpHeader { name="X-Neo", value="yes" },body)
+; Answers every held request, the last one first.
+fn release(move served:Served) -> Served
+  = loop (i=vec_len(served.held)-1, served=served) while i>=0 next (i-1,
+      match vec_get(served.held,i) { None => served, Some(held) => served with { conn=text(served.conn,held.stream,200,concat("held ",held.tag)) } })
+      yield served with { held=vec_empty::<Held>() }
+fn route(move served:Served, event:Http2ServerEvent) -> Served
+  = let mark=str_find(event.path,"?") in let path=if mark.present then str_slice(event.path,0,mark.value) else event.path in
+    let query=if mark.present then str_slice(event.path,mark.value+1,len(event.path)) else "" in
+    let served=served with { requests=served.requests+1 } in let stream=event.stream in
+    if str_equal(path,"/hello") then served with { conn=text(served.conn,stream,200,"hello over h2\n") } else
+    if str_equal(path,"/echo") then served with { conn=http2_server_respond(served.conn,stream,200,
+      arr(i in 0..1) HttpHeader { name="x-bytes", value=int_text(len(event.body)) },event.body) } else
+    if str_starts(path,"/big/") then
+      let count=int_parse(str_slice(path,5,len(path))) in served with { conn=text(served.conn,stream,200,pattern(if count.ok then count.value else 0)) } else
+    if str_equal(path,"/field") then served with { conn=text(served.conn,stream,200,
+      concat(event.method," ",event.scheme," ",event.authority," ",query," ",field(event.headers,"x-ask"))) } else
+    if str_equal(path,"/hold") then served with { held=vec_push(served.held,Held { stream=stream, tag=query }) } else
+    if str_equal(path,"/release") then let released=release(served) in released with { conn=text(released.conn,stream,200,"released") } else
+    if str_equal(path,"/empty") then served with { conn=http2_server_respond(served.conn,stream,204,arr(i in 0..0) HttpHeader { name="", value="" },"") } else
+    if str_starts(path,"/web/") then
+      let request=http2_server_request(event,0) in let cookie=web_cookie(request,"session") in let x=web_query_get(request.query,"x") in
+      served with { conn=http2_server_reply(served.conn,stream,web_json(concat("{\"method\":\"",request.method,"\",\"path\":\"",request.path,"\",\"x\":\"",
+        if x.present then x.value else "","\",\"session\":\"",if cookie.present then cookie.value else "","\",\"agent\":\"",web_request_header(request,"x-ask"),"\",\"body\":",int_text(len(request.body)),"}"))) } else
+    if str_equal(path,"/leave") then let answered=text(served.conn,stream,200,"leaving") in served with { conn=http2_server_shutdown(answered) } else
+      served with { conn=text(served.conn,stream,404,"no such path\n") }
+effect(net,time,process) fn serving<C>(io:HttpIO<C>, ms:i64) -> Arr u8 _
+  = let final=loop (served=Served { conn=http2_server_connection(1048576), held=vec_empty::<Held>(), requests=0, resets=0, end="" }) while len(served.end)==0
+      next (let timer=deadline_after(ms) in let event=http2_server_next(io,served.conn,timer.value) in let served=served with { conn=event.conn } in
+        if event.kind==http2_server_event_request() then route(served,event) else
+        if event.kind==http2_server_event_reset() then served with { resets=served.resets+1 } else
+        if event.kind==http2_server_event_closed() then served with { end="closed" } else
+        if event.kind==http2_server_event_timeout() then served with { end="timeout" } else
+          served with { end=concat("failed ",int_text(event.error.position)," ",event.error.message) }) yield served in
+    concat("connection: requests=",int_text(final.requests)," resets=",int_text(final.resets)," open=",int_text(http2_server_open(final.conn))," end=",final.end,"\n")
+effect(fs,net,time,process) fn connection(listener:Listener, secure:bool, config:TlsServerConfig, ms:i64) -> Arr u8 _
+  = using arena=new_arena(4) in using cancellation=new_cancellation() in let timer=deadline_after(30000) in
+    using socket=listener_accept(listener,timer.value,cancellation) in let status=socket_status(socket) in
+    if !status.ok then concat("accept failed ",int_text(status.error.code),"\n") else
+    let socket_ref=adopt(socket,arena) in
+    if !secure then serving(http_socket_transport(socket_ref),ms) else
+    using session=tls_accept(borrow_ref(socket_ref),config,timer.value) in let secured=tls_status(session) in
+    if !secured.ok then concat("handshake failed ",int_text(secured.error.code),"\n") else
+    let protocol=tls_alpn(session) in let session_ref=adopt(session,arena) in
+    if !str_equal(protocol,"h2") then concat("no h2: ",protocol,"\n") else serving(http_tls_transport(socket_ref,session_ref),ms)
+effect(fs,net,env,time,process) fn main() -> unit
+  = let mode=cli_arg(1) in let count=int_parse(cli_arg(2).value) in let ms=int_parse(cli_arg(3).value) in
+    check mode.present && count.ok && ms.ok in let secure=str_equal(mode.value,"tls") in
+    let chain=if secure then fs_read(cli_arg(4).value) else bytes_ok("") in let key=if secure then fs_read(cli_arg(5).value) else bytes_ok("") in check chain.ok && key.ok in
+    let config=tls_server_config_pem(chain.value,key.value,arr(i in 0..2) if i==0 then "h2" else "http/1.1") in
+    using listener=tcp_listen("127.0.0.1",0,128) in let port=listener_port(listener) in check port.ok in
+    let shown=print_out(concat("port ",int_text(port.value),"\n")) in
+    let served=loop (i=0) while i<count.value next (let note=print_out(connection(listener,secure,config,ms.value)) in i+1) yield i in
+    let done=print_out("done\n") in noop()

@@ -125,7 +125,7 @@ fn el_type_use(move s:ElState, module:i64, at:Node, name:i64, borrow args:Arr i6
       ElNode { state=el_fail(s,module,at,concat("unknown type ",md_str(s.m,name))), id=-1 }
     else if ast_flag(md_node(s.m,id),fl_interface()) then
       ElNode { state=el_fail(s,module,at,concat(md_str(s.m,el_at(s.m.display,id))," is an interface, not a type: use it as a bound, <T: ",
-        md_str(s.m,el_at(s.m.display,id)),">")), id=-1 }
+        md_str(s.m,el_at(s.m.display,id)),">, or write dyn ",md_str(s.m,el_at(s.m.display,id))," for a value of any type that implements it")), id=-1 }
     else el_record(s,module,at,id,args)
 fn el_arity(move s:ElState, module:i64, at:Node, name:i64, expected:i64, actual:i64) -> ElState
   = el_fail(s,module,at,concat(md_str(s.m,name)," expects ",int_text(expected)," type arguments, got ",int_text(actual)))
@@ -252,9 +252,19 @@ fn el_fn_shape(move s:ElState, borrow ctx:ElContext, id:i64) -> ElNode
     if ty.kind!=n_t_arr() then concrete else
     let leaf=el_fn_shape(concrete.state,ctx,ty.a) in el_array(leaf.state,leaf.id,ty)
 
-fn el_callback(move s:ElState, borrow ctx:ElContext, id:i64, n:Node) -> ElExpr
+fn el_callback(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, id:i64, n:Node) -> ElExpr
   = let arg=md_node(s.m,ast_list_at(s.m.ast,n.b,0)) in
-    let target=if ast_list_len(s.m.ast,n.b)==1 && arg.kind==n_var() then el_at(s.fn_index,arg.a) else -1 in
+    let source=if ast_list_len(s.m.ast,n.b)==1 && arg.kind==n_var() then el_at(s.fn_index,arg.a) else -1 in
+    let captures=source>=0 && ast_flag(md_node(s.m,source),fl_lambda()) && ast_list_len(s.m.ast,md_node(s.m,source).h)>0 in
+    if captures && ast_list_len(s.m.ast,n.c)==0 then lm_closure(s,ctx,env,n,source) else
+    ; With type arguments (written by lm_closure only): that instance of the function.
+    let types=if captures then el_type_list(s,ctx,n.c) else ElItems { state=s, ids=tx_ints() } in
+    let made=if captures then el_function(types.state,ctx,n,source,types.ids) else ElNode { state=types.state, id=source } in
+    let s=made.state in let target=made.id in if !s.m.ok then ElExpr { state=s, id=id, ty=-1 } else
+    let named=if captures then el_emit(s,arg with { a=md_node(s.m,target).a }) else ElNode { state=s, id=-1 } in
+    let listed=if captures then el_list(named.state,push(tx_ints(),named.id)) else ElNode { state=named.state, id=n.b } in
+    let cleared=if captures then el_list(listed.state,tx_ints()) else ElNode { state=listed.state, id=n.c } in
+    let s=cleared.state in let n=n with { b=listed.id, c=cleared.id } in
     let f=md_node(s.m,target) in
     if target<0 || ast_list_len(s.m.ast,f.h)>0 then el_expr_error(s,ctx.module,n,"function requires an internal nongeneric function")
     else let owner=el_context(el_at(s.m.owners,target)) in
@@ -298,7 +308,11 @@ fn el_impl(move s:ElState, id:i64) -> ElState
     let word=arr(i in 0..(if split>0 then split else 0)) u8(tx_byte(shown,i)) in
     let target=el_at(s.fn_index,md_lookup(s.m,module,word)) in let method=md_node(s.m,target) in
     if target<0 || !ast_flag(method,fl_method()) then
-      el_fail(s,module,f,concat("no interface in scope has a method ",word)) else
+      el_fail(s,module,f,concat("no interface in scope has a method ",word)) else el_impl_of(s,id,target,word)
+; Function id is the implementation of the interface method target for the
+; type of its Self parameter.
+fn el_impl_of(move s:ElState, id:i64, target:i64, borrow word:Arr u8 _) -> ElState
+  = let f=md_node(s.m,id) in let module=el_at(s.m.owners,id) in let method=md_node(s.m,target) in
     let count=ast_list_len(s.m.ast,method.b) in
     if ast_list_len(s.m.ast,f.b)!=count then
       el_fail(s,module,f,concat(word," takes ",int_text(count)," parameters in its interface")) else
@@ -352,7 +366,7 @@ fn el_bound(move s:ElState, borrow ctx:ElContext, at:Node) -> ElState
         el_fail(out,ctx.module,at,text)) yield out
 
 fn el_call(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, id:i64, n:Node) -> ElExpr
-  = if tx_equal(md_str(s.m,n.a),"function") then el_callback(s,ctx,id,n) else
+  = if tx_equal(md_str(s.m,n.a),"function") then el_callback(s,ctx,env,id,n) else
     let lowered=el_args(s,ctx,env,n.b,false) in let args=el_list_changed(lowered.state,n.b,lowered.ids) in
     let s=args.state in let target=el_at(s.fn_index,n.a) in let f=md_node(s.m,target) in
     if !s.m.ok then ElExpr { state=s, id=id, ty=-1 } else
@@ -488,9 +502,251 @@ fn el_required(borrow m:Mods) -> bool
         ((n.kind==n_call() || n.kind==n_reclit()) && ast_list_len(m.ast,n.c)>0) ||
         (n.kind==n_call() && (tx_equal(md_str(m,n.a),"function") || tx_equal(md_str(m,n.a),"adopt") || tx_equal(md_str(m,n.a),"to_text"))) ||
         n.kind==n_t_fn() || n.kind==n_t_ref() ||
-        (n.kind==n_t_rec() && ast_list_len(m.ast,n.b)>0) || n.kind==n_match() || n.kind==n_try()) yield needed
+        (n.kind==n_t_rec() && (ast_list_len(m.ast,n.b)>0 || n.c==1)) || n.kind==n_match() || n.kind==n_try()) yield needed
+; ---- interface values. `dyn Shape` is a type: a value of any type the
+; program implements Shape for. The compiler writes it as an enum with one
+; alternative per implementation, and implements Shape for it with a match in
+; every method, so a call on a `dyn Shape` picks the function at run time by
+; the value's tag and everything else (bounds, arrays, records) is what it
+; is for any enum. `Shape(x)` makes one from a value of an implementing type:
+; a call of a hidden interface method whose implementations wrap their
+; argument. All of this is written into the tree before elaboration, for the
+; interfaces the program uses this way.
+; r: what the last step made; ids and names: what the steps of a loop made;
+; pairs: each function written here and the interface method it implements;
+; dyn_of and from_of: by an interface's name, the names of its enum and of
+; its conversion.
+type Dy = { m:Mods, r:i64, ids:Arr i64 _, names:Arr i64 _, pairs:Arr i64 _, dyn_of:Arr i64 _, from_of:Arr i64 _ }
+fn dy_keep(move d:Dy) -> Dy = d with { ids=push(d.ids,d.r) }
+fn dy_node(move d:Dy, n:Node) -> Dy
+  = let id=len(d.m.ast.nodes)/11 in d with { m=d.m with { ast=d.m.ast with { nodes=ast_push_node(d.m.ast.nodes,n) } }, r=id }
+fn dy_list(move d:Dy, borrow ids:Arr i64 _) -> Dy
+  = let id=len(d.m.ast.lists) in d with { m=d.m with { ast=d.m.ast with { lists=el_list_append(d.m.ast.lists,ids) } }, r=id }
+fn dy_str(move d:Dy, borrow text:Arr u8 _) -> Dy
+  = let m=md_intern(d.m,text) in let id=md_last(m) in d with { m=m, r=id }
+; Declaration id belongs to module, with its shown and canonical names.
+fn dy_decl(move d:Dy, module:i64, id:i64, display:i64, canon:i64, function:bool) -> Dy
+  = let m=d.m in let extra=id-len(m.owners) in let padding=arr(i in 0..(if extra>0 then extra else 0)) -1 in
+    let owners=push(md_with_all(m.owners,padding),module) in let names=push(md_with_all(m.display,padding),display) in
+    let canons=push(md_with_all(m.canon,padding),canon) in
+    let m=if function then m with { fns=el_add_to_module(m.fns,module,id) } else m with { types=el_add_to_module(m.types,module,id) } in
+    d with { m=m with { owners=owners, display=names, canon=canons } }
+fn dy_is_self(borrow m:Mods, id:i64) -> bool
+  = let n=md_node(m,id) in n.kind==n_t_rec() && ast_list_len(m.ast,n.b)==0 && tx_equal(md_str(m,n.a),"Self")
+fn dy_self_in(borrow m:Mods, id:i64) -> bool
+  = let n=md_node(m,id) in
+    if id<0 then false
+    else if n.kind==n_t_rec() then tx_equal(md_str(m,n.a),"Self") || dy_self_any(m,n.b)
+    else if n.kind==n_t_arr() || n.kind==n_t_ref() then dy_self_in(m,n.a)
+    else if n.kind==n_t_fn() then dy_self_any(m,n.a) || dy_self_in(m,n.b) else false
+fn dy_self_any(borrow m:Mods, list:i64) -> bool
+  = loop (i=0, found=false) while !found && i<ast_list_len(m.ast,list) next (i+1,dy_self_in(m,ast_list_at(m.ast,list,i))) yield found
+; Why an interface cannot be a value's type, or nothing: a method that takes
+; Self more than once, or inside another type, cannot be chosen by one tag.
+fn dy_unfit(borrow m:Mods, iface:Node) -> Arr u8 _
+  = loop (i=0, why=tx_empty()) while len(why)==0 && i<ast_list_len(m.ast,iface.h)
+      next (i+1,let id=ast_list_at(m.ast,iface.h,i) in let f=md_node(m,id) in let slot=el_self_slot(m,f) in
+        let more=loop (j=0, found=false) while !found && j<ast_list_len(m.ast,f.b)
+          next (j+1,j!=slot && dy_self_in(m,md_node(m,ast_list_at(m.ast,f.b,j)).b)) yield found in
+        if more then concat(el_shown(m,id)," takes Self in more than one place")
+        else if !dy_is_self(m,f.c) && dy_self_in(m,f.c) then concat(el_shown(m,id)," returns Self inside another type") else tx_empty()) yield why
+; The Self types of the implementations of `method`, as their blocks wrote them.
+fn dy_types(borrow m:Mods, borrow fns:Arr i64 _, method:i64) -> Arr i64 _
+  = let wanted=md_node(m,method) in let slot=el_self_slot(m,wanted) in
+    loop (i=0, out=tx_ints()) while i<len(fns)
+      next (i+1,let id=el_at(fns,i) in let n=md_node(m,id) in
+        if !ast_flag(n,fl_impl()) then out else
+        let shown=el_shown(m,id) in let split=loop (j=0) while j<len(shown) && tx_byte(shown,j)!=36 next (j+1) yield j in
+        let word=arr(j in 0..(if split>0 then split else 0)) u8(tx_byte(shown,j)) in
+        if md_lookup(m,el_at(m.owners,id),word)!=wanted.a then out else push(out,md_node(m,ast_list_at(m.ast,n.b,slot)).b)) yield out
+fn dy_var(move d:Dy, name:i64, at:Node) -> Dy = dy_node(d,el_kind(n_var(),at) with { a=name })
+fn dy_call(move d:Dy, name:i64, borrow args:Arr i64 _, none:i64, at:Node) -> Dy
+  = let d=dy_list(d,args) in let list=d.r in dy_node(d,el_kind(n_call(),at) with { a=name, b=list, c=none })
+; A name for the value an arm binds that no parameter has.
+fn dy_binder(borrow m:Mods, f:Node, slot:i64) -> Arr u8 _
+  = let base=concat(md_str(m,md_node(m,ast_list_at(m.ast,f.b,slot)).a),"_dyn") in
+    loop (name=base, clash=true) while clash
+      next (if clash && loop (j=0, found=false) while !found && j<ast_list_len(m.ast,f.b)
+          next (j+1,tx_equal(md_str(m,md_node(m,ast_list_at(m.ast,f.b,j)).a),name)) yield found then concat(name,"_") else pt_copy(name),
+        loop (j=0, found=false) while !found && j<ast_list_len(m.ast,f.b)
+          next (j+1,tx_equal(md_str(m,md_node(m,ast_list_at(m.ast,f.b,j)).a),name)) yield found) yield name
+; One arm: the method called on the alternative's value, wrapped again when it returns Self.
+fn dy_arm(move d:Dy, f:Node, slot:i64, binder:i64, variant:i64, wraps:bool, none:i64, at:Node) -> Dy
+  = let outer=d.ids in let count=ast_list_len(d.m.ast,f.b) in
+    let d=loop (j=0, d=d with { ids=tx_ints() }) while j<count
+      next (j+1,dy_keep(dy_var(d,if j==slot then binder else md_node(d.m,ast_list_at(d.m.ast,f.b,j)).a,at))) yield d in
+    let d=dy_call(d,f.a,d.ids,none,at) in
+    let d=if wraps then dy_call(d,variant,push(tx_ints(),d.r),none,at) else d in let value=d.r in
+    let d=dy_list(d,push(tx_ints(),binder)) in
+    dy_node(d,el_kind(n_arm(),at) with { a=variant, b=d.r, c=value }) with { ids=outer }
+; The method `method` for the enum: a match that calls it on each alternative's value.
+fn dy_method(move d:Dy, module:i64, method:i64, ty:i64, none:i64, borrow variants:Arr i64 _, at:Node) -> Dy
+  = let f=md_node(d.m,method) in let slot=el_self_slot(d.m,f) in let count=ast_list_len(d.m.ast,f.b) in
+    let wraps=dy_is_self(d.m,f.c) in
+    let d=dy_str(d,dy_binder(d.m,f,slot)) in let binder=d.r in
+    let d=loop (j=0, d=d with { ids=tx_ints() }) while j<count
+      next (j+1,let p=md_node(d.m,ast_list_at(d.m.ast,f.b,j)) in dy_keep(dy_node(d,if j==slot then p with { b=ty } else p))) yield d in
+    let d=dy_list(d,d.ids) in let params=d.r in
+    let d=loop (i=0, d=d with { ids=tx_ints() }) while i<len(variants)
+      next (i+1,dy_keep(dy_arm(d,f,slot,binder,el_at(variants,i),wraps,none,at))) yield d in
+    let d=dy_list(d,d.ids) in let arms=d.r in
+    let d=dy_var(d,md_node(d.m,ast_list_at(d.m.ast,f.b,slot)).a,at) in
+    let d=dy_node(d,el_kind(n_match(),at) with { a=d.r, b=arms }) in let body=d.r in
+    let d=dy_str(d,concat(md_str(d.m,f.a),".dyn")) in let name=d.r in
+    let d=dy_node(d,el_kind(n_fn(),at) with { a=name, b=params, c=if wraps then ty else f.c, d=body, e=f.e,
+      f=bit_and(f.f,fl_effect()+fl_cold()+fl_inline()), g=f.g, h=none }) in let id=d.r in
+    let d=dy_decl(d,module,id,el_at(d.m.display,method),name,true) in d with { pairs=push(push(d.pairs,id),method) }
+; One alternative of the enum, holding type; its name goes into `names`.
+fn dy_variant(move d:Dy, borrow canon:Arr u8 _, i:i64, held:i64, at:Node) -> Dy
+  = let d=dy_str(d,concat(canon,".dyn.",int_text(i))) in let name=d.r in
+    let d=dy_list(d,push(tx_ints(),held)) in
+    let d=dy_node(d,el_kind(n_variant(),at) with { a=name, b=d.r }) in d with { ids=push(d.ids,d.r), names=push(d.names,name) }
+; Everything for one interface; its two names go into dyn_of and from_of.
+fn dy_interface(move d:Dy, decl:i64, borrow fns:Arr i64 _) -> Dy
+  = let iface=md_node(d.m,decl) in let module=el_at(d.m.owners,decl) in let shown=el_shown(d.m,decl) in
+    let why=dy_unfit(d.m,iface) in
+    if len(why)>0 then d with { m=md_fail(d.m,concat(shown," cannot be the type of a value: ",why),md_path(d.m,module),iface.line,iface.col) } else
+    let first=ast_list_at(d.m.ast,iface.h,0) in let types=dy_types(d.m,fns,first) in
+    if len(types)==0 then d with { m=md_fail(d.m,concat("dyn ",shown,": no type implements ",shown," in this program"),md_path(d.m,module),iface.line,iface.col) } else
+    let canon=pt_copy(md_str(d.m,iface.a)) in
+    let d=dy_list(d,tx_ints()) in let none=d.r in
+    let d=dy_str(d,concat(canon,".dyn")) in let name=d.r in let d=dy_str(d,concat("dyn ",shown)) in let display=d.r in
+    let d=dy_node(d,el_kind(n_t_rec(),iface) with { a=name, b=none }) in let ty=d.r in
+    ; The alternatives, one per implementing type.
+    let d=loop (i=0, d=d with { ids=tx_ints(), names=tx_ints() }) while i<len(types) next (i+1,dy_variant(d,canon,i,el_at(types,i),iface)) yield d in
+    let variants=d.names in
+    let d=dy_list(d,d.ids) in
+    let d=dy_node(d,el_kind(n_type(),iface) with { a=name, b=none, c=none, d=d.r, f=fl_sealed()+fl_type_visible() }) in
+    let d=dy_decl(d,module,d.r,display,name,false) in
+    ; The conversion: a method of the interface that only this pass implements.
+    let method=md_node(d.m,first) in let template=md_node(d.m,ast_list_at(d.m.ast,method.b,el_self_slot(d.m,method))) in
+    let own=ast_list_at(d.m.ast,method.h,0) in
+    let d=dy_str(d,"value") in let value=d.r in
+    let d=dy_node(d,el_kind(n_t_rec(),iface) with { a=own, b=none }) in
+    let d=dy_node(d,template with { a=value, b=d.r, f=0 }) in let d=dy_list(d,push(tx_ints(),d.r)) in let params=d.r in
+    let d=dy_str(d,concat(canon,".dyn.from")) in let from=d.r in
+    let d=dy_node(d,el_kind(n_fn(),iface) with { a=from, b=params, c=ty, d=method.d, e=none, f=fl_method(), g=-1, h=method.h }) in let target=d.r in
+    let d=dy_decl(d,module,target,display,from,true) in
+    ; Its implementations: each type into its alternative, and the enum as itself.
+    let d=loop (i=0, d=d) while i<=len(types)
+      next (i+1,
+        let same=i==len(types) in
+        let d=dy_node(d,template with { a=value, b=if same then ty else el_at(types,i), f=0 }) in let d=dy_list(d,push(tx_ints(),d.r)) in let list=d.r in
+        let d=dy_var(d,value,iface) in
+        let d=if same then d else dy_call(d,el_at(variants,i),push(tx_ints(),d.r),none,iface) in let body=d.r in
+        let d=dy_str(d,concat(canon,".dyn.from.",int_text(i))) in let label=d.r in
+        let d=dy_node(d,el_kind(n_fn(),iface) with { a=label, b=list, c=ty, d=body, e=none, f=0, g=-1, h=none }) in let id=d.r in
+        let d=dy_decl(d,module,id,display,label,true) in d with { pairs=push(push(d.pairs,id),target) }) yield d in
+    let d=loop (i=0, d=d) while d.m.ok && i<ast_list_len(d.m.ast,iface.h)
+      next (i+1,dy_method(d,module,ast_list_at(d.m.ast,iface.h,i),ty,none,variants,iface)) yield d in
+    d with { dyn_of=set_at(d.dyn_of,iface.a,name), from_of=set_at(d.from_of,iface.a,from) }
+; The module a node of the source is in: that of the first declaration after it.
+fn dy_module(borrow m:Mods, borrow decls:Arr i64 _, id:i64) -> i64
+  = loop (i=0, best=-1) while i<len(decls)
+      next (i+1,let decl=el_at(decls,i) in if decl>=id && (best<0 || decl<best) then decl else best) yield el_at(m.owners,best)
+; ---- functions that use outer values. `fn(x:i64) -> i64 = x+n`, where n is
+; a name of the function around it, is a closure of std:callback: the names
+; it uses (found by md_rw_fn) become the fields of a record written here, the
+; function takes that record first and starts by naming its fields, and where
+; it was written (el_callback) stands `closure(function(it), record)`. The
+; record and the function are generic over the types of the names, which are
+; known only where the function is used.
+fn lm_names(borrow m:Mods, decl:i64) -> Arr i64 _
+  = let own=md_node(m,decl).a in
+    loop (i=0, out=tx_ints()) while i+1<len(m.captured)
+      next (i+2,let name=el_at(m.captured,i+1) in
+        if el_at(m.captured,i)!=own || el_local(m,out,name)>=0 then out else push(out,name)) yield out
+fn lm_one(move d:Dy, decl:i64) -> Dy
+  = let f=md_node(d.m,decl) in let module=el_at(d.m.owners,decl) in let names=lm_names(d.m,decl) in
+    let count=ast_list_len(d.m.ast,f.b) in
+    if len(names)==0 then d else
+    if ast_flag(f,fl_effect()) then
+      d with { m=md_fail(d.m,concat("an effect function written in place cannot use ",md_str(d.m,el_at(names,0))," of the function around it: pass it as an argument"),md_path(d.m,module),f.line,f.col) } else
+    if count<1 || count>2 then
+      d with { m=md_fail(d.m,concat("a function that uses ",md_str(d.m,el_at(names,0))," of the function around it takes one or two parameters"),md_path(d.m,module),f.line,f.col) } else
+    let canon=pt_copy(md_str(d.m,f.a)) in
+    let d=dy_list(d,tx_ints()) in let none=d.r in
+    ; The record: a field and a type parameter per name.
+    let d=loop (i=0, d=d with { ids=tx_ints(), names=tx_ints() }) while i<len(names)
+      next (i+1,
+        let d=dy_str(d,concat("capture.",int_text(i))) in let parameter=d.r in
+        let d=dy_node(d,el_kind(n_t_rec(),f) with { a=parameter, b=none }) in
+        let d=dy_node(d,el_kind(n_tfield(),f) with { a=el_at(names,i), b=d.r }) in
+        d with { ids=push(d.ids,d.r), names=push(d.names,parameter) }) yield d in
+    let parameters=d.names in let d=dy_list(d,d.ids) in let fields=d.r in
+    let d=dy_list(d,parameters) in let generic=d.r in
+    let d=dy_str(d,concat(canon,".env")) in let record=d.r in
+    let d=dy_node(d,el_kind(n_type(),f) with { a=record, b=fields, c=generic, f=0 }) in
+    let d=dy_decl(d,module,d.r,record,record,false) in
+    ; The function: the record first, and its fields named before the body.
+    let d=loop (i=0, d=d with { ids=tx_ints() }) while i<len(parameters)
+      next (i+1,dy_keep(dy_node(d,el_kind(n_t_rec(),f) with { a=el_at(parameters,i), b=none }))) yield d in
+    let d=dy_list(d,d.ids) in let d=dy_node(d,el_kind(n_t_rec(),f) with { a=record, b=d.r }) in let ty=d.r in
+    let used=md_with_all(names,arr(j in 0..(if count>0 then count else 0)) md_node(d.m,ast_list_at(d.m.ast,f.b,j)).a) in
+    let taken=loop (name="captured") while md_in(d.m,used,name) next (concat(name,"_")) yield name in
+    let d=dy_str(d,taken) in let holder=d.r in
+    let d=dy_node(d,el_kind(n_param(),f) with { a=holder, b=ty, c=none, f=0 }) in
+    let d=dy_list(d,md_with_all(push(tx_ints(),d.r),md_ids(d.m,f.b))) in let params=d.r in
+    let d=loop (i=len(names)-1, d=d with { r=f.d }) while i>=0
+      next (i-1,let body=d.r in let d=dy_var(d,holder,f) in let d=dy_node(d,el_kind(n_field(),f) with { a=d.r, b=el_at(names,i) }) in
+        dy_node(d,el_kind(n_let(),f) with { a=el_at(names,i), b=d.r, c=body })) yield d in
+    d with { m=md_set(md_set(md_set(d.m,decl,2,params),decl,4,d.r),decl,8,generic) }
+fn lm_program(move m:Mods) -> Mods
+  = let fns=el_all(m.fns) in
+    let d=loop (i=0, d=Dy { m=m, r=-1, ids=tx_ints(), names=tx_ints(), pairs=tx_ints(), dyn_of=tx_ints(), from_of=tx_ints() }) while d.m.ok && i<len(fns)
+      next (i+1,let id=el_at(fns,i) in if ast_flag(md_node(d.m,id),fl_lambda()) then lm_one(d,id) else d) yield d in d.m
+; `function(it)` where a function that uses outer values was written: the
+; closure, with the types the names have here.
+fn lm_closure(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, n:Node, target:i64) -> ElExpr
+  = let f=md_node(s.m,target) in let holder=md_node(s.m,md_node(s.m,ast_list_at(s.m.ast,f.b,0)).b) in
+    let fields=md_node(s.m,el_at(s.type_index,holder.a)).b in let count=ast_list_len(s.m.ast,fields) in
+    let maker=md_lookup(s.m,ctx.module,if ast_list_len(s.m.ast,f.b)==2 then "closure" else "closure2") in
+    if maker<0 then el_expr_error(s,ctx.module,n,"a function that uses values of the function around it needs import \"std:callback\"") else
+    let missing=loop (i=0, found=-1) while found<0 && i<count
+      next (i+1,let name=md_node(s.m,ast_list_at(s.m.ast,fields,i)).a in let at=el_local(s.m,env.names,name) in if at<0 || el_at(env.types,at)<0 then name else -1) yield found in
+    if missing>=0 then el_expr_error(s,ctx.module,n,concat("unknown or private value ",md_str(s.m,missing))) else
+    let types=arr(i in 0..(if count>0 then count else 0)) el_at(env.types,el_local(s.m,env.names,md_node(s.m,ast_list_at(s.m.ast,fields,i)).a)) in
+    let given=el_list(s,types) in let none=el_list(given.state,tx_ints()) in
+    let taken=el_emit(none.state,n with { c=given.id }) in
+    let inits=loop (i=0, out=ElItems { state=taken.state, ids=tx_ints() }) while i<count
+      next (i+1,let name=md_node(out.state.m,ast_list_at(out.state.m.ast,fields,i)).a in
+        let value=el_emit(out.state,el_kind(n_var(),n) with { a=name }) in
+        let init=el_emit(value.state,el_kind(n_finit(),n) with { a=name, b=value.id }) in
+        ElItems { state=init.state, ids=push(out.ids,init.id) }) yield out in
+    let list=el_list(inits.state,inits.ids) in
+    let record=el_emit(list.state,el_kind(n_reclit(),n) with { a=holder.a, b=list.id, c=given.id }) in
+    let args=el_list(record.state,push(push(tx_ints(),taken.id),record.id)) in
+    let whole=el_emit(args.state,el_kind(n_call(),n) with { a=maker, b=args.id, c=none.id }) in
+    el_expr(whole.state,ctx,env,whole.id)
+
+fn dy_program(move m:Mods) -> Dy
+  = let count=len(m.ast.nodes)/11 in let names=len(m.ast.strs) in
+    let types=el_all(m.types) in let fns=el_all(m.fns) in
+    let interfaces=loop (i=0, index=arr(j in 0..names) -1) while i<len(types)
+      next (i+1,let id=el_at(types,i) in let n=md_node(m,id) in if ast_flag(n,fl_interface()) then set_at(index,n.a,id) else index) yield index in
+    ; The interfaces written as `dyn Name` or called as `Name(value)`.
+    let asked=loop (i=0, m=m, asked=tx_ints()) while m.ok && i<count
+      next (i+1,
+        let n=md_node(m,i) in
+        if n.kind==n_t_rec() && n.c==1 && el_at(interfaces,n.a)<0 then
+          md_fail(m,concat("dyn ",if md_find_decl(m,types,n.a)>=0 then el_shown(m,md_find_decl(m,types,n.a)) else md_str(m,n.a),": not an interface"),
+            md_path(m,dy_module(m,md_with_all(types,fns),i)),n.line,n.col) else m,
+        let n=md_node(m,i) in let decl=el_at(interfaces,n.a) in
+        if ((n.kind==n_t_rec() && n.c==1) || n.kind==n_call()) && decl>=0 && !el_has(asked,decl) then push(asked,decl) else asked)
+      yield Dy { m=m, r=-1, ids=tx_ints(), names=tx_ints(), pairs=asked, dyn_of=arr(j in 0..names) -1, from_of=arr(j in 0..names) -1 } in
+    if !asked.m.ok || len(asked.pairs)==0 then asked with { pairs=tx_ints() } else
+    let wanted=asked.pairs in
+    let d=loop (i=0, d=asked with { pairs=tx_ints() }) while d.m.ok && i<len(wanted) next (i+1,dy_interface(d,el_at(wanted,i),fns)) yield d in
+    if !d.m.ok then d else
+    let m=loop (i=0, m=d.m) while i<count
+      next (i+1,let n=md_node(m,i) in
+        if n.kind==n_t_rec() && n.c==1 then md_set(md_set(m,i,1,el_at(d.dyn_of,n.a)),i,3,-1)
+        else if n.kind==n_call() && el_at(d.from_of,n.a)>=0 then md_set(m,i,1,el_at(d.from_of,n.a)) else m) yield m in
+    d with { m=m }
+
 fn el_program(move m:Mods) -> Mods
   = if !m.ok || !el_required(m) then m else
+    let values=dy_program(lm_program(m)) in let written=values.pairs in let m=values.m in if !m.ok then m else
     let types=el_all(m.types) in let fns=el_all(m.fns) in
     let type_index=el_index(m,types) in let fn_index=el_index(m,fns) in let variant_index=el_variant_index(m,types) in
     let empty=arr(i in 0..len(m.paths)) tx_ints() in
@@ -511,6 +767,8 @@ fn el_program(move m:Mods) -> Mods
         if ast_list_len(s.m.ast,n.c)>0 || ast_flag(n,fl_interface()) then s else el_record(s,el_at(s.m.owners,id),n,id,tx_ints()).state) yield s in
     let s=loop (i=0, s=s) while s.m.ok && i<len(fns)
       next (i+1,let id=el_at(fns,i) in if ast_flag(md_node(s.m,id),fl_impl()) then el_impl(s,id) else s) yield s in
+    let s=loop (i=0, s=s) while s.m.ok && i+1<len(written)
+      next (i+2,el_impl_of(s,el_at(written,i),el_at(written,i+1),el_shown(s.m,el_at(written,i+1)))) yield s in
     loop (i=0, s=s) while s.m.ok && i<len(fns)
       next (i+1,let id=el_at(fns,i) in let n=md_node(s.m,id) in let ctx=el_context(el_at(s.m.owners,id)) in
         if ast_list_len(s.m.ast,n.h)>0 then

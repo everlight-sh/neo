@@ -1,5 +1,6 @@
 import "std:https_client"
 import "std:deflate"
+import "std:base64"
 
 ; A whole request by URL: http and https, IPv4 and IPv6, redirects followed and
 ; compressed bodies decoded. std:https_client stays the lower layer (one origin,
@@ -88,8 +89,65 @@ fn http_url_resolve(base:HttpUrl,reference:Arr u8 n) -> HttpUrl
 ; limit: the largest body accepted, on the wire and after decoding.
 ; redirects: how many to follow (0 returns the redirect response itself).
 ; decode: ask for gzip or deflate and return the decoded body.
-type HttpFetchOptions = { timeout:i64,limit:i64,redirects:i64,decode:bool }
-fn http_fetch_options() -> HttpFetchOptions = HttpFetchOptions { timeout=30000,limit=16777216,redirects=10,decode=true }
+; proxy, secure_proxy: the HTTP proxy for http and for https URLs, as
+; "http://host:port" or "http://user:password@host:port" (the scheme may be left
+; out); "" connects directly. The proxy itself is reached without TLS; an https
+; URL goes through a CONNECT tunnel and is encrypted end to end.
+; no_proxy: hosts that are reached directly whatever the proxies: a
+; comma-separated list of names (a name covers its subdomains), addresses and
+; "*" for every host; an entry may end in ":port".
+type HttpFetchOptions = { timeout:i64,limit:i64,redirects:i64,decode:bool,proxy:Arr u8 _,secure_proxy:Arr u8 _,no_proxy:Arr u8 _ }
+fn http_fetch_options() -> HttpFetchOptions = HttpFetchOptions { timeout=30000,limit=16777216,redirects=10,decode=true,proxy="",secure_proxy="",no_proxy="" }
+private effect(env) fn http_fetch_variable(borrow upper:Arr u8 n,borrow lower:Arr u8 m) -> Arr u8 _
+  = let first=env_get(lower) in if first.present && len(str_trim(first.value))>0 then str_trim(first.value) else
+    let second=env_get(upper) in if second.present then str_trim(second.value) else ""
+; The options with the proxies the environment names, as curl reads them:
+; http_proxy, https_proxy, all_proxy and no_proxy, each also in upper case (the
+; lower-case name wins).
+effect(env) fn http_fetch_proxy_environment(move options:HttpFetchOptions) -> HttpFetchOptions
+  = let all=http_fetch_variable("ALL_PROXY","all_proxy") in
+    let plain=http_fetch_variable("HTTP_PROXY","http_proxy") in let secure=http_fetch_variable("HTTPS_PROXY","https_proxy") in
+    options with { proxy=if len(plain)>0 then plain else all,secure_proxy=if len(secure)>0 then secure else all,no_proxy=http_fetch_variable("NO_PROXY","no_proxy") }
+private type HttpProxy = { ok:bool,host:Arr u8 _,port:i64,authorization:Arr u8 _ }
+private fn http_fetch_hex(c:i64) -> i64 = if c>=48 && c<=57 then c-48 else if c>=65 && c<=70 then c-55 else if c>=97 && c<=102 then c-87 else -1
+private fn http_fetch_unescape(borrow text:Arr u8 n) -> Arr u8 _
+  = loop(i=0,out="") while i<n next(
+      if str_byte(text,i)==37 && http_fetch_hex(str_byte(text,i+1))>=0 && http_fetch_hex(str_byte(text,i+2))>=0 then i+3 else i+1,
+      if str_byte(text,i)==37 && http_fetch_hex(str_byte(text,i+1))>=0 && http_fetch_hex(str_byte(text,i+2))>=0 then
+        concat(out,arr(j in 0..1) u8(http_fetch_hex(str_byte(text,i+1))*16+http_fetch_hex(str_byte(text,i+2)))) else concat(out,str_slice(text,i,i+1))) yield out
+; A proxy URL's host, port (80 when absent) and, from "user:password@", the
+; Basic credentials.
+private fn http_fetch_proxy(text:Arr u8 n) -> HttpProxy
+  = let source=str_trim(text) in if len(source)==0 then HttpProxy { ok=true,host="",port=0,authorization="" } else
+    let full=if str_find(source,"://").present then source else concat("http://",source) in
+    let url=http_url_parse(full) in if !url.ok || url.secure then HttpProxy { ok=false,host="",port=0,authorization="" } else
+    let rest=str_slice(full,7,len(full)) in let slash=http_url_find(rest,0,47) in let authority=str_slice(rest,0,slash) in
+    let at=loop(i=len(authority)-1,found= -1) while found<0 && i>=0 next(i-1,if str_byte(authority,i)==64 then i else -1) yield found in
+    HttpProxy { ok=true,host=url.host,port=url.port,
+      authorization=if at<=0 then "" else concat("Basic ",base64_encode(http_fetch_unescape(str_slice(authority,0,at)))) }
+; Whether one no_proxy entry covers host and port.
+private fn http_fetch_exempt_entry(borrow entry:Arr u8 e,borrow host:Arr u8 h,port:i64) -> bool
+  = if e==0 then false else if str_equal(entry,"*") then true else
+    let bracket=str_byte(entry,0)==91 in let close=if bracket then http_url_find(entry,0,93) else -1 in
+    let colons=loop(i=0,count=0) while i<e next(i+1,if str_byte(entry,i)==58 then count+1 else count) yield count in
+    let colon=if bracket then (if str_byte(entry,close+1)==58 then close+1 else e) else if colons==1 then http_url_find(entry,0,58) else e in
+    let wanted=if colon<e then int_parse(str_slice(entry,colon+1,e)) else int_ok(port) in
+    let name=http_lower(if bracket then str_slice(entry,1,close) else str_slice(entry,0,colon)) in
+    let bare=if str_byte(name,0)==46 then str_slice(name,1,len(name)) else name in
+    wanted.ok && wanted.value==port && len(bare)>0 &&
+      (str_equal(host,bare) || h>len(bare) && str_byte(host,h-len(bare)-1)==46 && str_equal(str_slice(host,h-len(bare),h),bare) && len(net_address(host))==0)
+private fn http_fetch_exempt(borrow list:Arr u8 n,borrow host:Arr u8 h,port:i64) -> bool
+  = loop(at=0,found=false) while !found && at<=n next(
+      http_url_find(list,at,44)+1,
+      http_fetch_exempt_entry(str_trim(str_slice(list,at,http_url_find(list,at,44))),host,port)) yield found
+private type HttpFetchClient = { client:HttpClient,ok:bool }
+; The client for a URL: direct, or through the proxy the options give for it.
+private fn http_fetch_client(url:HttpUrl,roots:Arr Certificate r,borrow options:HttpFetchOptions) -> HttpFetchClient
+  = let client=if url.secure then https_client(url.host,url.port,roots) else http_client(url.host,url.port) in
+    let wanted=if url.secure then options.secure_proxy else options.proxy in
+    if len(str_trim(wanted))==0 || http_fetch_exempt(options.no_proxy,url.host,url.port) then HttpFetchClient { client=client,ok=true } else
+    let proxy=http_fetch_proxy(wanted) in
+    if !proxy.ok then HttpFetchClient { client=client,ok=false } else HttpFetchClient { client=http_client_proxy(client,proxy.host,proxy.port,proxy.authorization),ok=true }
 ; url: the URL that answered, after redirects. headers: that response's
 ; fields, names in lower case. wire: the body's size as it was received.
 ; error.code 40: more redirects than allowed.
@@ -134,8 +192,11 @@ private effect(fs,net,time,process) fn http_fetch_step(arena:Arena,move state:Ht
     let to_get=!str_equal(state.method,"HEAD") && (status==303 || (status==301 || status==302) && str_equal(state.method,"POST")) in
     let same=http_fetch_same_origin(state.url,target) in
     let roots=if target.secure && len(state.roots)==0 then tls_system_roots() else state.roots in
-    let client=if same then sent.client else
-      let closed=http_client_close(sent.client) in if target.secure then https_client(target.host,target.port,roots) else http_client(target.host,target.port) in
+    let onward=if same then HttpFetchClient { client=sent.client,ok=true } else
+      let closed=http_client_close(sent.client) in http_fetch_client(target,roots,options) in
+    if !onward.ok then HttpFetchState { client=onward.client,url=state.url,method=state.method,body=state.body,headers=state.headers,roots=state.roots,done=true,
+      result=http_fetch_failure(22,"invalid proxy URL: only http:// proxies are supported",here,hops) } else
+    let client=onward.client in
     HttpFetchState { client=client,url=target,method=if to_get then "GET" else state.method,body=if to_get then "" else state.body,
       headers=http_fetch_carry(state.headers,!same,to_get),roots=roots,done=false,result=state.result with { redirects=hops+1 } }
 ; One request to a URL, following redirects. method is GET, HEAD, POST, PUT,
@@ -148,8 +209,9 @@ effect(fs,net,time,process) fn http_fetch(arena:Arena,method:Arr u8 m,url:Arr u8
     let timer=deadline_after(options.timeout) in if !timer.ok then http_fetch_failure(timer.error.code,timer.error.message,url,0) else
     let trusted=if parsed.secure && r==0 then tls_system_roots() else roots in
     let asked=if options.decode && !http_fetch_has(headers,"accept-encoding") then push(headers,HttpHeader { name="Accept-Encoding",value="gzip, deflate" }) else headers in
-    let client=if parsed.secure then https_client(parsed.host,parsed.port,trusted) else http_client(parsed.host,parsed.port) in
-    let done=loop(state=HttpFetchState { client=client,url=parsed,method=method,body=body,headers=asked,roots=trusted,result=http_fetch_failure(0,"",url,0),done=false }) while !state.done
+    let first=http_fetch_client(parsed,trusted,options) in
+    if !first.ok then http_fetch_failure(22,"invalid proxy URL: only http:// proxies are supported",url,0) else
+    let done=loop(state=HttpFetchState { client=first.client,url=parsed,method=method,body=body,headers=asked,roots=trusted,result=http_fetch_failure(0,"",url,0),done=false }) while !state.done
       next(http_fetch_step(arena,state,options,timer.value)) yield state in
     let closed=http_client_close(done.client) in done.result
 ; GET with the default options and the system trust store.
