@@ -39,8 +39,9 @@ effect fn gone(pid:i64) -> bool
 effect fn main() -> unit
   = let environment=env_list() in
     ; PATH lookup.
-    let shell=process_find("sh") in let runnable=shell.ok && fs_executable(shell.value) in check shell.ok && str_starts(shell.value,"/") && runnable in
-    let direct=process_find("/bin/sh") in check direct.ok && str_equal(direct.value,"/bin/sh") in
+    ; mkdir is one of the few tools on the PATH the release check runs with.
+    let tool=process_find("mkdir") in let runnable=tool.ok && fs_executable(tool.value) in check tool.ok && str_starts(tool.value,"/") && runnable in
+    let shell=process_find("/bin/sh") in check shell.ok && str_equal(shell.value,"/bin/sh") in
     let missing=process_find("neo-no-such-program-4f1c") in check !missing.ok && missing.error.code==2 in
     let folder=process_find("/usr") in check !folder.ok && folder.error.code==2 in
     let empty=process_find("") in check !empty.ok && empty.error.code==22 in

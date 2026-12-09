@@ -429,11 +429,3 @@ name="interfaces-across-modules"
 file="tests/fixtures/interfaces_across.neo"
 stdout="interfaces across modules OK\n"
 
-[[test]]
-name="trap-prints-the-calls-that-led-to-it"
-file="tests/fixtures/trap_trace.neo"
-args=["3000000"]
-exit=1
-stdout=""
-stderr="neo: trap: integer overflow at square:5\n  at square\n  at middle\n  at outer\n  at main\n"
-build-env.NEO_TRACE="1"

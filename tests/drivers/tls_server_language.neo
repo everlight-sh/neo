@@ -116,8 +116,9 @@ effect fn main() -> unit
     let refused=dv_expect(nw_contains(p256.output,"handshake failure") && nw_contains(p256.notes,"rejected alert=40 code=71: the client does not support X25519\n"),ts_show("s_client, P-256 only",p256)) in
     let suite=ts_openssl(t,concat(leaf,"|echo|-"),"-ciphersuites|TLS_AES_256_GCM_SHA384","") in
     let unsuited=dv_expect(nw_contains(suite.output,"handshake failure") && nw_contains(suite.notes,"rejected alert=40 code=71: no common cipher suite"),ts_show("s_client, AES-256 only",suite)) in
+    ; OpenSSL 3.0 has no name for alert 120 and prints its number.
     let protocol=ts_openssl(t,concat(leaf,"|echo|h2"),"-alpn|spdy/3","") in
-    let unnamed=dv_expect(nw_contains(protocol.output,"no application protocol") && nw_contains(protocol.notes,"rejected alert=120 code=71: no common ALPN protocol\n"),ts_show("s_client, ALPN mismatch",protocol)) in
+    let unnamed=dv_expect((nw_contains(protocol.output,"no application protocol") || nw_contains(protocol.output,"alert number 120")) && nw_contains(protocol.notes,"rejected alert=120 code=71: no common ALPN protocol\n"),ts_show("s_client, ALPN mismatch",protocol)) in
     let shown=print_out("PASS openssl s_client: AES-128-GCM and ChaCha20-Poly1305, ALPN by server preference, SNI, HelloRetryRequest, KeyUpdate both ways, intermediate chain; P-256 only, AES-256 only and ALPN mismatch refused\n") in
 
     ; curl, HTTP/1.1 over each suite (it offers h2 first; the server speaks only http/1.1).

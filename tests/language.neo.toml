@@ -1700,3 +1700,14 @@ file = "fixtures/test_interfaces/not_interface.neo"
 reject = true
 exit = 1
 diagnostic = "Circle is not an interface"
+
+# The trace reads the program's own ELF symbols, so this runs with the Linux
+# suite and not with the unit cases, which also run on macOS.
+[[test]]
+name = "trap-prints-the-calls-that-led-to-it"
+file = "fixtures/trap_trace.neo"
+args = ["3000000"]
+exit = 1
+stdout = ""
+stderr = "neo: trap: integer overflow at square:5\n  at square\n  at middle\n  at outer\n  at main\n"
+build-env.NEO_TRACE = "1"
