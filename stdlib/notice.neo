@@ -8,15 +8,19 @@
 ;   ; a handler:                               let state=notice_read(request_context.state) in
 ;
 ; A reader always gets a whole value, the latest one published before the read
-; ended, and waits for the publisher only while a value is being copied in: a
-; version number is odd while a value is being written, and a read is taken
-; again when the number changed under it. notice_version counts the values
-; published, so a reader can tell whether anything is new without copying.
-; One process publishes (the first that does; another gets error 16). Before
-; the first publish a read gives "".
+; ended. A publish and a read each hold the notice's lock for the length of one
+; copy, so a reader waits only while another copy is being made; the lock is
+; taken back from a process that died holding it. notice_version counts the
+; values published, so a reader can tell whether anything is new without
+; copying. One process publishes (the first that does; another gets error 16).
+; Before the first publish a read gives "". If the publisher died in the
+; middle of a publish, reads give error 5.
 ;
 ; The mapping: its size at 0, the version at 8, the length at 16, the
-; publisher's process at 24, the limit at 32, the bytes from 64.
+; publisher's process at 24, the limit at 32, the lock (0 or its holder's
+; process) at 40, 1 at 48 while a value is being written, the bytes from 64.
+; The lock, not a version check around an unlocked copy, because plain copies
+; are not ordered against the version word on every processor.
 import "std:errors"
 import "std:strings"
 resource type Notice = { token:i64 } drop notice_release
@@ -30,6 +34,15 @@ effect(process) fn new_notice(limit:i64) -> Notice
 private effect(process) fn notice_release(notice:Notice) -> unit = if rt_handle_fd(notice.token,6)<0 then noop() else rt_handle_drop(notice.token,6)
 effect(process) fn notice_status(notice:Notice) -> IntResult
   = if rt_handle_fd(notice.token,6)<0 then int_error(9,"invalid notice owner",0) else int_ok(0)
+; Takes the lock for process pid: waits a millisecond at a time while another
+; holds it, and every 64 waits takes it over if that holder is gone.
+private effect(process) fn notice_lock(p:ptr,pid:i64) -> i64
+  = loop(tries=0,holder=atomic_compare_exchange_i64(p,40,0,pid)) while holder!=0
+      next(tries+1,
+        let gone=tries%64==63 && rt_kill(holder,0)<0 in
+        if gone && atomic_compare_exchange_i64(p,40,holder,pid)==holder then 0 else
+        let waited=if gone then 0 else rt_word_wait(ptr_add(p,40),holder,1) in atomic_compare_exchange_i64(p,40,0,pid)) yield tries
+private effect(process) fn notice_unlock(p:ptr) -> i64 = let freed=atomic_store_i64(p,40,0) in rt_word_wake(ptr_add(p,40))
 ; Replaces the value. Gives the new version.
 effect(process) fn notice_publish(notice:Notice,value:Arr u8 n) -> IntResult
   = let address=rt_handle_fd(notice.token,6) in if address<0 then int_error(9,"invalid notice owner",0) else
@@ -37,9 +50,10 @@ effect(process) fn notice_publish(notice:Notice,value:Arr u8 n) -> IntResult
     if n>limit then int_error(90,concat("notice value exceeds ",int_text(limit)," bytes"),0) else
     let pid=rt_getpid() in let publisher=atomic_compare_exchange_i64(p,24,0,pid) in
     if publisher!=0 && publisher!=pid then int_error(16,"notice already has a publisher process",0) else
-    let version=atomic_load_i64(p,8) in let writing=atomic_store_i64(p,8,version+1) in
+    let locked=notice_lock(p,pid) in let writing=atomic_store_i64(p,48,1) in
     let copied=memcpy(ptr_add(p,64),data(value),n) in let length=atomic_store_i64(p,16,n) in
-    let published=atomic_store_i64(p,8,version+2) in let woken=rt_word_wake(ptr_add(p,8)) in int_ok((version+2)/2)
+    let version=atomic_load_i64(p,8)+1 in let counted=atomic_store_i64(p,8,version) in let written=atomic_store_i64(p,48,0) in
+    let freed=notice_unlock(p) in int_ok(version)
 ; A reader: a plain value that names a notice, for a record field, a task's
 ; argument or the context of serve_with. It reads while the notice's owner is
 ; alive in the process that uses it; after that a read gives error 9.
@@ -47,16 +61,13 @@ sealed type NoticeReader = { token:i64 }
 effect(process) fn notice_reader(notice:Notice) -> NoticeReader = NoticeReader { token=notice.token }
 private effect(process) fn notice_take(token:i64) -> BytesResult
   = let address=rt_handle_fd(token,6) in if address<0 then bytes_error(9,"invalid notice owner",0) else
-    let p=ptr_from_i64(address) in let limit=load_i64(p,32) in
-    loop(tries=0,result=bytes_error(11,"notice is being written",0)) while !result.ok && result.error.code==11 && tries<100000
-      next(tries+1,
-        let before=atomic_load_i64(p,8) in let n=atomic_load_i64(p,16) in
-        if before%2!=0 then (let waited=rt_word_wait(ptr_add(p,8),before,1) in bytes_error(11,"notice is being written",0)) else
-        if n<0 || n>limit then bytes_error(11,"notice is being written",0) else
-        let copy=byte_uninit(n) in let copied=memcpy(data(copy),ptr_add(p,64),n) in
-        if atomic_load_i64(p,8)==before then bytes_ok(copy) else bytes_error(11,"notice is being written",0)) yield result
+    let p=ptr_from_i64(address) in let limit=load_i64(p,32) in let locked=notice_lock(p,rt_getpid()) in
+    let n=atomic_load_i64(p,16) in let torn=atomic_load_i64(p,48)!=0 || n<0 || n>limit in
+    let size=if torn then 0 else n in let copy=byte_uninit(size) in let copied=memcpy(data(copy),ptr_add(p,64),size) in
+    let freed=notice_unlock(p) in
+    if torn then bytes_error(5,"notice publisher stopped while writing",0) else bytes_ok(copy)
 effect(process) fn notice_read(reader:NoticeReader) -> BytesResult = notice_take(reader.token)
 effect(process) fn notice_value(notice:Notice) -> BytesResult = notice_take(notice.token)
 ; How many values have been published; 0 before the first.
 effect(process) fn notice_version(reader:NoticeReader) -> i64
-  = let address=rt_handle_fd(reader.token,6) in if address<0 then 0 else atomic_load_i64(ptr_from_i64(address),8)/2
+  = let address=rt_handle_fd(reader.token,6) in if address<0 then 0 else atomic_load_i64(ptr_from_i64(address),8)

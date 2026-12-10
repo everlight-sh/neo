@@ -1100,7 +1100,8 @@ and every process holding the notice reads. `new_notice(limit)` (up to
 16 MiB), `notice_publish(notice, bytes)` replaces the value and gives its
 version; `notice_reader(notice)` is a plain value for a record field or the
 context of `serve_with`, and `notice_read(reader)` gives the latest value,
-always a whole one, without waiting for the publisher. `notice_version`
+always a whole one; a read or a publish waits only while another copy of
+the value is being made. `notice_version`
 counts the values published, so a reader can tell whether anything changed
 without copying. The first process that publishes is the publisher; another
 gets error 16. With a mailbox in and a notice out, an HTTP handler can pass
