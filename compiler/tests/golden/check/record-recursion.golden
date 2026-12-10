@@ -3,7 +3,7 @@ reference-exit 1
 reference-ok false
 reference-error type <dir>/record-recursion.neo 1:1 recursive value type __me94b33ca34cac883_Link is not finite
 exit 1
-stdout (error <dir>/record-recursion.neo 1:1 recursive value type __me94b33ca34cac883_Link is not finite)\n
+stdout (error <dir>/record-recursion.neo 1:1 recursive value type Link is not finite (Link holds Link): a value cannot hold itself, but it can hold an array of itself (Arr Link _) or a Box<Link> of std:box)\n
 === record-recursion.neo
 type Link = { next_link:Link }
 fn main() -> i64 = 0

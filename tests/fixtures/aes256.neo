@@ -1,0 +1,34 @@
+import "std:aes"
+import "std:io"
+import "std:sha256"
+import "std:strings"
+; AES-256: the FIPS 197 example block, then GCM at eleven lengths with three
+; lengths of associated data. The digest of all sealed texts is the one
+; tests/fixtures/aes256.go prints with Go's crypto/cipher. Every text opens
+; again, and a flipped bit, other associated data and another key are refused.
+type Sum = { bad:i64, stream:Sha256Stream }
+fn hex(borrow bytes:Arr u8 _) -> Arr u8 _
+  = loop (i=0, out="") while i<len(bytes)
+      next (i+1,let b=str_byte(bytes,i) in concat(out,str_slice("0123456789abcdef",b/16,b/16+1),str_slice("0123456789abcdef",b%16,b%16+1))) yield out
+fn fault(fine:bool) -> i64 = if fine then 0 else 1
+fn step(move s:Sum, size:i64, extra:i64) -> Sum
+  = check size>=0 && extra>=0 in
+    let key=arr(i in 0..32) u8(bit_and(i*7+3,255)) in let nonce=arr(i in 0..12) u8(bit_and(size*5+extra+i,255)) in
+    let aad=arr(i in 0..extra) u8(bit_and(i*13+1,255)) in let text=arr(i in 0..size) u8(bit_and(i*31+size,255)) in
+    let sealed_text=aes256_gcm_seal(key,nonce,aad,text) in if !sealed_text.ok then s with { bad=s.bad+100 } else
+    let wire=sealed_text.value in let opened=aes256_gcm_open(key,nonce,aad,wire) in
+    let at=(size*7+extra)%(size+16) in let broken=arr(i in 0..len(wire)) u8(bit_xor(str_byte(wire,i),if i==at then 1 else 0)) in
+    let refused=aes256_gcm_open(key,nonce,aad,broken) in let other=aes256_gcm_open(key,nonce,concat(aad,"x"),wire) in
+    let wrong=aes256_gcm_open(arr(i in 0..32) u8(bit_and(i*7+4,255)),nonce,aad,wire) in
+    let faults=fault(len(wire)==size+16)+fault(opened.ok && crypto_equal(opened.value,text))+fault(!refused.ok && refused.error.code==74)+
+      fault(!other.ok && other.error.code==74)+fault(!wrong.ok && wrong.error.code==74) in
+    Sum { bad=s.bad+faults, stream=sha256_stream_add(s.stream,wire) }
+effect(fs) fn main() -> unit
+  = let key=aes256_key(arr(i in 0..32) u8(i)) in let block=aes256_encrypt(key,arr(i in 0..16) u8(i*17)) in
+    let fips=block.ok && str_equal(hex(block.value),"8ea2b7ca516745bfeafc49904b496089") in
+    let short=aes256_gcm_seal("short","123456789012","","") in
+    let s=loop (c=0, s=Sum { bad=0, stream=sha256_stream_start() }) while c<33
+      next (c+1,let k=c/3 in step(s,if k==0 then 0 else if k==1 then 1 else if k==2 then 15 else if k==3 then 16 else if k==4 then 17 else if k==5 then 31 else
+        if k==6 then 32 else if k==7 then 33 else if k==8 then 64 else if k==9 then 100 else 255,if c%3==0 then 0 else if c%3==1 then 5 else 20)) yield s in
+    let printed=print_out(concat("AES-256 ",if s.bad==0 && fips && !short.ok then "OK " else concat("FAILED ",int_text(s.bad),if fips then " " else " fips "),
+      hex(sha256_stream_finish(s.stream)),"\n")) in noop()

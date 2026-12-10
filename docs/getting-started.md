@@ -275,6 +275,9 @@ repository's manifests, the tools the full suite needs and its opt-in checks.
 any file needs formatting. The formatter normalizes whitespace, indentation,
 and final newlines while preserving tokens, comments, and literal spelling.
 
+`neo doc [PATH...] [-o FILE]` writes the public declarations of the files, with
+the comments above them, as Markdown.
+
 `neo build --report` emits JSON with frontend, LLVM compile, and link timings,
 binary and source digests, and counts of optimization remarks emitted by LLVM.
 `neo build --allow-unproven` permits experimental builds with unproven

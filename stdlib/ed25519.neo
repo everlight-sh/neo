@@ -1,0 +1,5 @@
+; Ed25519 signatures (RFC 8032): the code is in std:x25519, next to the curve
+; arithmetic it shares; importing this module is enough to use
+; ed25519_public(seed), ed25519_sign(seed, message) and
+; ed25519_verify(public, message, signature).
+import "std:x25519"

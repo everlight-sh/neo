@@ -1,0 +1,65 @@
+import "std:async"
+import "std:strings"
+; Tasks whose arguments and results are records, enums and arrays.
+type Picture = { name:Arr u8 _, pixels:Arr i64 _, width:i64 }
+type Summary = { name:Arr u8 _, total:i64, rows:Arr Arr u8 _ _, scale:f64 }
+enum Outcome { Fine(Summary), Refused(Arr u8 _), Empty }
+type Big = { bytes:Arr u8 _, round:i64 }
+private effect(fs,net,env,time,process) fn summarise(picture:Picture) -> Summary
+  = let waited=sleep_ms(if picture.width>100 then 60 else 5) in
+    let total=loop(i=0,all=0) while i<len(picture.pixels) next(i+1,check i>=0 in all+picture.pixels[i]) yield all in
+    Summary { name=concat(picture.name,"!"), total=total, rows=arr(i in 0..3) concat(picture.name,"-",int_text(i)), scale=f64(picture.width)/2.0 }
+private effect(fs,net,env,time,process) fn judge(count:i64) -> Outcome
+  = if count==0 then Empty() else if count<0 then Refused(concat("negative: ",int_text(count))) else
+    Fine(Summary { name="n", total=count*2, rows=arr(i in 0..0) "", scale=0.5 })
+private effect(fs,net,env,time,process) fn double(value:i64) -> i64 = value*2
+private effect(fs,net,env,time,process) fn nothing(value:i64) -> unit = noop()
+private effect(fs,net,env,time,process) fn outer(count:i64) -> Arr i64 _
+  = let deadline=deadline_after(2000) in
+    using a=async_task(function(double),count,deadline.value) in using b=async_task(function(double),count+1,deadline.value) in
+    let x=async_await::<i64>(a,deadline.value) in let y=async_await::<i64>(b,deadline.value) in
+    arr(i in 0..2) if i==0 then (match x.value { Some(v) => v, None => -1 }) else (match y.value { Some(v) => v, None => -1 })
+private effect(fs,net,env,time,process) fn grow(big:Big) -> Big
+  = let paused=if big.round%2==0 then async_yield() else noop() in Big { bytes=concat(big.bytes,"x"), round=big.round+1 }
+private effect(fs,net,env,time,process) fn slow(big:Big) -> Big = let waited=sleep_ms(300) in big
+private fn kind(borrow value:Option<Outcome>) -> i64
+  = match value { None => -1, Some(outcome) => match outcome { Fine(s) => s.total, Refused(why) => 0-len(why), Empty() => 0 } }
+private fn megabyte(round:i64) -> Arr u8 _ = arr(i in 0..1048576) u8(bit_and(i+round,255))
+effect fn main() -> i64
+  = let deadline=deadline_after(20000) in let t=deadline.value in
+    let pixels=arr(i in 0..1000) i*3 in
+    using slow_one=async_task(function(summarise),Picture { name="wide", pixels=pixels, width=640 },t) in
+    using fast_one=async_task(function(summarise),Picture { name="thin", pixels=arr(i in 0..4) i, width=8 },t) in
+    let fast=async_await::<Summary>(fast_one,t) in let wide=async_await::<Summary>(slow_one,t) in
+    check fast.ok && wide.ok in
+    let checked=match wide.value { None => false, Some(s) => str_equal(s.name,"wide!") && s.total==1498500 && len(s.rows)==3 && str_equal(s.rows[2],"wide-2") && s.scale==320.0 } in check checked in
+    let checked=match fast.value { None => false, Some(s) => str_equal(s.name,"thin!") && s.total==6 && s.scale==4.0 } in check checked in
+    ; The argument array is still the caller's own.
+    check len(pixels)==1000 && pixels[999]==2997 in
+    ; A result is taken once.
+    let again=async_await::<Summary>(fast_one,t) in check !again.ok && again.error.code==2 in
+    ; Enums, numbers, unit, and tasks inside tasks.
+    using j1=async_task(function(judge),21,t) in using j2=async_task(function(judge),-4,t) in using j3=async_task(function(judge),0,t) in
+    ; The wrong type at await is refused when it runs, and the result stays.
+    let wrong=async_await::<Summary>(j1,t) in check !wrong.ok && wrong.error.code==22 in
+    let r1=async_await::<Outcome>(j1,t) in let r2=async_await::<Outcome>(j2,t) in let r3=async_await::<Outcome>(j3,t) in
+    check kind(r1.value)==42 && kind(r2.value)==-12 && kind(r3.value)==0 in
+    using unit_task=async_task(function(nothing),1,t) in let unit_done=async_await::<unit>(unit_task,t) in check unit_done.ok in
+    using nested=async_task(function(outer),20,t) in let pair=async_await::<Arr i64 _>(nested,t) in
+    let checked=match pair.value { Some(values) => len(values)==2 && values[0]==40 && values[1]==42, None => false } in check checked in
+    ; Cancelled before it finishes: an error, and no result.
+    using stopped=async_task(function(slow),Big { bytes="abc", round=0 },t) in let ticked=async_yield() in
+    let cancelled=async_task_cancel(stopped) in let gone=async_await::<Big>(stopped,t) in check !gone.ok in
+    ; A megabyte in and a megabyte out, 200 times each: awaited; dropped
+    ; before it ran; dropped after it finished without an await; dropped
+    ; while it waits. Anything not released would be 0.8 GiB.
+    let rounds=loop(i=0,all=0) while i<200 next(i+1,
+      using kept=async_task(function(grow),Big { bytes=megabyte(i), round=i },t) in
+      using unstarted=async_task(function(grow),Big { bytes=megabyte(i+1), round=i },t) in
+      using finished=async_task(function(grow),Big { bytes=megabyte(i+2), round=i+1 },t) in
+      using waiting=async_task(function(slow),Big { bytes=megabyte(i+3), round=i },t) in
+      let done=async_await::<Big>(kept,t) in
+      let size=match done.value { Some(big) => if len(big.bytes)==1048577 && big.round==i+1 && big.bytes[5]==u8(bit_and(5+i,255)) then 1 else 0, None => 0 } in
+      let now=monotonic_ms() in let drained=async_drain(now.value+1) in
+      all+size) yield all in
+    check rounds==200 in 42

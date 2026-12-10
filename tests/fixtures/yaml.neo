@@ -1,0 +1,79 @@
+; std:yaml: YAML documents read as std:json values. Prints "yaml OK";
+; otherwise the failing cases.
+import "std:yaml"
+import "std:json"
+import "std:strings"
+import "std:io"
+fn reads(borrow name:Arr u8 _, borrow doc:Arr u8 _, borrow expected:Arr u8 _) -> Arr u8 _
+  = let parsed=yaml_parse(doc) in
+    if !parsed.ok then concat(name,": line ",int_text(parsed.error.position),": ",parsed.error.message,"\n") else
+    let text=json_encode(parsed.value) in if str_equal(text,expected) then "" else concat(name,": got ",text,"\n")
+fn refuses(borrow name:Arr u8 _, borrow doc:Arr u8 _, line:i64, borrow fragment:Arr u8 _) -> Arr u8 _
+  = let parsed=yaml_parse(doc) in
+    if parsed.ok then concat(name,": accepted ",json_encode(parsed.value),"\n") else
+    if parsed.error.position==line && parsed.error.code==1 && str_find(parsed.error.message,fragment).present then "" else
+    concat(name,": line ",int_text(parsed.error.position),": ",parsed.error.message,"\n")
+fn scalars() -> Arr u8 _
+  = concat(
+      reads("empty","","null"),
+      reads("only comments","# nothing\n\n  # here\n","null"),
+      reads("string","hello world\n","\"hello world\""),
+      reads("types","a: 1\nb: -2\nc: 3.5\nd: true\ne: False\nf: null\ng: ~\nh:\ni: text\n","{\"a\":1,\"b\":-2,\"c\":3.5,\"d\":true,\"e\":false,\"f\":null,\"g\":null,\"h\":null,\"i\":\"text\"}"),
+      reads("numbers","- 0x1F\n- 0o17\n- +7\n- 007\n- 1e3\n- -.5\n- 2.\n- +1.5E-2\n- 1_000\n- 0x\n- 12345678901234567890\n","[31,15,7,7,1e3,-0.5,2,1.5e-2,\"1_000\",\"0x\",\"12345678901234567890\"]"),
+      reads("strings that look close","- yes\n- No\n- on\n- nulls\n- truely\n- 1.2.3\n- 2026-12-10\n- 12:30\n- '-'\n- e5\n- - -\n","[\"yes\",\"No\",\"on\",\"nulls\",\"truely\",\"1.2.3\",\"2026-12-10\",\"12:30\",\"-\",\"e5\",[[null]]]"),
+      reads("quoted","a: 'it''s'\nb: \"tab\\tnew\\nline \\\"q\\\" \\x41\\u00e9\\U0001F600\"\nc: '# not a comment'\nd: \"a: b\"\ne: '123'\nf: \"\"\n",
+        "{\"a\":\"it's\",\"b\":\"tab\\u0009new\\u000aline \\\"q\\\" A\xc3\xa9\xf0\x9f\x98\x80\",\"c\":\"# not a comment\",\"d\":\"a: b\",\"e\":\"123\",\"f\":\"\"}"),
+      reads("comments","a: 1 # one\nb: x#y # two\n# three\nc: 'p # q' # four\nurl: http://example.com/a#b\n","{\"a\":1,\"b\":\"x#y\",\"c\":\"p # q\",\"url\":\"http://example.com/a#b\"}"),
+      reads("quoted keys","\"a b\": 1\n'c: d': 2\n3: three\ntrue: yes\n","{\"a b\":1,\"c: d\":2,\"3\":\"three\",\"true\":\"yes\"}"),
+      reads("apostrophe in plain","a: it's fine # really\nb: don't\n","{\"a\":\"it's fine\",\"b\":\"don't\"}"),
+      reads("crlf and byte order mark","\xef\xbb\xbfa: 1\r\nb:\r\n  - x\r\n","{\"a\":1,\"b\":[\"x\"]}"))
+fn blocks() -> Arr u8 _
+  = concat(
+      reads("nested","server:\n  host: example.com\n  ports:\n    - 80\n    - 443\n  tls:\n    enabled: true\nname: app\n",
+        "{\"server\":{\"host\":\"example.com\",\"ports\":[80,443],\"tls\":{\"enabled\":true}},\"name\":\"app\"}"),
+      reads("sequence at key indentation","steps:\n- run: a\n  name: first\n- run: b\nafter: 1\n","{\"steps\":[{\"run\":\"a\",\"name\":\"first\"},{\"run\":\"b\"}],\"after\":1}"),
+      reads("sequence of mappings","- name: a\n  tags: [x, y]\n  env:\n    K: v\n- name: b\n","[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"env\":{\"K\":\"v\"}},{\"name\":\"b\"}]"),
+      reads("sequence of sequences","- - 1\n  - 2\n- - 3\n-\n  - 4\n- \n","[[1,2],[3],[4],null]"),
+      reads("deep item","-   a: 1\n    b: 2\n","[{\"a\":1,\"b\":2}]"),
+      reads("document marks","%YAML 1.2\n---\na: 1\n...\n","{\"a\":1}"),
+      reads("marker only","---\n","null"),
+      reads("flow","a: [1, two, 'three', [4, 5], {k: v}]\nb: {x: 1, y: [2, 3], \"z\": null, w}\nc: []\nd: {}\ne: [a, b, ]\n",
+        "{\"a\":[1,\"two\",\"three\",[4,5],{\"k\":\"v\"}],\"b\":{\"x\":1,\"y\":[2,3],\"z\":null,\"w\":null},\"c\":[],\"d\":{},\"e\":[\"a\",\"b\"]}"),
+      reads("flow at the top","[a, {b: 1}]\n","[\"a\",{\"b\":1}]"),
+      reads("literal","text: |\n  line one\n    indented\n\n  line two\nnext: 1\n","{\"text\":\"line one\\u000a  indented\\u000a\\u000aline two\\u000a\",\"next\":1}"),
+      reads("literal strip and keep","a: |-\n  x\n\nb: |+\n  y\n\nc: |\n  z\n\n","{\"a\":\"x\",\"b\":\"y\\u000a\\u000a\",\"c\":\"z\\u000a\"}"),
+      reads("folded","text: >\n  one\n  two\n\n  three\n    kept\n  four\n","{\"text\":\"one two\\u000athree\\u000a  kept\\u000afour\\u000a\"}"),
+      reads("folded strip","text: >-\n  one\n  two\n","{\"text\":\"one two\"}"),
+      reads("block with marks","a: |2\n    two more\n  none\nb: |\n  # kept: as text\n","{\"a\":\"  two more\\u000anone\\u000a\",\"b\":\"# kept: as text\\u000a\"}"),
+      reads("block in sequence","- |\n  a\n  b\n- >\n  c\n  d\n","[\"a\\u000ab\\u000a\",\"c d\\u000a\"]"),
+      reads("empty block","a: |\nb: 1\n","{\"a\":\"\",\"b\":1}"),
+      reads("block at the end without a line end","a: |\n  x","{\"a\":\"x\\u000a\"}"))
+fn errors() -> Arr u8 _
+  = concat(
+      refuses("duplicate","a: 1\nb: 2\na: 3\n",3,"duplicate key \"a\""),
+      refuses("duplicate in flow","x: {a: 1, a: 2}\n",1,"duplicate key"),
+      refuses("tab","a:\n\t- 1\n",2,"tabs"),
+      refuses("anchor","a: &x 1\n",1,"anchors"),
+      refuses("alias","a: *x\n",1,"anchors"),
+      refuses("tag","a: !!str 1\n",1,"tags"),
+      refuses("merge","a:\n  <<: 1\n",2,"merge"),
+      refuses("complex key","? a\n: b\n",1,"complex"),
+      refuses("two documents","a: 1\n---\nb: 2\n",2,"more than one document"),
+      refuses("continued scalar","a: one\n  two\n",2,"indented more"),
+      refuses("continued at the top","one\n  two\n",2,"continue"),
+      refuses("open flow","a: [1, 2\n",1,"not closed"),
+      refuses("open quote","a: \"one\n",1,"not closed"),
+      refuses("bad escape","a: \"\\q\"\n",1,"escape"),
+      refuses("text after quote","a: \"x\" y\n",1,"after a value"),
+      refuses("mapping in value","a: b: c\n",1,"middle of a value"),
+      refuses("not a key","a: 1\nb\n",2,"expected key"),
+      refuses("infinity","a: .inf\n",1,"inf"),
+      refuses("block marks","a: | text\n",1,"marks"),
+      refuses("block indentation","a: |\n    x\n  y\n",3,"indented less"),
+      refuses("not utf8","a: \xff\n",1,"UTF-8"))
+effect(fs) fn main() -> unit
+  = let failed=concat(scalars(),blocks(),errors()) in
+    let config=yaml_parse("service:\n  name: api\n  replicas: 3\n  ports: [80, 443]\n") in
+    let service=json_get(config.value,"service") in let replicas=json_get(service.value,"replicas") in
+    let read=config.ok && service.present && replicas.present && json_int(replicas.value).value==3 in
+    let shown=print_out(if len(failed)==0 && read then "yaml OK\n" else concat(failed,if read then "" else "accessors\n")) in noop()

@@ -1,0 +1,61 @@
+import "std:box"
+import "std:strings"
+import "std:io"
+; Types that hold themselves through an array or a Box.
+type Tree = { value:i64, children:Arr Tree _ }
+enum Expr { Num(i64), Var(Arr u8 _), Sum(Arr Expr _), Times(Box<Expr>, Box<Expr>), Neg(Box<Expr>) }
+enum List { Nil, Cons(i64, Box<List>) }
+enum Json { JNull, JNum(i64), JText(Arr u8 _), JList(Arr Json _), JObject(Arr Member _) }
+type Member = { key:Arr u8 _, value:Json }
+enum Search<T> { Leaf, Fork(Box<Search<T>>, T, Box<Search<T>>) }
+private fn grow(depth:i64, value:i64) -> Tree
+  = if depth<=0 then Tree { value=value, children=arr(i in 0..0) grow(0,0) } else Tree { value=value, children=arr(i in 0..3) grow(depth-1,value*3+i+1) }
+private fn total(borrow tree:Tree) -> i64 = loop(i=0,all=tree.value) while i<len(tree.children) next(i+1,check i>=0 in all+total(tree.children[i])) yield all
+private fn count(borrow tree:Tree) -> i64 = loop(i=0,all=1) while i<len(tree.children) next(i+1,check i>=0 in all+count(tree.children[i])) yield all
+private fn doubled(borrow tree:Tree) -> Tree = Tree { value=tree.value*2, children=arr(i in 0..len(tree.children)) doubled(tree.children[i]) }
+private fn eval(borrow e:Expr, x:i64) -> i64
+  = match e { Num(v) => v, Var(name) => x, Sum(parts) => loop(i=0,all=0) while i<len(parts) next(i+1,check i>=0 in all+eval(parts[i],x)) yield all,
+      Times(a,b) => eval(unbox(a),x)*eval(unbox(b),x), Neg(inner) => 0-eval(unbox(inner),x) }
+private fn show(borrow e:Expr) -> Arr u8 _
+  = match e { Num(v) => int_text(v), Var(name) => name,
+      Sum(parts) => loop(i=0,out="(") while i<len(parts) next(i+1,check i>=0 in concat(out,if i==0 then "" else " + ",show(parts[i]))) yield concat(out,")"),
+      Times(a,b) => concat(show(unbox(a))," * ",show(unbox(b))), Neg(inner) => concat("-",show(unbox(inner))) }
+; Numbers folded together: the result is a new tree that shares what did not change.
+private fn fold(borrow e:Expr) -> Expr
+  = match e { Num(v) => Num(v), Var(name) => Var(name), Sum(parts) => Sum(arr(i in 0..len(parts)) fold(parts[i])),
+      Neg(inner) => (let f=fold(unbox(inner)) in match f { Num(v) => Num(0-v), _ => Neg(box(f)) }),
+      Times(a,b) => (let l=fold(unbox(a)) in let r=fold(unbox(b)) in match l { Num(x) => (match r { Num(y) => Num(x*y), _ => Times(box(l),box(r)) }), _ => Times(box(l),box(r)) }) }
+private fn numbers(n:i64) -> List = loop(i=0,list=Nil()) while i<n next(i+1,Cons(i,box(list))) yield list
+private fn rest(borrow list:List) -> List = match list { Nil() => Nil(), Cons(head,tail) => unbox(tail) }
+private fn head(borrow list:List) -> i64 = match list { Nil() => 0, Cons(head,tail) => head }
+private fn ended(borrow list:List) -> bool = match list { Nil() => true, Cons(head,tail) => false }
+private fn list_total(list:List) -> i64 = loop(at=list,all=0) while !ended(at) next(rest(at),all+head(at)) yield all
+private fn json_text(borrow value:Json) -> Arr u8 _
+  = match value { JNull() => "null", JNum(v) => int_text(v), JText(text) => concat("\"",text,"\""),
+      JList(items) => loop(i=0,out="[") while i<len(items) next(i+1,check i>=0 in concat(out,if i==0 then "" else ",",json_text(items[i]))) yield concat(out,"]"),
+      JObject(members) => loop(i=0,out="{") while i<len(members) next(i+1,check i>=0 in concat(out,if i==0 then "" else ",","\"",members[i].key,"\":",json_text(members[i].value))) yield concat(out,"}") }
+private fn insert(borrow tree:Search<i64>, value:i64) -> Search<i64>
+  = match tree { Leaf() => Fork(box(Leaf::<i64>()),value,box(Leaf::<i64>())),
+      Fork(left,at,right) => if value<at then Fork(box(insert(unbox(left),value)),at,right) else if value>at then Fork(left,at,box(insert(unbox(right),value))) else Fork(left,at,right) }
+private fn ordered(borrow tree:Search<i64>, move out:Arr i64 _) -> Arr i64 _
+  = match tree { Leaf() => out, Fork(left,at,right) => ordered(unbox(right),push(ordered(unbox(left),out),at)) }
+private fn words(borrow tree:Search<Arr u8 _>) -> Arr u8 _
+  = match tree { Leaf() => "", Fork(left,at,right) => concat(words(unbox(left)),at," ",words(unbox(right))) }
+private fn third(borrow tree:Tree) -> Tree = if len(tree.children)==3 then tree.children[2] else tree
+private fn expect(borrow name:Arr u8 _, fine:bool) -> Arr u8 _ = if fine then "" else concat(name,"\n")
+effect fn main() -> unit
+  = let tree=grow(7,1) in let twice=doubled(tree) in
+    let a=expect("tree",count(tree)==3280 && total(twice)==2*total(tree) && count(twice)==3280 && count(third(third(tree)))==364) in
+    let e=Sum(arr(i in 0..3) if i==0 then Times(box(Num(6)),box(Num(7))) else if i==1 then Neg(box(Var("x"))) else Times(box(Var("x")),box(Sum(arr(j in 0..2) Num(j+1))))) in
+    let b=expect("expression",eval(e,5)==52 && str_equal(show(e),"(6 * 7 + -x + x * (1 + 2))") && str_equal(show(fold(e)),"(42 + -x + x * (1 + 2))") && eval(fold(e),5)==52) in
+    let list=numbers(20000) in let c=expect("list",list_total(list)==199990000 && head(list)==19999 && head(rest(rest(list)))==19997) in
+    let doc=JObject(arr(i in 0..3) if i==0 then Member { key="name", value=JText("neo") } else if i==1 then Member { key="tags", value=JList(arr(j in 0..3) if j==2 then JNull() else JNum(j)) }
+      else Member { key="inner", value=JObject(arr(j in 0..1) Member { key="deep", value=JList(arr(k in 0..0) JNull()) }) }) in
+    let d=expect("json",str_equal(json_text(doc),"{\"name\":\"neo\",\"tags\":[0,1,null],\"inner\":{\"deep\":[]}}")) in
+    let search=loop(i=0,tree=Leaf::<i64>()) while i<500 next(i+1,insert(tree,(i*7919)%1009)) yield tree in
+    let sorted=ordered(search,arr(i in 0..0) 0) in
+    let rising=loop(i=1,fine=true) while fine && i<len(sorted) next(i+1,check i>=1 in sorted[i-1]<sorted[i]) yield fine in
+    let f=expect("search tree",len(sorted)==500 && rising) in
+    let named=Fork(box(Fork(box(Leaf::<Arr u8 _>()),"alpha",box(Leaf::<Arr u8 _>()))),"beta",box(Leaf::<Arr u8 _>())) in
+    let g=expect("generic",str_equal(words(named),"alpha beta ")) in
+    let failed=concat(a,b,c,d,f,g) in let printed=print_out(if len(failed)==0 then "recursive types OK\n" else concat(failed,"recursive types FAILED\n")) in noop()

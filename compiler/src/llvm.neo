@@ -1794,6 +1794,7 @@ fn cg_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
       s with { value=if tx_equal(name,"addr") then cg_value(n_t_ptr(),cg_symbol(m,decl))
         else cg_declaration(m,n.e) with { operand=cg_symbol(m,decl) } }
     else if tx_equal(name,"function_null") then s with { value=cg_declaration(m,n.e) with { operand="null" } }
+    else if tx_equal(name,"array_null") then cg_array_allocate(s,cg_declaration(m,md_node(m,n.e).a),"0")
     else if tx_equal(name,"callback_address") then
       let lowered=cg_expr(m,fns,env,s,ast_list_at(m.ast,n.b,0)) in lowered with { value=cg_value(n_t_ptr(),lowered.value.operand) }
     else if tx_equal(name,"serve") || tx_equal(name,"serve_effect") then
@@ -1802,6 +1803,16 @@ fn cg_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
       cg_ins(port,n_t_i64(),concat("call i64 @ax_serve(",cg_typed(port.value),", ptr ",cg_symbol(m,handler),")"))
     else if tx_equal(name,"adopt") || tx_equal(name,"borrow_ref") || tx_equal(name,"ref_live") ||
       tx_equal(name,"ref_release") || tx_equal(name,"ref_null") then cg_reference(m,fns,env,s,id,n,name)
+    else if tx_equal(name,"value_box") then
+      let lowered=cg_expr(m,fns,env,s,ast_list_at(m.ast,n.b,0)) in if lowered.error>=0 then lowered else
+      let lowered=cg_own_view(lowered) in let value=lowered.value in
+      if value.ty==n_t_unit() then cg_ins(lowered,n_t_ptr(),"call ptr @ax_alloc(i64 8)") else
+      let boxed=cg_ins(lowered,n_t_ptr(),concat("call ptr @ax_alloc(i64 ptrtoint (ptr getelementptr (",cg_type_of(value),", ptr null, i64 1) to i64))")) in
+      let box=boxed.value in cg_write(boxed,concat("  store ",cg_typed(value),", ptr ",box.operand,", align 8\n")) with { value=box }
+    else if tx_equal(name,"value_unbox") then
+      let address=cg_expr(m,fns,env,s,ast_list_at(m.ast,n.b,0)) in if address.error>=0 then address else
+      let value=cg_declaration(m,n.e) in if value.ty==n_t_unit() then address with { value=cg_unit() } else
+      cg_ins_value(address,value,concat("load ",cg_type_of(value),", ptr ",address.value.operand,", align 8"))
     else if tx_equal(name,"data") then
       let id=ast_list_at(m.ast,n.b,0) in let arg=md_node(m,id) in
       let bytes=if arg.kind==n_var() then s with { value=cg_lookup(m,env,arg.a) } else cg_string(s,md_str(m,arg.a)) in

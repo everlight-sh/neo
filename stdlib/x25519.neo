@@ -2,6 +2,7 @@
 ; were written by tests/generate_crypto_fields.py, which was removed with the
 ; Python tests; it is in the v0.2.3 tag. Edit those regions by hand now.
 import "std:sha256"
+import "std:sha512"
 
 ; X25519 (RFC 7748). Field elements are records of five unsigned limbs in radix
 ; 2^51, so field operations allocate nothing. Products are 128-bit columns of
@@ -183,13 +184,121 @@ private fn xb_scalar(key:Arr u8 n) -> Arr u8 _
   = check n==32 in
     let k0=bit_and(byte_read_le(key,0,8),-8) in let k1=byte_read_le(key,8,8) in let k2=byte_read_le(key,16,8) in
     let k3=bit_or(bit_and(byte_read_le(key,24,8),9223372036854775807),4611686018427387904) in
-    let recoded=loop(i=0,state=XDigits { carry=0,digits=arr(j in 0..64) 0 }) while i<64
+    let p=xb_base(k0,k1,k2,k3) in
+    xf_bytes(xf_canonical(xf_mul(xf_add(p.z,p.y),xf_invert(xf_sub(p.z,p.y)))))
+; k*B in extended coordinates, k below 2^255 as four little-endian words.
+private fn xb_base(k0:i64,k1:i64,k2:i64,k3:i64) -> XPoint
+  = let recoded=loop(i=0,state=XDigits { carry=0,digits=arr(j in 0..64) 0 }) while i<64
       next(i+1,xb_recode(state,i,bit_and(shift_right(if i<16 then k0 else if i<32 then k1 else if i<48 then k2 else k3,i%16*4),15))) yield state in
     let digits=recoded.digits in check len(digits)==64 in
     let identity=XPoint { x=xf_small(0),y=xf_small(1),z=xf_small(1),t=xf_small(0) } in
-    let p=loop(o=3,p=identity) while o>=0 next(o-1,xb_pass(if o==3 then p else xb_times16(p),digits,o)) yield p in
-    xf_bytes(xf_canonical(xf_mul(xf_add(p.z,p.y),xf_invert(xf_sub(p.z,p.y)))))
+    loop(o=3,p=identity) while o>=0 next(o-1,xb_pass(if o==3 then p else xb_times16(p),digits,o)) yield p
 ; The same as x25519(key, 9): k*B is never the identity for a clamped k (a multiple
 ; of 8 below 2^255, while B's order is a prime near 2^252), so u is defined.
 fn x25519_public(key:Arr u8 n) -> BytesResult
   = if n!=32 then bytes_error(22,"X25519 keys require 32 bytes",0) else bytes_ok(xb_scalar(key))
+
+; ---- Ed25519 (RFC 8032, the plain variant: no context, no prehash). A
+; private key is a 32-byte seed, a public key 32 bytes, a signature 64. Signing
+; multiplies the base point with the fixed-base code above and does its
+; arithmetic modulo the group order with masks, so no branch or address depends
+; on the seed; this is experimental source, not audited machine code.
+; Verification is variable-time (its inputs are public). It refuses a public
+; key that is not a point in canonical form and an S of the group order or
+; more, and checks [S]B = R + [k]A by comparing encodings, as ref10 does.
+type EdCached = { yp:XFe,ym:XFe,z:XFe,t2d:XFe }
+type EdPoint = { ok:bool,p:XPoint }
+type ScDiff = { borrow:i64,limbs:Arr i64 _ }
+private fn ed_d() -> XFe = XFe { f0=929955233495203,f1=466365720129213,f2=1662059464998953,f3=2033849074728123,f4=1442794654840575 }
+private fn ed_d2() -> XFe = XFe { f0=1859910466990425,f1=932731440258426,f2=1072319116312658,f3=1815898335770999,f4=633789495995903 }
+private fn ed_root() -> XFe = XFe { f0=1718705420411056,f1=234908883556509,f2=2233514472574048,f3=2117202627021982,f4=765476049583133 }
+; z^(2^252-3) by ref10's chain.
+private fn ed_pow(z:XFe) -> XFe
+  = let z2=xf_sq(z) in let z9=xf_mul(xf_sqn(z2,2),z) in let z11=xf_mul(z9,z2) in
+    let z5=xf_mul(xf_sq(z11),z9) in let z10=xf_mul(xf_sqn(z5,5),z5) in let z20=xf_mul(xf_sqn(z10,10),z10) in
+    let z40=xf_mul(xf_sqn(z20,20),z20) in let z50=xf_mul(xf_sqn(z40,10),z10) in let z100=xf_mul(xf_sqn(z50,50),z50) in
+    let z200=xf_mul(xf_sqn(z100,100),z100) in let z250=xf_mul(xf_sqn(z200,50),z50) in xf_mul(xf_sqn(z250,2),z)
+private fn ed_zero(f:XFe) -> bool = let c=xf_canonical(f) in bit_or(bit_or(bit_or(c.f0,c.f1),bit_or(c.f2,c.f3)),c.f4)==0
+private fn ed_encode(p:XPoint) -> Arr u8 _
+  = let inverse=xf_invert(p.z) in let x=xf_canonical(xf_mul(p.x,inverse)) in let y=xf_bytes(xf_canonical(xf_mul(p.y,inverse))) in
+    arr(i in 0..32) u8(bit_and(bit_or(str_byte(y,i),if i==31 then shift_left(bit_and(x.f0,1),7) else 0),255))
+; The point a public key names, negated; not ok when the bytes are not the
+; canonical encoding of a point.
+private fn ed_decode_negated(bytes:Arr u8 n) -> EdPoint
+  = let none=EdPoint { ok=false,p=XPoint { x=xf_small(0),y=xf_small(1),z=xf_small(1),t=xf_small(0) } } in
+    if n!=32 then none else
+    let w3=byte_read_le(bytes,24,8) in let sign=bit_and(shift_right(w3,63),1) in
+    let y=xf_unpack(byte_read_le(bytes,0,8),byte_read_le(bytes,8,8),byte_read_le(bytes,16,8),bit_and(w3,9223372036854775807)) in
+    let again=xf_bytes(xf_canonical(y)) in
+    let canonical=loop(i=0,same=true) while i<32 next(i+1,same && str_byte(again,i)==bit_and(str_byte(bytes,i),if i==31 then 127 else 255)) yield same in
+    if !canonical then none else
+    let yy=xf_sq(y) in let u=xf_carry_full(xf_sub(yy,xf_small(1))) in let v=xf_carry_full(xf_add(xf_mul(ed_d(),yy),xf_small(1))) in
+    let v3=xf_mul(xf_sq(v),v) in let v7=xf_mul(xf_sq(v3),v) in
+    let x=xf_mul(xf_mul(u,v3),ed_pow(xf_mul(u,v7))) in let vxx=xf_mul(v,xf_sq(x)) in
+    let plain=ed_zero(xf_sub(vxx,u)) in let twisted=ed_zero(xf_add(vxx,u)) in
+    if !plain && !twisted then none else
+    let x=xf_canonical(if plain then x else xf_mul(x,ed_root())) in
+    if bit_or(bit_or(bit_or(x.f0,x.f1),bit_or(x.f2,x.f3)),x.f4)==0 && sign==1 then none else
+    ; x has the sign bit asked for when its lowest bit equals it; the result is the negation.
+    let negated=if bit_and(x.f0,1)==sign then xf_carry_full(xf_sub(xf_small(0),x)) else x in
+    EdPoint { ok=true,p=XPoint { x=negated,y=y,z=xf_small(1),t=xf_mul(negated,y) } }
+private fn ed_cached(p:XPoint) -> EdCached = EdCached { yp=xf_add(p.y,p.x),ym=xf_sub(p.y,p.x),z=p.z,t2d=xf_mul(p.t,ed_d2()) }
+; p + q, p extended, completed result.
+private fn ed_add(p:XPoint,q:EdCached) -> XPoint
+  = let a=xf_mul(xf_add(p.y,p.x),q.yp) in let b=xf_mul(xf_sub(p.y,p.x),q.ym) in let c=xf_mul(q.t2d,p.t) in
+    let zz=xf_mul(p.z,q.z) in let d=xf_add(zz,zz) in
+    XPoint { x=xf_sub(a,b),y=xf_add(a,b),z=xf_add(d,c),t=xf_sub(d,c) }
+; k*q for a public k of 32 little-endian bytes below 2^253: double and add.
+private fn ed_times(k:Arr u8 n,q:EdCached) -> XPoint
+  = loop(i=252,p=XPoint { x=xf_small(0),y=xf_small(1),z=xf_small(1),t=xf_small(0) }) while i>=0
+      next(i-1,let twice=xb_extended(xb_double(p)) in
+        if bit_and(shift_right(str_byte(k,i/8),i%8),1)==1 then xb_extended(ed_add(twice,q)) else twice) yield p
+; Numbers modulo the group order L = 2^252 + 27742317777372353535851937790883648493,
+; as little-endian limbs of 24 bits.
+private fn sc_at(x:Arr i64 n,i:i64) -> i64 = if i>=0 && i<n then x[i] else 0
+private fn sc_limbs(bytes:Arr u8 n,count:i64) -> Arr i64 _
+  = check count>=0 in arr(i in 0..count) bit_or(bit_or(sc_byte(bytes,3*i),shift_left(sc_byte(bytes,3*i+1),8)),shift_left(sc_byte(bytes,3*i+2),16))
+private fn sc_byte(bytes:Arr u8 n,i:i64) -> i64 = if i>=0 && i<n then i64(bytes[i]) else 0
+private fn sc_order() -> Arr i64 _
+  = arr(i in 0..12) if i==0 then 16110573 else if i==1 then 6494812 else if i==2 then 14047250 else if i==3 then 10680220 else if i==4 then 14612958 else
+      if i==5 then 20 else if i==10 then 4096 else 0
+; a - b when a >= b, else a; twelve limbs.
+private fn sc_minus(a:Arr i64 n,b:Arr i64 m) -> Arr i64 _
+  = let d=loop(i=0,borrow=0,out=arr(k in 0..12) 0) while i<12
+      next(i+1,bit_and(shift_right(sc_at(a,i)-sc_at(b,i)-borrow,63),1),
+        check i>=0 && i<len(out) in set(out,i,bit_and(sc_at(a,i)-sc_at(b,i)-borrow,16777215))) yield ScDiff { borrow=borrow,limbs=out } in
+    let mask=0-d.borrow in arr(i in 0..12) bit_xor(sc_at(d.limbs,i),bit_and(bit_xor(sc_at(d.limbs,i),sc_at(a,i)),mask))
+; x mod L, one bit at a time from the top: the same work for every x of a length.
+private fn sc_reduce(x:Arr i64 n) -> Arr i64 _
+  = let order=sc_order() in
+    loop(bit=n*24-1,r=arr(i in 0..12) 0) while bit>=0
+      next(bit-1,let top=bit_and(shift_right(sc_at(x,bit/24),bit%24),1) in
+        sc_minus(arr(i in 0..12) bit_or(bit_and(shift_left(sc_at(r,i),1),16777215),if i==0 then top else shift_right(sc_at(r,i-1),23)),order)) yield r
+; (a*b + c) mod L.
+private fn sc_muladd(a:Arr i64 n,b:Arr i64 m,c:Arr i64 k) -> Arr i64 _
+  = let columns=arr(j in 0..23) loop(i=0,total=sc_at(c,j)) while i<11 next(i+1,total+bit_and(sc_at(a,i),16777215)*bit_and(sc_at(b,j-i),16777215)) yield total in
+    let carried=loop(j=0,carry=0,out=arr(i in 0..24) 0) while j<24
+      next(j+1,shift_right(sc_at(columns,j)+carry,24),check j>=0 && j<len(out) in set(out,j,bit_and(sc_at(columns,j)+carry,16777215))) yield out in
+    sc_reduce(carried)
+private fn sc_bytes(r:Arr i64 n) -> Arr u8 _ = arr(j in 0..32) u8(bit_and(shift_right(sc_at(r,j/3),8*(j%3)),255))
+; The secret scalar's bytes from a seed: the first half of SHA-512, clamped.
+private fn ed_secret(digest:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..32) u8(if i==0 then bit_and(str_byte(digest,0),248) else if i==31 then bit_or(bit_and(str_byte(digest,31),127),64) else str_byte(digest,i))
+private fn ed_base(k:Arr u8 n) -> XPoint = xb_base(byte_read_le(k,0,8),byte_read_le(k,8,8),byte_read_le(k,16,8),byte_read_le(k,24,8))
+fn ed25519_public(seed:Arr u8 n) -> BytesResult
+  = if n!=32 then bytes_error(22,"Ed25519 seeds require 32 bytes",0) else bytes_ok(ed_encode(ed_base(ed_secret(sha512(seed)))))
+fn ed25519_sign(seed:Arr u8 n,message:Arr u8 m) -> BytesResult
+  = if n!=32 then bytes_error(22,"Ed25519 seeds require 32 bytes",0) else
+    let digest=sha512(seed) in let secret=ed_secret(digest) in let public=ed_encode(ed_base(secret)) in
+    let r=sc_bytes(sc_reduce(sc_limbs(sha512(concat(str_slice(digest,32,64),message)),22))) in
+    let point=ed_encode(ed_base(r)) in
+    let k=sc_reduce(sc_limbs(sha512(concat(point,public,message)),22)) in
+    bytes_ok(concat(point,sc_bytes(sc_muladd(k,sc_limbs(secret,11),sc_limbs(r,11)))))
+fn ed25519_verify(public:Arr u8 n,message:Arr u8 m,signature:Arr u8 s) -> bool
+  = if n!=32 || s!=64 then false else
+    let scalar=str_slice(signature,32,64) in let point=str_slice(signature,0,32) in
+    if !crypto_equal(sc_bytes(sc_reduce(sc_limbs(scalar,11))),scalar) then false else
+    let key=ed_decode_negated(public) in if !key.ok then false else
+    let k=sc_bytes(sc_reduce(sc_limbs(sha512(concat(point,public,message)),22))) in
+    let joined=xb_extended(ed_add(ed_base(scalar),ed_cached(ed_times(k,ed_cached(key.p))))) in
+    crypto_equal(ed_encode(joined),point)

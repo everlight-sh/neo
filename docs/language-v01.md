@@ -521,7 +521,8 @@ An old handle cannot access or close a replacement. `ref_live(ref)` checks
 liveness. `borrow_ref(ref)` is allowed only as an immediate borrowed call
 argument; it cannot be stored, returned, moved or escape as an owner. A stale
 borrow traps. Checked handles can be stored in agent state and used in recursive
-resource graphs, while recursive by-value layouts remain invalid.
+resource graphs, while recursive by-value layouts remain invalid (a type may
+hold an array or a `Box` of itself: see "Types that hold themselves").
 
 Arena capacity is 1..65536 live resources; generation exhaustion and adoption
 into a full or closed arena trap. Finalizer effects must fit fs/net/process.
@@ -832,6 +833,126 @@ process (`tz_local()`: the `TZ` variable, else `/etc/localtime`, else UTC).
 saving time is on; `tz_offset`, `tz_from_local` (a local time to an instant)
 and `tz_format` (RFC 3339 with the offset) build on it. Dates past the last
 change recorded in a zone file follow the file's own rule.
+
+## Additions (2026-12-10)
+
+### Types that hold themselves
+
+A value has a fixed size, so a type cannot contain itself directly. It can
+contain an array of itself, whose elements are stored apart, or a `Box` of
+itself (`std:box`), which is one value stored apart:
+
+```neo
+import "std:box"
+type Tree = { value:i64, children:Arr Tree _ }
+enum Expr { Num(i64), Sum(Arr Expr _), Times(Box<Expr>, Box<Expr>), Neg(Box<Expr>) }
+enum List { Nil, Cons(i64, Box<List>) }
+fn eval(borrow e:Expr) -> i64
+  = match e { Num(v) => v, Sum(parts) => loop (i=0, all=0) while i<len(parts) next (i+1,check i>=0 in all+eval(parts[i])) yield all,
+      Times(a,b) => eval(unbox(a))*eval(unbox(b)), Neg(inner) => 0-eval(unbox(inner)) }
+```
+
+`box(value)` makes a `Box<T>` and `unbox(boxed)` gives the value back. A Box
+is shared like an array: copying it copies a reference, and nothing changes
+what it holds, so a changed tree is a new tree that shares the parts that
+did not change. The circle may pass through other types (`Json` holds an
+array of `Member`, `Member` holds a `Json`) and through generic types
+(`enum Search<T> { Leaf, Fork(Box<Search<T>>, T, Box<Search<T>>) }`).
+
+A circle with no array or Box in it is an error that names it:
+`recursive value type List is not finite (List holds List)`. `Option<T>`
+does not break a circle: `Option<Folder>` holds a `Folder` in place.
+
+Limits. A chain in which each value holds the next (a list of Boxes) is
+released one inside the other: beyond about 100,000 links the release can
+exhaust the 8 MiB stack, as it does in Rust; keep long sequences in an array.
+`unbox` copies the value out (a reference count for each array in it), so
+walking a tree through `Arr T _` children indexed in place is faster than
+through Boxes: building and walking 2^18-node binary trees takes 1.10 s with
+array children and 2.0 s with Boxes, against 0.95 s in Rust (`Box`) and
+1.37 s in Go (pointers) on the test machine.
+
+### Tasks with typed values
+
+`std:async` tasks can take and give any value, not only bytes:
+
+```neo
+import "std:async"
+type Picture = { pixels:Arr i64 _, width:i64 }
+effect(fs,net,env,time,process) fn resize(picture:Picture) -> Picture = ...
+effect fn main() -> unit
+  = let deadline=deadline_after(2000) in
+    using job=async_task(function(resize),Picture { pixels=pixels, width=640 },deadline.value) in
+    let done=async_await::<Picture>(job,deadline.value) in
+    match done.value { Some(picture) => ..., None => ... }
+```
+
+`async_task(function(f),argument,deadline)` runs `f(argument)` as a task; `f`
+is a named effect function of one parameter with the capabilities
+`fs,net,env,time,process`. `async_await::<R>(task,deadline)` gives an
+`AsyncValue<R>`: `ok`, `value` (an `Option<R>`) and `error`. The argument and
+the result are moved, not encoded or copied: an array in them is the same
+storage on both sides. `async_task_cancel` and `async_task_status` are as for
+byte tasks, and dropping the owner cancels the task; an argument that was
+never used and a result that was never taken are released then.
+
+The argument's type is checked when the program is compiled. The type
+written at `async_await::<R>` is checked when it runs, against the type the
+task was started with (resource types cannot be generic, so the owner does
+not carry it): another type gives `ok` false with `error.code` 22 and leaves
+the result to be taken. A result is taken once; a second await gives code 2.
+Resources must not be passed in or out: open them inside the task. Tasks run
+on one thread and take turns, as before. Starting and awaiting 800,000 tasks
+that pass a record with an array takes 154 ms, against 330 to 370 ms for Go
+goroutines with a result channel on the test machine.
+
+### Ed25519, AES-256-GCM
+
+`std:ed25519` (RFC 8032): `ed25519_public(seed)` gives the 32-byte public
+key of a 32-byte seed, `ed25519_sign(seed,message)` a 64-byte signature, and
+`ed25519_verify(public,message,signature)` a bool; keys that are not
+canonical and signatures with `S` not below the group order are refused.
+Signing runs in fixed work for every seed; verification does not, and
+neither has been audited. Tested against Go's `crypto/ed25519` and the RFC's
+vectors.
+
+`std:aes` gains AES-256: `aes256_key(key32)`, `aes256_encrypt`,
+`aes256_ctr`, and `aes256_gcm_seal(key32,nonce12,aad,plaintext)` /
+`aes256_gcm_open` (tag checked in fixed work; a wrong tag gives an error and
+no plaintext). These are the portable routines: they do not use the
+processor's AES instructions and are far slower than `aes128_gcm_seal_fast`.
+Tested against Go's `crypto/aes` and `crypto/cipher`.
+
+### CSV and YAML
+
+`std:csv` reads RFC 4180 text into a `CsvTable` and writes it back:
+`csv_parse(text)`, `csv_parse_with(text,separator)`, `csv_rows`,
+`csv_width`, `csv_cell(table,row,column)`, `csv_row`, `csv_column(table,name)`,
+and `csv_field`, `csv_line`, `csv_text` for writing. Quoted fields may hold
+separators, line ends and doubled quotes; an error gives the line.
+
+`std:yaml` reads a YAML document into the JSON values of `std:json`:
+`yaml_parse(text) -> JsonResult`. It reads block mappings and sequences,
+single-line flow collections, plain and quoted scalars, block scalars (`|`,
+`>`, with chomping and indentation marks), comments and the document
+markers, with the YAML 1.2 core schema (so `yes` is a text and `1e6` a
+number). It refuses, with a message, what it does not read: anchors and
+aliases, tags, merge keys, complex keys, several documents in one text,
+plain scalars continued on the next line, tabs as indentation, `.inf` and
+`.nan`. There is no YAML writer.
+
+### neo doc
+
+`neo doc [PATH...] [-o FILE]` writes the public declarations of source files
+with the comments above them as Markdown, to standard output or to FILE; a
+directory is searched as `neo fmt` does. A comment block directly above a
+declaration is its description; the first comment block of a file, when a
+blank line or the imports follow it, is the module's; a comment line
+indented by two or more spaces is shown as code. Private declarations and
+`impl` blocks are left out, and a `sealed` or `resource` type is shown
+without its fields. It reads the text only, so a file that does not compile
+is still documented, and nothing is checked: a name in a comment is not
+linked or verified.
 
 ## Additions (2026-12-09)
 

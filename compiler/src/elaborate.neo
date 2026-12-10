@@ -134,9 +134,9 @@ fn el_record(move s:ElState, module:i64, at:Node, id:i64, borrow args:Arr i64 _)
     if len(parameters)!=len(args) then ElNode { state=el_arity(s,module,original,original.a,len(parameters),len(args)), id=-1 } else
     let key=el_key(s,args) in let found=el_find_instance(s,id,key) in
     if found>=0 then
-      let item=el_instance_at(s,found) in
-      if !item.active then ElNode { state=s, id=item.ty } else
-      ElNode { state=el_fail(s,module,at,concat("recursive value type ",md_str(s.m,original.a))), id=-1 }
+      ; A type that is still being laid out is named inside itself: fine when
+      ; an array stands between the two (tc_records refuses the rest).
+      let item=el_instance_at(s,found) in ElNode { state=s, id=item.ty }
     else if s.type_depth>=256 then
       ElNode { state=el_fail(s,module,at,"type specialization limit exceeded (possible polymorphic recursion)"), id=-1 } else
     let depth=s.type_depth in
@@ -255,9 +255,10 @@ fn el_fn_shape(move s:ElState, borrow ctx:ElContext, id:i64) -> ElNode
 fn el_callback(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, id:i64, n:Node) -> ElExpr
   = let arg=md_node(s.m,ast_list_at(s.m.ast,n.b,0)) in
     let source=if ast_list_len(s.m.ast,n.b)==1 && arg.kind==n_var() then el_at(s.fn_index,arg.a) else -1 in
-    let captures=source>=0 && ast_flag(md_node(s.m,source),fl_lambda()) && ast_list_len(s.m.ast,md_node(s.m,source).h)>0 in
-    if captures && ast_list_len(s.m.ast,n.c)==0 then lm_closure(s,ctx,env,n,source) else
-    ; With type arguments (written by lm_closure only): that instance of the function.
+    let generic=source>=0 && ast_list_len(s.m.ast,md_node(s.m,source).h)>0 in
+    if generic && ast_flag(md_node(s.m,source),fl_lambda()) && ast_list_len(s.m.ast,n.c)==0 then lm_closure(s,ctx,env,n,source) else
+    ; With type arguments, function::<T>(name): that instance of a generic function.
+    let captures=generic && ast_list_len(s.m.ast,n.c)>0 in
     let types=if captures then el_type_list(s,ctx,n.c) else ElItems { state=s, ids=tx_ints() } in
     let made=if captures then el_function(types.state,ctx,n,source,types.ids) else ElNode { state=types.state, id=source } in
     let s=made.state in let target=made.id in if !s.m.ok then ElExpr { state=s, id=id, ty=-1 } else
@@ -386,6 +387,9 @@ fn el_call(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, id:i64, 
     else let name=md_str(s.m,n.a) in let first=el_at(lowered.types,0) in
     if tx_equal(name,"hash_key") || tx_equal(name,"key_equal") then el_hash(s,ctx,n,lowered.ids,first,tx_equal(name,"key_equal")) else
     if tx_equal(name,"to_text") then el_text(s,ctx,n,lowered.ids,first) else
+    ; value_unbox::<T>(pointer): the type argument is the result.
+    if tx_equal(name,"value_unbox") && ast_list_len(s.m.ast,n.c)==1 then
+      (let types=el_type_list(s,ctx,n.c) in let ty=el_at(types.ids,0) in el_expr_node(types.state,id,n with { b=args.id,c=-1,e=ty },ty)) else
     if ast_list_len(s.m.ast,n.c)>0 then el_expr_error(s,ctx.module,n,concat("unknown generic function ",name)) else
     if tx_equal(name,"adopt") then
       let reference=el_emit(s,el_kind(n_t_ref(),n) with { a=first }) in
@@ -396,7 +400,7 @@ fn el_call(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, id:i64, 
     let callback=el_at(env.types,el_local(s.m,env.names,n.a)) in let callback_type=md_node(s.m,callback) in
     let ty=if tx_equal(name,"set") || tx_equal(name,"push") || tx_equal(name,"concat") || tx_equal(name,"sort_small") then first
       else if tx_equal(name,"noop") then el_scalar(s,n_t_unit())
-      else if tx_equal(name,"null") || tx_equal(name,"data") || tx_equal(name,"addr") || tx_equal(name,"callback_address") then el_scalar(s,n_t_ptr())
+      else if tx_equal(name,"null") || tx_equal(name,"data") || tx_equal(name,"addr") || tx_equal(name,"callback_address") || tx_equal(name,"value_box") then el_scalar(s,n_t_ptr())
       else if tx_equal(name,"view") || tx_equal(name,"byte_uninit") || tx_equal(name,"byte_copy") || tx_equal(name,"byte_slice") ||
           tx_equal(name,"byte_write_le") || tx_equal(name,"handler_call") then s.bytes
       else if tx_equal(name,"byte_equal") || tx_equal(name,"key_equal") || tx_equal(name,"aes_hardware") || tx_equal(name,"aes_wide_hardware") || tx_equal(name,"ref_live") then el_scalar(s,n_t_bool())
@@ -822,21 +826,23 @@ fn el_construct(move s:ElState, borrow ctx:ElContext, n:Node, owner:i64, borrow 
     let resolved=el_record(bound.state,ctx.module,n,owner,bound.ids) in
     let ty=md_node(resolved.state.m,resolved.id) in let decl=md_node(resolved.state.m,el_find_type(resolved.state,ty.a).decl) in
     let slots=md_node(resolved.state.m,ast_list_at(resolved.state.m.ast,decl.g,tag)).b in
-    let fields=el_enum_values(resolved.state,ctx,n,decl.b,tag,slots,args) in let list=el_list(fields.state,fields.ids) in
+    let fields=el_enum_values(resolved.state,ctx,n,decl.b,tag,slots,args,tx_ints()) in let list=el_list(fields.state,fields.ids) in
     let made=el_emit(list.state,el_kind(n_reclit(),n) with { a=ty.a, b=list.id, h=1 }) in
     ElExpr { state=made.state, id=made.id, ty=resolved.id }
 ; slots is the alternative's field list (-1 for none): payload k goes to the
 ; field named by its k-th entry, every other field gets a zero value.
-fn el_enum_values(move s:ElState, borrow ctx:ElContext, at:Node, fields:i64, tag:i64, slots:i64, borrow args:Arr i64 _) -> ElItems
+; within: the types whose inactive storage is being written around this one.
+fn el_enum_values(move s:ElState, borrow ctx:ElContext, at:Node, fields:i64, tag:i64, slots:i64, borrow args:Arr i64 _, borrow within:Arr i64 _) -> ElItems
   = loop (i=0, out=ElItems { state=s, ids=tx_ints() }) while out.state.m.ok && i<ast_list_len(out.state.m.ast,fields)
       next (i+1,let field=md_node(out.state.m,ast_list_at(out.state.m.ast,fields,i)) in
         let payload=if slots<0 || i==0 then -1 else el_slot_pos(out.state.m,slots,field.a) in
         let value=if i==0 && tag>=0 then el_emit(out.state,el_num(tag,at))
           else if payload>=0 && payload<len(args) then ElNode { state=out.state, id=el_at(args,payload) }
-          else el_zero(out.state,ctx,field.b,at) in
+          else el_zero(out.state,ctx,field.b,at,within) in
         let init=el_emit(value.state,el_kind(n_finit(),at) with { a=field.a, b=value.id }) in
         ElItems { state=init.state, ids=push(out.ids,init.id) }) yield out
-fn el_zero(move s:ElState, borrow ctx:ElContext, id:i64, at:Node) -> ElNode
+fn el_zero_base(borrow m:Mods, id:i64) -> i64 = let ty=md_node(m,id) in if ty.kind==n_t_arr() then el_zero_base(m,ty.a) else if ty.kind==n_t_rec() then ty.a else -1
+fn el_zero(move s:ElState, borrow ctx:ElContext, id:i64, at:Node, borrow within:Arr i64 _) -> ElNode
   = let ty=md_node(s.m,id) in let k=ty.kind in
     if k==n_t_i64() then el_emit(s,el_num(0,at))
     else if k==n_t_u8() || k==n_t_bool() || k==n_t_f64() then
@@ -848,13 +854,17 @@ fn el_zero(move s:ElState, borrow ctx:ElContext, id:i64, at:Node) -> ElNode
       let name=el_name(s,if k==n_t_ptr() then "null" else "noop") in el_emit(name.state,el_kind(n_call(),at) with { a=name.id })
     else if k==n_t_fn() || k==n_t_ref() then
       let name=el_name(s,if k==n_t_fn() then "function_null" else "ref_null") in el_emit(name.state,el_kind(n_call(),at) with { a=name.id,e=id })
+    ; An array of a type that holds itself: its empty value is not written out
+    ; from the element's, which would never end.
+    else if k==n_t_arr() && el_has(within,el_zero_base(s.m,id)) then
+      let name=el_name(s,"array_null") in el_emit(name.state,el_kind(n_call(),at) with { a=name.id,e=id })
     else if k==n_t_arr() then
       let zero=el_emit(s,el_num(0,at)) in let binder=el_name(zero.state,"$empty") in
-      let elem=el_zero(binder.state,ctx,ty.a,at) in
+      let elem=el_zero(binder.state,ctx,ty.a,at,within) in
       el_emit(elem.state,el_kind(n_arrc(),at) with { a=binder.id, b=zero.id, c=zero.id, d=elem.id })
     else if k==n_t_rec() then
       let instance=el_find_type(s,ty.a) in let decl=md_node(s.m,instance.decl) in
-      let fields=el_enum_values(s,ctx,at,decl.b,-1,-1,tx_ints()) in let list=el_list(fields.state,fields.ids) in
+      let fields=el_enum_values(s,ctx,at,decl.b,-1,-1,tx_ints(),push(within,ty.a)) in let list=el_list(fields.state,fields.ids) in
       el_emit(list.state,el_kind(n_reclit(),at) with { a=ty.a, b=list.id, h=1 })
     else ElNode { state=el_fail(s,ctx.module,at,concat("cannot create inactive alternative storage for ",dp_type(tx_empty(),s.m.ast,id))), id=-1 }
 
@@ -1009,7 +1019,7 @@ fn el_propagate(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, at:
     let success=el_emit(payload.state,el_kind(if owner then n_using() else n_let(),at) with { a=at.a, b=payload.id, c=body.id }) in
     let error=el_match_field(success.state,name.id,from.err_field.a,at) in
     let slots=md_node(error.state.m,ast_list_at(error.state.m.ast,target.decl.g,target.err_tag)).b in
-    let fields=el_enum_values(error.state,ctx,at,target.decl.b,target.err_tag,slots,push(tx_ints(),error.id)) in
+    let fields=el_enum_values(error.state,ctx,at,target.decl.b,target.err_tag,slots,push(tx_ints(),error.id),tx_ints()) in
     let list=el_list(fields.state,fields.ids) in
     let failed=el_emit(list.state,el_kind(n_reclit(),at) with { a=target.decl.a, b=list.id, h=1 }) in
     let tag=md_node(failed.state.m,ast_list_at(failed.state.m.ast,from.decl.b,0)).a in

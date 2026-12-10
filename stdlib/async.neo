@@ -1,5 +1,6 @@
 import "std:io"
 import "std:time"
+import "std:option"
 ; Structured owners for cooperative byte-result tasks. Lexical resource frames
 ; stay live while waiting; dropping an unfinished owner cancels and detaches it.
 resource type AsyncBytes = {token:i64} drop async_bytes_release
@@ -33,3 +34,68 @@ effect(process) fn async_stats()->AsyncStats
 
 effect(process) fn async_yield()->unit = rt_fiber_yield()
 effect(time,process) fn async_checkpoint()->unit = rt_fiber_checkpoint()
+
+; Tasks with typed values. async_task runs function(argument) as a task and
+; async_await::<R> gives its result, of the function's result type R: records,
+; enums, arrays and numbers pass as they are, with nothing encoded. The
+; argument and the result are moved, not copied: an array in them is the same
+; storage on both sides.
+;
+;   using job=async_task(function(resize),Picture { pixels=pixels, width=640 },deadline) in
+;   let done=async_await::<Picture>(job,deadline) in match done.value { Some(picture) => ..., None => ... }
+;
+; The function is a named effect function of one parameter (make a record for
+; more). The argument's type is checked when the program is compiled. The
+; type written at async_await is checked when it runs, against the type the
+; task was started with: another type gives ok false, error.code 22, and the
+; result stays to be taken. A result is taken once: a second await has ok
+; false, error.code 2. Dropping the owner cancels the task as for byte tasks;
+; an argument that was never used and a result that was never taken are
+; released then. Resources (files, sockets) must not be passed: open them
+; inside the task.
+type AsyncCall<A,R> = { function:Effect<fs,net,env,time,process>(A)->R, argument:A }
+type AsyncValue<R> = { ok:bool, value:Option<R>, error:Error }
+; The shared cell at `cell`: 0 not started / 1 running / 2 finished at 0, the
+; owner let go at 8, the boxed result at 16, the boxed call at 24, and at 32
+; the address of the function that releases a result of the task's type,
+; which is what names the type when it runs.
+resource type AsyncTask = { token:i64, cell:i64, discard:Effect<fs,net,env,time,process>(i64)->i64, forget:Effect<fs,net,env,time,process>(i64)->i64 } drop async_task_release
+private fn async_let_go<T>(move value:T) -> i64 = 0
+private effect(fs,net,env,time,process) fn async_forget<R>(address:i64) -> i64
+  = let box=ptr_from_i64(address) in let value=value_unbox::<R>(box) in let freed=ax_release(box) in async_let_go(value)
+private effect(fs,net,env,time,process) fn async_discard<A,R>(address:i64) -> i64
+  = let box=ptr_from_i64(address) in let call=value_unbox::<AsyncCall<A,R>>(box) in let freed=ax_release(box) in async_let_go(call)
+private effect(fs,net,env,time,process) fn async_enter<A,R>(packed:Arr u8 n) -> Arr u8 _
+  = let cell=ptr_from_i64(byte_read_le(packed,0,8)) in let box=load_ptr(cell,24) in let started=store_i64(cell,0,1) in
+    let call=value_unbox::<AsyncCall<A,R>>(box) in let freed=ax_release(box) in
+    let invoke=call.function in let result=invoke(call.argument) in
+    if load_i64(cell,8)!=0 then (let gone=async_let_go(result) in let freed=ax_release(cell) in "") else
+    let stored=store_ptr(cell,16,value_box(result)) in let finished=store_i64(cell,0,2) in ""
+effect(fs,net,env,time,process) fn async_task<A,R>(function:Effect<fs,net,env,time,process>(A)->R,argument:A,deadline:i64) -> AsyncTask
+  = let cell=ax_alloc(40) in let clear=memset(cell,i32(0),40) in
+    let boxed=store_ptr(cell,24,value_box(AsyncCall::<A,R> { function=function, argument=argument })) in
+    let named=store_ptr(cell,32,callback_address(function::<R>(async_forget))) in
+    let address=ptr_to_i64(cell) in let packed=arr(i in 0..8) u8(bit_and(shift_right(address,8*i),255)) in
+    AsyncTask { token=rt_fiber_spawn(callback_address(function::<A,R>(async_enter)),packed,deadline), cell=address,
+      discard=function::<A,R>(async_discard), forget=function::<R>(async_forget) }
+private effect(fs,net,env,time,process) fn async_task_release(task:AsyncTask) -> unit
+  = let cell=ptr_from_i64(task.cell) in let released=rt_fiber_release(task.token) in let state=load_i64(cell,0) in
+    if state==1 then store_i64(cell,8,1) else
+    let discard=task.discard in let forget=task.forget in
+    let gone=if state==0 then discard(ptr_to_i64(load_ptr(cell,24))) else if load_ptr(cell,16)==null() then 0 else forget(ptr_to_i64(load_ptr(cell,16))) in
+    ax_release(cell)
+effect(process) fn async_task_status(task:AsyncTask) -> IntResult
+  = if task.token<0 then int_error(0-task.token,"Async task admission failed",0) else
+    let job=rt_fiber_lookup(task.token) in if job==null() then int_error(9,"Async task is no longer live",0) else int_ok(if load_i64(job,248)==3 then 1 else 0)
+effect(process) fn async_task_cancel(task:AsyncTask) -> unit = rt_fiber_cancel(task.token)
+private fn async_no_value<R>(code:i64,message:Arr u8 _) -> AsyncValue<R> = AsyncValue::<R> { ok=false, value=None::<R>(), error=Error { code=code, message=message, position=0 } }
+effect(fs,net,env,time,process) fn async_await<R>(task:AsyncTask,deadline:i64) -> AsyncValue<R>
+  = if task.token<0 then async_no_value::<R>(0-task.token,"Async task admission failed") else
+    let cell=ptr_from_i64(task.cell) in
+    if load_ptr(cell,32)!=callback_address(function::<R>(async_forget)) then async_no_value::<R>(22,"The task's result is of another type") else
+    let result=rt_fiber_await(task.token,deadline) in
+    if result<0 then async_no_value::<R>(0-result,"Async task failed or was cancelled") else
+    let box=load_ptr(cell,16) in
+    if box==null() then async_no_value::<R>(2,"The task's result was already taken") else
+    let cleared=store_ptr(cell,16,null()) in let value=value_unbox::<R>(box) in let freed=ax_release(box) in
+    AsyncValue::<R> { ok=true, value=Some(value), error=no_error() }

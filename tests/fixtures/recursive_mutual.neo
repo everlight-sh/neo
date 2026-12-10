@@ -1,0 +1,5 @@
+import "std:option"
+; Nor through another type, when no array or Box stands between.
+type Folder = { name:Arr u8 _, first:Entry }
+type Entry = { size:i64, parent:Option<Folder> }
+effect fn main() -> i64 = 0

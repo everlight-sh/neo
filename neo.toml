@@ -300,6 +300,28 @@ stdout="start\n"
 exit=1
 
 [[test]]
+name="recursive-types"
+file="tests/fixtures/recursive_types.neo"
+stdout="recursive types OK\n"
+
+[[test]]
+name="recursive-type-held-directly-is-refused"
+file="tests/fixtures/recursive_direct.neo"
+reject=true
+diagnostic="recursive value type List is not finite (List holds List)"
+
+[[test]]
+name="recursive-types-through-each-other-are-refused"
+file="tests/fixtures/recursive_mutual.neo"
+reject=true
+diagnostic="Option holds Folder holds Entry holds Option"
+
+[[test]]
+name="async-typed"
+file="tests/fixtures/async_typed.neo"
+stdout="42\n"
+
+[[test]]
 name="async-limits"
 file="tests/fixtures/async_limits.neo"
 stdout="async limits OK\n"
@@ -448,4 +470,24 @@ stdout="capturing functions OK\n"
 name="mailbox"
 file="tests/fixtures/mailbox.neo"
 stdout="mailbox OK\n"
+
+[[test]]
+name="ed25519"
+file="tests/fixtures/ed25519.neo"
+stdout="Ed25519 OK e41adc01b8630a06b52148b1f74d4f720af2cfc33d4999b9511dbe8b999fdbf6\n"
+
+[[test]]
+name="stdlib-csv"
+file="tests/fixtures/csv.neo"
+stdout="csv OK\n"
+
+[[test]]
+name="stdlib-yaml"
+file="tests/fixtures/yaml.neo"
+stdout="yaml OK\n"
+
+[[test]]
+name="aes256"
+file="tests/fixtures/aes256.neo"
+stdout="AES-256 OK 962e6c5b87aea32a37cf8cd26e00234749b2a0fd32daa4b325276ca0df837067\n"
 

@@ -1,0 +1,8 @@
+; A value kept apart from the value that holds it, so that a type can hold
+; itself: enum List { Nil, Cons(i64, Box<List>) }. A value cannot contain
+; itself directly (it would have no size), but it can contain an array of
+; itself or a Box of itself. A Box is shared like an array: copying it copies
+; a reference, and nothing changes what it holds.
+sealed type Box<T> = { held:Arr T _ }
+fn box<T>(value:T) -> Box<T> = Box::<T> { held=arr(i in 0..1) value }
+fn unbox<T>(borrow boxed:Box<T>) -> T = let held=boxed.held in check len(held)==1 in held[0]

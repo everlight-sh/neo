@@ -2,7 +2,8 @@
 ; commands: neo fmt keeps tokens, comments and literal spelling, normalizes
 ; generic scopes, operators and trailing whitespace, is idempotent and leaves
 ; a file with a multi-line string literal alone; neo init creates a project
-; whose manifest names src/main.neo and refuses a directory that is not empty.
+; whose manifest names src/main.neo and refuses a directory that is not empty;
+; neo doc writes the public declarations of a file with their comments.
 import "std:io"
 import "../support/driver.neo"
 import "../support/runtime.neo"
@@ -41,4 +42,14 @@ effect fn main() -> unit
     let f=dv_expect(pf_kind(pt_join(sample,"src/main.neo"),false)==8,"neo init did not create src/main.neo") in
     let again=tp_neo(tools,push(push(md_words(),"init"),sample)) in
     let g=dv_expect(again.ok && again.code!=0,"neo init accepted a directory that is not empty") in
+    ; neo doc: public declarations with their comments as Markdown; private ones and impl blocks are left out.
+    let documented=pt_join(dir,"documented.neo") in let written=ru_write(documented,"; A small module.\n;\n;   let x=twice(4) in x\n\nimport \"std:strings\"\n; Twice a number.\n; Never overflows below 2^62.\nfn twice(value:i64) -> i64 = value*2\nprivate fn hidden(value:i64) -> i64 = value\n; A closed pair.\nsealed type Pair<T> = { left:T, right:T }\nenum Shade { Dark, Light(i64) }\neffect(fs) fn long(a:i64,\n                   b:i64) -> i64\n  = if a>=b then a else b\nimpl Named for Shade { fn name(self:Shade) -> i64 = 0 }\n") in
+    let doc=tp_neo(tools,push(push(md_words(),"doc"),documented)) in
+    let wanted=concat("# ",documented,"\n\nA small module.\n\n```neo\nlet x=twice(4) in x\n```\n\n## Types\n\n### `Pair`\n\n```neo\nsealed type Pair<T>\n```\n\nA closed pair.\n\n### `Shade`\n\n```neo\nenum Shade { Dark, Light(i64) }\n```\n\n## Functions\n\n### `twice`\n\n```neo\nfn twice(value:i64) -> i64\n```\n\nTwice a number.\nNever overflows below 2^62.\n\n### `long`\n\n```neo\neffect(fs) fn long(a:i64,\n                   b:i64) -> i64\n```\n\n") in
+    let h=dv_expect(doc.ok && doc.code==0 && tx_equal(doc.output,wanted),concat("neo doc output: ",tx_repr(doc.output,true))) in
+    let target=pt_join(dir,"api.md") in
+    let saved=tp_neo(tools,push(push(push(push(md_words(),"doc"),dir),"-o"),target)) in
+    let i=dv_expect(saved.ok && saved.code==0 && len(saved.output)==0 && ru_contains(dv_read(target),wanted) && ru_contains(dv_read(target),"generic.neo"),"neo doc -o did not write every file of the directory") in
+    let none=tp_neo(tools,push(push(md_words(),"doc"),pt_join(dir,"absent.neo"))) in
+    let j=dv_expect(none.ok && none.code!=0,"neo doc accepted a file that does not exist") in
     let cleaned=dv_clean(dir) in let shown=print_out("project tooling OK\n") in noop()

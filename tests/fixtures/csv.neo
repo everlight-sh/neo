@@ -1,0 +1,50 @@
+; std:csv: reading and writing. Prints "csv OK"; otherwise the failing cases.
+import "std:csv"
+import "std:strings"
+import "std:io"
+; The table as text: fields in brackets, rows separated by a bar.
+fn shape(borrow table:CsvTable) -> Arr u8 _
+  = loop (row=0, out="") while row<csv_rows(table)
+      next (row+1,concat(out,if row==0 then "" else "|",
+        loop (i=0, line="") while i<csv_width(table,row) next (i+1,concat(line,"[",csv_cell(table,row,i),"]")) yield line)) yield out
+fn reads(borrow name:Arr u8 _, borrow doc:Arr u8 _, borrow expected:Arr u8 _) -> Arr u8 _
+  = let table=csv_parse(doc) in
+    if !table.ok then concat(name,": line ",int_text(table.line),": ",table.message,"\n") else
+    if str_equal(shape(table),expected) then "" else concat(name,": got ",shape(table),"\n")
+fn refuses(borrow name:Arr u8 _, borrow doc:Arr u8 _, line:i64, borrow fragment:Arr u8 _) -> Arr u8 _
+  = let table=csv_parse(doc) in
+    if table.ok then concat(name,": accepted ",shape(table),"\n") else
+    if table.line==line && str_find(table.message,fragment).present then "" else concat(name,": line ",int_text(table.line),": ",table.message,"\n")
+fn check_that(borrow name:Arr u8 _, fine:bool) -> Arr u8 _ = if fine then "" else concat(name,"\n")
+effect(fs) fn main() -> unit
+  = let doc="name,qty,note\r\nbolt,12,\"M6, zinc\"\r\n\"nut \"\"hex\"\"\",7,\r\n\"two\nlines\",,x\r\n" in
+    let table=csv_parse(doc) in let again=csv_parse(csv_text(table,44)) in let tabs=csv_parse_with("a\tb,c\t\"d\te\"\n",9) in
+    let failed=concat(
+      reads("empty","",""),
+      reads("one","a","[a]"),
+      reads("plain","a,b,c\n1,2,3\n","[a][b][c]|[1][2][3]"),
+      reads("crlf","a,b\r\nc,d\r\n","[a][b]|[c][d]"),
+      reads("no last line end","a,b\nc,d","[a][b]|[c][d]"),
+      reads("empty fields",",a,,\n,\n","[][a][][]|[][]"),
+      reads("last field empty at end","a,","[a][]"),
+      reads("blank lines skipped","a\n\n\r\nb\n\n","[a]|[b]"),
+      reads("quoted empty kept","\"\"\na\n","[]|[a]"),
+      reads("quotes","\"a,b\",\"c\"\"d\",\"e\nf\"\n","[a,b][c\"d][e\nf]"),
+      reads("spaces kept"," a , b \n","[ a ][ b ]"),
+      reads("quote inside plain","a\"b,c\n","[a\"b][c]"),
+      reads("ragged","a\nb,c,d\ne,f\n","[a]|[b][c][d]|[e][f]"),
+      reads("byte order mark","\xef\xbb\xbfa,b\n","[a][b]"),
+      reads("utf8","caf\xc3\xa9,\xe6\x97\xa5\n","[caf\xc3\xa9][\xe6\x97\xa5]"),
+      refuses("open quote","a,b\n\"c,d\ne\n",2,"not closed"),
+      refuses("after quote","a\n\"b\"c\n",2,"after a closing quote"),
+      refuses("after quote on a later line","\"a\nb\"x\n",2,"after a closing quote"),
+      check_that("document",table.ok && str_equal(shape(table),"[name][qty][note]|[bolt][12][M6, zinc]|[nut \"hex\"][7][]|[two\nlines][][x]")),
+      check_that("accessors",csv_rows(table)==4 && csv_width(table,1)==3 && str_equal(csv_cell(table,2,0),"nut \"hex\"") && len(csv_cell(table,9,0))==0 &&
+        len(csv_cell(table,1,3))==0 && csv_column(table,"qty")==1 && csv_column(table,"none")==-1 && len(csv_row(table,1))==3 && csv_width(table,4)==0),
+      check_that("written text",str_equal(csv_text(table,44),doc)),
+      check_that("round trip",again.ok && str_equal(shape(again),shape(table))),
+      check_that("fields",str_equal(csv_field("plain",44),"plain") && str_equal(csv_field("a,b",44),"\"a,b\"") && str_equal(csv_field("a\"b\"",44),"\"a\"\"b\"\"\"") &&
+        str_equal(csv_field(" pad",44),"\" pad\"") && str_equal(csv_field("a;b",59),"\"a;b\"") && str_equal(csv_field("a,b",59),"a,b") && str_equal(csv_field("",44),"")),
+      check_that("tabs",tabs.ok && str_equal(shape(tabs),"[a][b,c][d\te]")),
+      check_that("bad separator",!csv_parse_with("a",34).ok && !csv_parse_with("a",10).ok)) in
+    let shown=print_out(if len(failed)==0 then "csv OK\n" else failed) in noop()

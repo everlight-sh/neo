@@ -1,0 +1,89 @@
+import "std:strings"
+
+; CSV (RFC 4180) read into a table and written back.
+;
+; csv_parse(text) reads a whole document with commas; csv_parse_with takes the
+; separator byte (9 for tabs, 59 for semicolons). A field in double quotes may
+; hold the separator, line ends and doubled quotes (""). Rows end with LF or
+; CRLF; a missing line end after the last row is fine; lines with nothing on
+; them are skipped; a UTF-8 byte order mark at the start is dropped. Rows may
+; have different numbers of fields. Fields are bytes as written: no trimming,
+; no numbers.
+;
+; On error ok is false, line is the 1-based line where the field began and
+; message says what is wrong: a quote that never closes, or text after a
+; closing quote.
+;
+; Reading: csv_rows(table), csv_width(table,row), csv_cell(table,row,column)
+; ("" outside the table), csv_row(table,row), csv_column(table,name) (the
+; index of a name in the first row, or -1).
+; Writing: csv_field(value,separator) quotes a field when it needs it,
+; csv_line(fields,separator) is one row with CRLF, csv_text(table,separator)
+; the whole table.
+type CsvTable = { ok:bool, cells:Arr Arr u8 _ _, ends:Arr i64 _, line:i64, message:Arr u8 _ }
+type CsvScan = { at:i64, cells:Arr Arr u8 _ _, ends:Arr i64 _, held:i64, line:i64, quoted:bool, ok:bool, message:Arr u8 _ }
+type CsvQuoted = { i:i64, out:Arr u8 _, closed:bool, lines:i64 }
+private fn csv_byte(borrow text:Arr u8 n, i:i64) -> i64 = if i>=0 && i<n then i64(text[i]) else -1
+; The end of an unquoted field: the separator, a line end or the end of the text.
+private fn csv_plain_end(borrow text:Arr u8 n, from:i64, separator:i64) -> i64
+  = loop (i=from) while i<n && csv_byte(text,i)!=separator && csv_byte(text,i)!=10 && csv_byte(text,i)!=13 next (i+1) yield i
+; A quoted field from the byte after its opening quote.
+private fn csv_quoted(borrow text:Arr u8 n, from:i64) -> CsvQuoted
+  = loop (q=CsvQuoted { i=from, out="", closed=false, lines=0 }) while !q.closed && q.i<n
+      next (let stop=loop (j=q.i, lines=0) while j<n && csv_byte(text,j)!=34 next (j+1,if csv_byte(text,j)==10 then lines+1 else lines) yield j in
+        let lines=loop (j=q.i, lines=0) while j<stop next (j+1,if csv_byte(text,j)==10 then lines+1 else lines) yield lines in
+        if stop>=n then CsvQuoted { i=n, out=q.out, closed=false, lines=q.lines+lines } else
+        if csv_byte(text,stop+1)==34 then CsvQuoted { i=stop+2, out=concat(q.out,str_slice(text,q.i,stop+1)), closed=false, lines=q.lines+lines } else
+        CsvQuoted { i=stop+1, out=concat(q.out,str_slice(text,q.i,stop)), closed=true, lines=q.lines+lines }) yield q
+; After a field that stopped at `stop`: past a separator the row goes on; past a line end, or at the end of the text, it is complete.
+private fn csv_after(borrow text:Arr u8 n, move s:CsvScan, value:Arr u8 _, stop:i64, separator:i64, lines:i64) -> CsvScan
+  = let c=csv_byte(text,stop) in let blank=s.held==0 && len(value)==0 && !s.quoted && c!=separator in
+    let cells=if blank then s.cells else push(s.cells,value) in let held=if blank then 0 else s.held+1 in
+    if c==separator then
+      (if stop+1>=n then s with { at=n, cells=push(cells,""), ends=push(s.ends,len(cells)+1), held=0, line=s.line+lines, quoted=false }
+       else s with { at=stop+1, cells=cells, held=held, line=s.line+lines, quoted=false }) else
+    let onward=if c==13 && csv_byte(text,stop+1)==10 then stop+2 else if c<0 then n else stop+1 in
+    s with { at=onward, cells=cells, ends=if held==0 then s.ends else push(s.ends,len(cells)), held=0, line=s.line+lines+(if c<0 then 0 else 1), quoted=false }
+private fn csv_step(borrow text:Arr u8 n, move s:CsvScan, separator:i64) -> CsvScan
+  = if csv_byte(text,s.at)!=34 then
+      let stop=csv_plain_end(text,s.at,separator) in csv_after(text,s,str_slice(text,s.at,stop),stop,separator,0) else
+    let q=csv_quoted(text,s.at+1) in
+    if !q.closed then s with { ok=false, message="a quoted field is not closed" } else
+    let c=csv_byte(text,q.i) in
+    if c>=0 && c!=separator && c!=10 && c!=13 then s with { ok=false, line=s.line+q.lines, message="text after a closing quote" } else
+    csv_after(text,s with { quoted=true },q.out,q.i,separator,q.lines)
+fn csv_parse_with(borrow text:Arr u8 n, separator:i64) -> CsvTable
+  = let start=if csv_byte(text,0)==239 && csv_byte(text,1)==187 && csv_byte(text,2)==191 then 3 else 0 in
+    let none=arr(i in 0..0) "" in
+    if separator<0 || separator>255 || separator==34 || separator==10 || separator==13 then
+      CsvTable { ok=false, cells=none, ends=arr(i in 0..0) 0, line=0, message="the separator cannot be a quote or a line end" } else
+    let s=loop (s=CsvScan { at=start, cells=none, ends=arr(i in 0..0) 0, held=0, line=1, quoted=false, ok=true, message="" }) while s.ok && s.at<n
+      next (csv_step(text,s,separator)) yield s in
+    CsvTable { ok=s.ok, cells=s.cells, ends=s.ends, line=if s.ok then 0 else s.line, message=s.message }
+fn csv_parse(borrow text:Arr u8 n) -> CsvTable = csv_parse_with(text,44)
+fn csv_rows(borrow table:CsvTable) -> i64 = len(table.ends)
+private fn csv_first(borrow table:CsvTable, row:i64) -> i64 = if row>0 && row<=len(table.ends) then table.ends[row-1] else 0
+private fn csv_last(borrow table:CsvTable, row:i64) -> i64 = if row>=0 && row<len(table.ends) then table.ends[row] else csv_first(table,row)
+fn csv_width(borrow table:CsvTable, row:i64) -> i64 = if row<0 || row>=len(table.ends) then 0 else csv_last(table,row)-csv_first(table,row)
+fn csv_cell(borrow table:CsvTable, row:i64, column:i64) -> Arr u8 _
+  = let at=csv_first(table,row)+column in
+    if row<0 || row>=len(table.ends) || column<0 || at>=csv_last(table,row) || at<0 || at>=len(table.cells) then "" else str_slice(table.cells[at],0,len(table.cells[at]))
+fn csv_row(borrow table:CsvTable, row:i64) -> Arr Arr u8 _ _
+  = let width=csv_width(table,row) in arr(i in 0..(if width>0 then width else 0)) csv_cell(table,row,i)
+fn csv_column(borrow table:CsvTable, borrow name:Arr u8 _) -> i64
+  = loop (i=0, found=-1) while found<0 && i<csv_width(table,0) next (i+1,if str_equal(csv_cell(table,0,i),name) then i else -1) yield found
+fn csv_field(borrow value:Arr u8 n, separator:i64) -> Arr u8 _
+  = let quotes=loop (i=0, count=0) while i<n next (i+1,if csv_byte(value,i)==34 then count+1 else count) yield count in
+    let special=loop (i=0, found=false) while !found && i<n
+      next (i+1,let c=csv_byte(value,i) in c==separator || c==34 || c==10 || c==13) yield found in
+    let edge=n>0 && (csv_byte(value,0)==32 || csv_byte(value,n-1)==32) in
+    if !special && !edge then str_slice(value,0,n) else
+    if quotes==0 then concat("\"",value,"\"") else
+    loop (i=0, from=0, out="\"") while i<=n
+      next (i+1,if csv_byte(value,i)==34 then i else from,
+        if i==n then concat(out,str_slice(value,from,n),"\"") else if csv_byte(value,i)==34 then concat(out,str_slice(value,from,i+1)) else out) yield out
+fn csv_line(borrow fields:Arr Arr u8 _ n, separator:i64) -> Arr u8 _
+  = check separator>=0 && separator<=255 in let mark=arr(i in 0..1) u8(separator) in
+    loop (i=0, out="") while i<n next (i+1,check i>=0 in concat(out,if i==0 then "" else mark,csv_field(fields[i],separator))) yield concat(out,"\r\n")
+fn csv_text(borrow table:CsvTable, separator:i64) -> Arr u8 _
+  = loop (row=0, out="") while row<csv_rows(table) next (row+1,concat(out,csv_line(csv_row(table,row),separator))) yield out
