@@ -1,0 +1,31 @@
+import "std:io"
+; An HTTP server whose handler receives a value from the code that started it.
+;
+;   type Api = { name:Arr u8 _, inbox:MailboxSender }
+;   effect(fs,net,env,time,process) fn handle(api:Api, request:Arr u8 n) -> Arr u8 _ = ...
+;   let result=serve_with(8080,Api { name="core", inbox=mailbox_sender(box) },function(handle)) in ...
+;
+; serve_with(port,context,handler) serves as serve_effect does (the same
+; workers, limits, options and shutdown) and calls handler(context,request)
+; for each request. The handler is declared effect(fs,net,env,time,process),
+; whatever it uses. The context is any plain value: records, arrays, numbers,
+; a MailboxSender of std:mailbox. The server forks its workers, so each has
+; its own copy, taken when serve_with is called: nothing a handler does to
+; its context is seen by another request, and what the context names must
+; live across a fork (a mailbox does; a task or an open file of the parent
+; does not). A resource cannot be the context; pass a plain handle to it.
+; One serve_with per process: a second call while one runs returns -16.
+type ServeWith<C> = { context:C, handler:Effect<fs,net,env,time,process>(C,Arr u8 _)->Arr u8 _ }
+; The boxed ServeWith is at runtime state word 1848, which a fork keeps. The
+; workers share the box and what it holds, so a request reads a copy and never
+; takes or frees it: only serve_with, when the server has stopped, does.
+private effect(fs,net,env,time,process) fn serve_with_enter<C>(request:Arr u8 n) -> Arr u8 _
+  = let held=value_peek::<ServeWith<C>>(load_ptr(runtime_state(),1848)) in
+    let context=held.context in let invoke=held.handler in invoke(context,request)
+effect(fs,net,env,time,process) fn serve_with<C>(port:i64,context:C,handler:Effect<fs,net,env,time,process>(C,Arr u8 _)->Arr u8 _) -> i64
+  = if load_ptr(runtime_state(),1848)!=null() then -16 else
+    let kept=store_ptr(runtime_state(),1848,value_box(ServeWith::<C> { context=context, handler=handler })) in
+    let result=ax_serve_shared(port,callback_address(function::<C>(serve_with_enter))) in
+    let box=load_ptr(runtime_state(),1848) in let held=value_unbox::<ServeWith<C>>(box) in let freed=ax_release(box) in
+    let cleared=store_ptr(runtime_state(),1848,null()) in let gone=serve_with_let_go(held) in result
+private fn serve_with_let_go<T>(move value:T) -> i64 = 0

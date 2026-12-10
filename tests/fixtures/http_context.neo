@@ -1,0 +1,40 @@
+; serve_with: the handler of an HTTP server receives a record from the code
+; that started it, and posts to a mailbox that the starting process reads.
+; The server runs in a fork of this process with two workers.
+import "std:http_context"
+import "std:mailbox"
+import "std:cancel"
+import "std:io"
+import "std:net"
+import "../../bench/http/probe.neo"
+import "std:socket"
+import "std:strings"
+import "std:time"
+type Api = { name:Arr u8 _, limits:Arr i64 _, inbox:MailboxSender }
+fn reply(borrow body:Arr u8 _) -> Arr u8 _ = concat("HTTP/1.1 200 OK\r\nContent-Length: ",int_text(len(body)),"\r\n\r\n",body)
+effect(fs,net,env,time,process) fn handle(api:Api, request:Arr u8 n) -> Arr u8 _
+  = let end=str_find(request," HTTP/") in let line=if end.present then str_slice(request,0,end.value) else "?" in
+    let posted=mailbox_post(api.inbox,line) in
+    reply(concat(api.name," ",int_text(len(api.limits))," ",int_text(if len(api.limits)==3 then api.limits[2] else -1)," ",if posted.ok then "posted" else "lost"))
+type Seen = { count:i64, marks:Arr i64 _, good:bool }
+fn note(move s:Seen, borrow got:BytesResult) -> Seen
+  = let number=if got.ok && str_starts(got.value,"GET /thread/") then int_parse(str_slice(got.value,12,len(got.value))) else int_error(22,"",0) in
+    if !number.ok || number.value<0 || number.value>=len(s.marks) then s with { good=false } else
+    let marks=s.marks in Seen { count=s.count+1, marks=arr(k in 0..len(marks)) if k==number.value then marks[k]+1 else marks[k], good=true }
+effect(fs,net,env,time,process,unsafe) fn main() -> unit
+  = using stop=new_cancellation() in using box=new_mailbox(64) in
+    let port=hp_port() in let forked=process_fork() in check forked.ok in
+    if forked.value==0 then
+      let result=serve_with(port,Api { name="core", limits=arr(i in 0..3) i*100, inbox=mailbox_sender(box) },function(handle)) in process_exit(if result==0 then 0 else 1)
+    else
+    let ready=hp_wait(port) in
+    let replies=loop (i=0, good=0) while i<40 next (i+1,let got=hp_get(port,concat("/thread/",int_text(i))) in if got.status==200 && str_equal(got.body,"core 3 200 posted") then good+1 else good) yield good in
+    let deadline=deadline_after(10000) in
+    ; Each request's line arrives once; two workers may interleave, so count them by number.
+    let seen=loop (s=Seen { count=0, marks=arr(k in 0..40) 0, good=true }) while s.good && s.count<40 next (note(s,mailbox_receive(box,deadline.value,stop))) yield s in
+    let once=loop (k=0, once=seen.good) while once && k<len(seen.marks) next (k+1,check k>=0 in seen.marks[k]==1) yield once in
+    let empty=mailbox_try_receive(box) in
+    let stopped=rt_kill(forked.value,15) in let waited=process_wait(forked.value) in
+    let fine=ready && replies==40 && once && !empty.ok && stopped==0 && waited.ok in
+    let shown=if fine then print_out("serve_with OK\n") else print_error(concat("serve_with failed: ready ",if ready then "1" else "0"," replies ",int_text(replies)," seen ",if once then "1" else "0"," exit ",int_text(waited.value),"\n")) in
+    if fine then noop() else process_exit(1)

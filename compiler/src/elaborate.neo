@@ -388,7 +388,7 @@ fn el_call(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, id:i64, 
     if tx_equal(name,"hash_key") || tx_equal(name,"key_equal") then el_hash(s,ctx,n,lowered.ids,first,tx_equal(name,"key_equal")) else
     if tx_equal(name,"to_text") then el_text(s,ctx,n,lowered.ids,first) else
     ; value_unbox::<T>(pointer): the type argument is the result.
-    if tx_equal(name,"value_unbox") && ast_list_len(s.m.ast,n.c)==1 then
+    if (tx_equal(name,"value_unbox") || tx_equal(name,"value_peek")) && ast_list_len(s.m.ast,n.c)==1 then
       (let types=el_type_list(s,ctx,n.c) in let ty=el_at(types.ids,0) in el_expr_node(types.state,id,n with { b=args.id,c=-1,e=ty },ty)) else
     if ast_list_len(s.m.ast,n.c)>0 then el_expr_error(s,ctx.module,n,concat("unknown generic function ",name)) else
     if tx_equal(name,"adopt") then

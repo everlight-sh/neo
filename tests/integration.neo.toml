@@ -101,6 +101,14 @@ file = "fixtures/http_integration.neo"
 stdout = "HTTP integration OK\n"
 timeout = 30
 
+# serve_with: a record and a mailbox sender reach the handlers of two forked workers.
+[[test]]
+name = "http-handler-context-and-mailbox"
+file = "fixtures/http_context.neo"
+stdout = "serve_with OK\n"
+env.NEO_THREADS = "2"
+timeout = 60
+
 [[test]]
 name = "sha256-binary-stream"
 file = "fixtures/sha256_stdin.neo"

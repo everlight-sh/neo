@@ -451,12 +451,13 @@ fn tc_type_value(borrow m:Mods, id:i64) -> TcResult = tc_success(tc_decl_type(m,
 ; value_box(value) moves a value of any type to the heap and gives its
 ; address; value_unbox::<T>(address) takes it back. Nothing checks that the
 ; address holds a T or that it is taken once: for the standard library.
+; value_peek::<T>(address) reads a copy and leaves the value where it is.
 fn tc_box(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, at:i64, n:Node, borrow name:Arr u8 _) -> TcResult
   = let gate=tc_need_effect(env,at,name,32) in if gate.value.ty<=0 then gate else
     if ast_list_len(m.ast,n.b)!=1 then tc_error(at,concat(name," takes one argument")) else
     let arg=tc_infer(m,fns,env,ast_list_at(m.ast,n.b,0)) in if arg.value.ty<=0 then arg else
     if tx_equal(name,"value_box") then tc_type(n_t_ptr()) else
-    if arg.value.ty!=n_t_ptr() || n.e<0 then tc_error(at,"value_unbox::<T> takes an address") else tc_type_value(m,n.e)
+    if arg.value.ty!=n_t_ptr() || n.e<0 then tc_error(at,concat(name,"::<T> takes an address")) else tc_type_value(m,n.e)
 
 fn tc_indirect(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, at:i64, n:Node, borrow binding:TcValue) -> TcResult
   = let signature=md_node(m,binding.record) in
@@ -527,7 +528,7 @@ fn tc_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, at:i64, n:Node
     else if tx_equal(name,"function") || tx_equal(name,"function_null") || tx_equal(name,"callback_address") then tc_callback(m,fns,env,at,n,name)
     else if tx_equal(name,"adopt") || tx_equal(name,"borrow_ref") || tx_equal(name,"ref_live") ||
       tx_equal(name,"ref_release") || tx_equal(name,"ref_null") then tc_arena(m,fns,env,at,n,name)
-    else if tx_equal(name,"value_box") || tx_equal(name,"value_unbox") then tc_box(m,fns,env,at,n,name)
+    else if tx_equal(name,"value_box") || tx_equal(name,"value_unbox") || tx_equal(name,"value_peek") then tc_box(m,fns,env,at,n,name)
     else if tx_equal(name,"array_null") then
       if n.e>=0 && md_node(m,n.e).kind==n_t_arr() && count==0 then tc_type_value(m,n.e) else tc_error(at,"array_null is compiler-internal inactive storage")
     else if md_is_builtin(m,name) then tc_intrinsic(m,fns,env,at,n,name)

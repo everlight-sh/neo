@@ -383,8 +383,10 @@ effect fn rt_fork () -> i64
       let signal_mask=if load_i64(runtime_state(),1728)==0 then 0 else rt_signal_mask(rt_signal_restore_mode(),ptr_add(runtime_state(),1736),null()) in
       let slab = memset(ptr_add(runtime_state(), 24), i32(0), 16) in
       let events=load_ptr(runtime_state(),1856) in
+      ; Word 1848 is the context of std:http_context's serve_with: its workers are forks.
+      let context=load_ptr(runtime_state(),1848) in
       let reset = memset(ptr_add(runtime_state(), 256), i32(0), 1792) in
-      let inherited=store_ptr(runtime_state(),1856,events) in
+      let inherited=store_ptr(runtime_state(),1856,events) in let carried=store_ptr(runtime_state(),1848,context) in
       let cache = memset(ptr_add(runtime_state(),136),i32(0),32) in
       let handles = rt_handle_after_fork() in 0
 

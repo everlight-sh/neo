@@ -1039,6 +1039,47 @@ between claiming a place and publishing it stops the queue at that place;
 receivers find out through their deadline, as with `std:channel`. Messages are
 bytes, copied; heap values are not shared between processes.
 
+`mailbox_sender(mailbox)` gives a `MailboxSender`: a plain value that names
+the mailbox, for the places its owner cannot go (a record field, the context
+of `serve_with`). `mailbox_post(sender, message)` and
+`mailbox_post_wait(sender, message, deadline, cancellation)` send as
+`mailbox_try_send` and `mailbox_send` do. A sender works while the mailbox's
+owner is alive in the process that uses it (a forked process has its own copy
+of the owner); after that a post gives error 9. It cannot receive or close.
+
+### A server whose handler receives a value
+
+`serve` and `serve_effect` take a handler of the request bytes alone.
+`serve_with(port, context, handler)` of `std:http_context` serves in the same
+way (the same workers, limits, options and shutdown) and calls
+`handler(context, request)` for each request:
+
+```neo
+import "std:http_context"
+import "std:mailbox"
+type Api = { name:Arr u8 _, inbox:MailboxSender }
+effect(fs,net,env,time,process) fn handle(api:Api, request:Arr u8 n) -> Arr u8 _
+  = let posted=mailbox_post(api.inbox,request) in ...
+...
+using box=new_mailbox(64) in
+let result=serve_with(8080,Api { name="core", inbox=mailbox_sender(box) },function(handle)) in ...
+```
+
+The handler is declared `effect(fs,net,env,time,process)`, whatever it uses.
+The context is any plain value: records, arrays, numbers, enums, a
+`MailboxSender`. A resource cannot be the context; pass a plain handle to it.
+The server forks its workers, so every worker reads the context as it was when
+`serve_with` was called, and nothing a handler does with its copy is seen by
+another request. What the context names must live across a fork: a mailbox
+does; a task or an open file of the starting process does not. To hear from
+the handlers, the starting code forks before it serves (the server occupies
+the process that calls it) and receives from the mailbox in the other process.
+One `serve_with` runs per process; a second call while one runs returns -16.
+A program that uses `serve_with` counts references atomically on memory its
+workers share; in a measurement with two workers its throughput equalled
+`serve_effect`'s (about 100,000 requests a second on a two-core machine, where
+the load generator is the limit).
+
 ## More additions (2026-12-08)
 
 ### Interfaces

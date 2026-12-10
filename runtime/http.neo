@@ -497,6 +497,10 @@ effect fn rt_http_supervise(listener:i64, handler:ptr, control:ptr, workers:i64{
       yield 0 in
     let restored=if signal>=0 then rt_signal_monitor_close(signal,load_i64(control,48)) else noop() in 0
 
+; ax_serve for std:http_context, whose workers all read one context made
+; before they were forked. The compiler sees this name in a program and makes
+; its reference counts atomic on shared pages (llvm.neo, forks).
+export effect fn ax_serve_shared (port : i64, handler : ptr) -> i64 = ax_serve(port, handler)
 export effect fn ax_serve (port : i64, handler : ptr) -> i64
   = let listener = rt_listener(port) in
     let workers = rt_threads() in

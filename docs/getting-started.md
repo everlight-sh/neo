@@ -144,6 +144,8 @@ Capabilities are compile-time declarations, not an OS security sandbox.
 effectful request handlers; callers must declare the handler's capabilities.
 Effects are still rejected inside refinements and parallel comprehensions.
 Filesystem/network calls in a handler are synchronous and may occupy that worker.
+`serve_with(port, context, handler)` of `std:http_context` passes a value (a
+record, a mailbox sender) to `handler(context, request)`.
 
 **Arithmetic change:** safe application/library i64 addition, subtraction,
 multiplication, negation, division and reduction trap on overflow instead of

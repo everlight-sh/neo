@@ -58,10 +58,11 @@ private effect(process) fn mailbox_offer(p:ptr,message:Arr u8 n) -> IntResult
       let counted=loop (done=false) while !done
         next (let count=atomic_load_i64(p,24) in atomic_compare_exchange_i64(p,24,count,count+1)==count) yield done in
       let wake=rt_word_wake(ptr_add(p,24)) in int_ok(n)
-effect(process) fn mailbox_try_send(mailbox:Mailbox,message:Arr u8 n) -> IntResult
-  = let address=rt_handle_fd(mailbox.token,6) in
+private effect(process) fn mailbox_put(token:i64,message:Arr u8 n) -> IntResult
+  = let address=rt_handle_fd(token,6) in
     if address<0 then int_error(9,"invalid mailbox owner",0) else let p=ptr_from_i64(address) in
     loop (result=int_error(4,"mailbox place taken",0)) while !result.ok && result.error.code==4 next (mailbox_offer(p,message)) yield result
+effect(process) fn mailbox_try_send(mailbox:Mailbox,message:Arr u8 n) -> IntResult = mailbox_put(mailbox.token,message)
 effect(process) fn mailbox_try_receive(mailbox:Mailbox) -> BytesResult
   = let address=rt_handle_fd(mailbox.token,6) in if address<0 then bytes_error(9,"invalid mailbox owner",0) else
     let p=ptr_from_i64(address) in let pid=rt_getpid() in let receiver=atomic_compare_exchange_i64(p,40,0,pid) in
@@ -74,21 +75,31 @@ effect(process) fn mailbox_try_receive(mailbox:Mailbox) -> BytesResult
       let n=load_i64(slot,8) in check n>=0 && n<=4096 in let result=bytes_ok(view(ptr_add(slot,16),n)) in
       let freed=atomic_store_i64(slot,0,tail+capacity) in
       let consumed=atomic_store_i64(p,16,tail+1) in let wake=rt_word_wake(ptr_add(p,16)) in result
-private effect(process,time) fn mailbox_pause(mailbox:Mailbox,sending:bool,deadline:i64) -> unit
-  = let address=rt_handle_fd(mailbox.token,6) in if address<0 then noop() else
+private effect(process,time) fn mailbox_pause(token:i64,sending:bool,deadline:i64) -> unit
+  = let address=rt_handle_fd(token,6) in if address<0 then noop() else
     let p=ptr_from_i64(address) in let word=if sending then 16 else 24 in let expected=atomic_load_i64(p,word) in
     let capacity=(load_i64(p,0)-64)/4112 in check capacity>=1 && capacity<=1024 in
     let place=atomic_load_i64(p,if sending then 8 else 16) in check place>=0 in
     let turn=atomic_load_i64(ptr_add(p,64+(place%capacity)*4112),0) in
     let blocked=atomic_load_i64(p,48)==0 && (if sending then turn<place else turn!=place+1) in
     if !blocked || deadline_remaining(deadline)==0 then noop() else let waited=rt_word_wait(ptr_add(p,word),expected,1) in noop()
-effect(process,time) fn mailbox_send(mailbox:Mailbox,message:Arr u8 n,deadline:i64,cancellation:Cancellation) -> IntResult
+private effect(process,time) fn mailbox_put_wait(token:i64,message:Arr u8 n,deadline:i64,cancellation:Cancellation) -> IntResult
   = loop(result=int_error(11,"mailbox is full",0)) while !result.ok && result.error.code==11
       next(if is_cancelled(cancellation) then int_error(125,"mailbox send cancelled",0) else
         if deadline_remaining(deadline)==0 then int_error(110,"mailbox send timed out",0) else
-        let sent=mailbox_try_send(mailbox,message) in let pause=if !sent.ok && sent.error.code==11 then mailbox_pause(mailbox,true,deadline) else noop() in sent) yield result
+        let sent=mailbox_put(token,message) in let pause=if !sent.ok && sent.error.code==11 then mailbox_pause(token,true,deadline) else noop() in sent) yield result
+effect(process,time) fn mailbox_send(mailbox:Mailbox,message:Arr u8 n,deadline:i64,cancellation:Cancellation) -> IntResult = mailbox_put_wait(mailbox.token,message,deadline,cancellation)
+; A sender: a plain value that names a mailbox, for the places an owner cannot
+; go: a record field, a task's argument, the context of serve_with. It sends
+; while the mailbox's owner is alive in the process that uses it (a forked
+; process holds its own copy of the owner); after that a send gives error 9.
+; It cannot receive or close.
+sealed type MailboxSender = { token:i64 }
+effect(process) fn mailbox_sender(mailbox:Mailbox) -> MailboxSender = MailboxSender { token=mailbox.token }
+effect(process) fn mailbox_post(sender:MailboxSender,message:Arr u8 n) -> IntResult = mailbox_put(sender.token,message)
+effect(process,time) fn mailbox_post_wait(sender:MailboxSender,message:Arr u8 n,deadline:i64,cancellation:Cancellation) -> IntResult = mailbox_put_wait(sender.token,message,deadline,cancellation)
 effect(process,time) fn mailbox_receive(mailbox:Mailbox,deadline:i64,cancellation:Cancellation) -> BytesResult
   = loop(result=bytes_error(11,"mailbox is empty",0)) while !result.ok && result.error.code==11
       next(if is_cancelled(cancellation) then bytes_error(125,"mailbox receive cancelled",0) else
         if deadline_remaining(deadline)==0 then bytes_error(110,"mailbox receive timed out",0) else
-        let received=mailbox_try_receive(mailbox) in let pause=if !received.ok && received.error.code==11 then mailbox_pause(mailbox,false,deadline) else noop() in received) yield result
+        let received=mailbox_try_receive(mailbox) in let pause=if !received.ok && received.error.code==11 then mailbox_pause(mailbox.token,false,deadline) else noop() in received) yield result

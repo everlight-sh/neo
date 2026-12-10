@@ -1809,10 +1809,12 @@ fn cg_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
       if value.ty==n_t_unit() then cg_ins(lowered,n_t_ptr(),"call ptr @ax_alloc(i64 8)") else
       let boxed=cg_ins(lowered,n_t_ptr(),concat("call ptr @ax_alloc(i64 ptrtoint (ptr getelementptr (",cg_type_of(value),", ptr null, i64 1) to i64))")) in
       let box=boxed.value in cg_write(boxed,concat("  store ",cg_typed(value),", ptr ",box.operand,", align 8\n")) with { value=box }
-    else if tx_equal(name,"value_unbox") then
+    else if tx_equal(name,"value_unbox") || tx_equal(name,"value_peek") then
       let address=cg_expr(m,fns,env,s,ast_list_at(m.ast,n.b,0)) in if address.error>=0 then address else
       let value=cg_declaration(m,n.e) in if value.ty==n_t_unit() then address with { value=cg_unit() } else
-      cg_ins_value(address,value,concat("load ",cg_type_of(value),", ptr ",address.value.operand,", align 8"))
+      let loaded=cg_ins_value(address,value,concat("load ",cg_type_of(value),", ptr ",address.value.operand,", align 8")) in
+      ; A peek leaves the value in its box, so the copy counts as one more holder.
+      if tx_equal(name,"value_peek") then (let copy=loaded.value in cg_retain(loaded,copy) with { value=copy }) else loaded
     else if tx_equal(name,"data") then
       let id=ast_list_at(m.ast,n.b,0) in let arg=md_node(m,id) in
       let bytes=if arg.kind==n_var() then s with { value=cg_lookup(m,env,arg.a) } else cg_string(s,md_str(m,arg.a)) in
@@ -4131,7 +4133,9 @@ fn cg_program_part(borrow m:Mods, borrow target:Arr u8 _, allocation_stats:bool,
     ; in shared pages. A program that forks but otherwise counts alone tests
     ; each block's page kind (cg_count 3): with one worker every block is
     ; private and counts stay plain.
-    let forks=str_find(text,"call void @ax_par_for(").present in
+    ; So does a server with a context (std:http_context): its workers are
+    ; forks that all hold the one context.
+    let forks=str_find(text,"call void @ax_par_for(").present || str_find(text,"call i64 @\"ax_serve_shared\"(").present in
     let single=if partition==0 then prune && !str_find(text,"call i64 @neo_spawn_thread(").present
       else partition==1 && prune && len(m.threaded)>0 && !cg_threaded(concat(text,startup),m.threaded) in
     let counting=if single && !forks then 0 else if single then 3 else if partition==0 then 1 else 2 in
