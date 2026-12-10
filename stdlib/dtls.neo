@@ -1,0 +1,230 @@
+import "std:p256"
+import "std:aes"
+import "std:sha256"
+import "std:der"
+import "std:strings"
+import "std:errors"
+; DTLS 1.2 (RFC 6347) as WebRTC uses it (RFC 8827): both sides present a
+; self-signed ECDSA P-256 certificate, whose SHA-256 fingerprint travels in the
+; SDP, and the handshake yields the SRTP keys (RFC 5764).
+;
+; One cipher suite: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 on P-256, with the
+; extended master secret when the peer has it. One SRTP profile:
+; SRTP_AES128_CM_HMAC_SHA1_80. A peer whose certificate is not ECDSA P-256 is
+; refused.
+;
+; The connection is a value. The caller owns the socket and the clock (DTLS
+; shares its socket with STUN and SRTP, so it cannot own one): every datagram
+; whose first byte is 20 to 63 goes to dtls_receive, and the clock to
+; dtls_tick. Nothing here checks the certificate chain: the caller compares
+; dtls_peer_fingerprint with the fingerprint the signalling gave.
+type DtlsIdentity = { ok:bool,secret:Arr u8 _,certificate:Arr u8 _,fingerprint:Arr u8 _ }
+; phase 7: connected. phase 9: failed or closed, with error saying why.
+type Dtls = { client:bool,phase:i64,error:Arr u8 _,secret:Arr u8 _,certificate:Arr u8 _,random:Arr u8 _,share:Arr u8 _,peer_random:Arr u8 _,peer_share:Arr u8 _,peer_certificate:Arr u8 _,
+  asked:bool,extended:bool,profile:i64,transcript:Arr u8 _,master:Arr u8 _,write_key:Arr u8 _,write_iv:Arr u8 _,read_key:Arr u8 _,read_iv:Arr u8 _,reading:bool,
+  plain_sent:i64,sealed_sent:i64,message:i64,expect:i64,partial:Arr u8 _,top:i64,seen:i64,flight:Arr u8 _,flight_at:i64,flight_wait:i64,tries:i64 }
+; send: one datagram to put on the wire, or "". data: application data that arrived.
+type DtlsStep = { state:Dtls,send:Arr u8 _,data:Arr u8 _ }
+type DtlsSrtp = { ok:bool,profile:i64,client_key:Arr u8 _,client_salt:Arr u8 _,server_key:Arr u8 _,server_salt:Arr u8 _ }
+type DtlsFound = { present:bool,value:Arr u8 _ }
+private fn dt_word(value:i64,width:i64) -> Arr u8 _ = check width>=0 && width<=8 in arr(i in 0..width) u8(bit_and(shift_right(value,(width-1-i)*8),255))
+private fn dt_u16(bytes:Arr u8 _,at:i64) -> i64 = str_byte(bytes,at)*256+str_byte(bytes,at+1)
+private fn dt_u24(bytes:Arr u8 _,at:i64) -> i64 = str_byte(bytes,at)*65536+dt_u16(bytes,at+1)
+private fn dt_u48(bytes:Arr u8 _,at:i64) -> i64 = dt_u24(bytes,at)*16777216+dt_u24(bytes,at+3)
+; P_SHA256 (RFC 5246 5).
+private fn dt_prf(secret:Arr u8 n,label:Arr u8 m,seed:Arr u8 k,count:i64) -> Arr u8 _
+  = let message=concat(label,seed) in
+    let stream=loop(a=hmac_sha256(secret,message),out="") while len(out)<count next(hmac_sha256(secret,a),concat(out,hmac_sha256(secret,concat(a,message)))) yield out in str_slice(stream,0,count)
+private fn dt_der(tag:i64,body:Arr u8 n) -> Arr u8 _
+  = concat(dt_word(tag,1),if n<128 then dt_word(n,1) else if n<256 then concat("\x81",dt_word(n,1)) else concat("\x82",dt_word(n,2)),body)
+private fn dt_two(value:i64) -> Arr u8 _ = arr(i in 0..2) u8(48+(if i==0 then value/10%10 else value%10))
+; A certificate time for seconds since 1970: UTCTime up to 2049, GeneralizedTime after.
+private fn dt_time(seconds:i64) -> Arr u8 _
+  = let days=seconds/86400 in let rest=seconds%86400 in let z=days+719468 in let era=z/146097 in let doe=z-era*146097 in let yoe=(doe-doe/1460+doe/36524-doe/146096)/365 in
+    let doy=doe-(365*yoe+yoe/4-yoe/100) in let mp=(5*doy+2)/153 in let day=doy-(153*mp+2)/5+1 in let month=if mp<10 then mp+3 else mp-9 in let year=yoe+era*400+(if month<=2 then 1 else 0) in
+    let clock=concat(dt_two(month),dt_two(day),dt_two(rest/3600),dt_two(rest%3600/60),dt_two(rest%60),"Z") in
+    if year<2050 then dt_der(23,concat(dt_two(year%100),clock)) else dt_der(24,concat(dt_two(year/100),dt_two(year%100),clock))
+private fn dt_fingerprint(der:Arr u8 n) -> Arr u8 _
+  = let digest=sha256(der) in let digits="0123456789ABCDEF" in
+    arr(i in 0..95) if i%3==2 then ':' else let b=str_byte(digest,i/3) in let v=if i%3==0 then b/16 else b%16 in if v>=0 && v<16 then digits[v] else '0'
+; A new self-signed certificate for a call. secret: 32 random bytes (the private key). serial: 8 random bytes.
+; from: when it starts to be valid, in seconds since 1970 (take a day off the clock). days: how long it lasts.
+fn dtls_identity(secret:Arr u8 n,serial:Arr u8 s,name:Arr u8 m,from:i64,days:i64) -> DtlsIdentity
+  = let public=p256_public(secret) in if !public.ok || s<1 || s>19 || m<1 || m>64 || from<0 || days<1 then DtlsIdentity { ok=false,secret="",certificate="",fingerprint="" } else
+    let algorithm="\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" in
+    let who=dt_der(48,dt_der(49,dt_der(48,concat("\x06\x03\x55\x04\x03",dt_der(12,name))))) in
+    let key=dt_der(48,concat("\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07",dt_der(3,concat("\x00",public.value)))) in
+    let body=dt_der(48,concat("\xa0\x03\x02\x01\x02",dt_der(2,concat("\x01",serial)),algorithm,who,dt_der(48,concat(dt_time(from),dt_time(from+days*86400))),who,key)) in
+    let signature=ecdsa_p256_sign_sha256(secret,body) in if !signature.ok then DtlsIdentity { ok=false,secret="",certificate="",fingerprint="" } else
+    let certificate=dt_der(48,concat(body,algorithm,dt_der(3,concat("\x00",signature.value)))) in
+    DtlsIdentity { ok=true,secret=secret,certificate=certificate,fingerprint=dt_fingerprint(certificate) }
+; The P-256 public key in a certificate (65 bytes), or "" when it holds another kind of key.
+fn dtls_certificate_key(der:Arr u8 n) -> Arr u8 _
+  = let whole=der_node(der,0,n) in let body=der_node(der,whole.body,whole.end) in let first=der_node(der,body.body,body.end) in
+    let serial=if first.ok && first.tag==160 then der_node(der,first.end,body.end) else first in
+    let algorithm=der_node(der,serial.end,body.end) in let issuer=der_node(der,algorithm.end,body.end) in let validity=der_node(der,issuer.end,body.end) in
+    let subject=der_node(der,validity.end,body.end) in let key=der_node(der,subject.end,body.end) in let kind=der_node(der,key.body,key.end) in let bits=der_node(der,kind.end,key.end) in
+    let value=der_value(der,bits) in
+    if !whole.ok || !body.ok || !serial.ok || !algorithm.ok || !issuer.ok || !validity.ok || !subject.ok || !key.ok || !kind.ok || !bits.ok || bits.tag!=3 || len(value)!=66 then "" else
+    let point=str_slice(value,1,66) in if p256_public_valid(point) then point else ""
+private fn dt_new(client:bool,identity:DtlsIdentity,entropy:Arr u8 e) -> Dtls
+  = let usable=identity.ok && e>=64 && p256_public(str_slice(entropy,32,64)).ok in
+    Dtls { client=client,phase=if usable then 0 else 9,error=if usable then "" else "needs an identity and 64 random bytes",secret=identity.secret,certificate=identity.certificate,random=str_slice(entropy,0,32),share=str_slice(entropy,32,64),
+      peer_random="",peer_share="",peer_certificate="",asked=false,extended=false,profile=0,transcript="",master="",write_key="",write_iv="",read_key="",read_iv="",reading=false,
+      plain_sent=0,sealed_sent=0,message=0,expect=0,partial="",top=0-1,seen=0,flight="",flight_at=0,flight_wait=1000,tries=0 }
+; entropy: 64 fresh random bytes. The client is the side whose SDP says a=setup:active.
+fn dtls_client(identity:DtlsIdentity,entropy:Arr u8 e) -> Dtls = dt_new(true,identity,entropy)
+fn dtls_server(identity:DtlsIdentity,entropy:Arr u8 e) -> Dtls = dt_new(false,identity,entropy)
+fn dtls_connected(state:Dtls) -> bool = state.phase==7
+fn dtls_failed(state:Dtls) -> bool = state.phase==9
+; The SHA-256 fingerprint of the certificate the peer presented, as the SDP writes it ("AB:CD:..."); "" before it has.
+fn dtls_peer_fingerprint(state:Dtls) -> Arr u8 _ = if len(state.peer_certificate)==0 then "" else dt_fingerprint(state.peer_certificate)
+private fn dt_randoms(state:Dtls,client_first:bool) -> Arr u8 _ = if state.client==client_first then concat(state.random,state.peer_random) else concat(state.peer_random,state.random)
+; Keying material (RFC 5705) once connected.
+fn dtls_export(state:Dtls,label:Arr u8 n,length:i64) -> Arr u8 _ = if state.phase!=7 || length<0 || length>1024 then "" else dt_prf(state.master,label,dt_randoms(state,true),length)
+fn dtls_srtp(state:Dtls) -> DtlsSrtp
+  = let keys=dtls_export(state,"EXTRACTOR-dtls_srtp",60) in if len(keys)!=60 || state.profile!=1 then DtlsSrtp { ok=false,profile=0,client_key="",client_salt="",server_key="",server_salt="" } else
+    DtlsSrtp { ok=true,profile=1,client_key=str_slice(keys,0,16),server_key=str_slice(keys,16,32),client_salt=str_slice(keys,32,46),server_salt=str_slice(keys,46,60) }
+private fn dt_record(kind:i64,epoch:i64,sequence:i64,body:Arr u8 n) -> Arr u8 _ = concat(dt_word(kind,1),"\xfe\xfd",dt_word(epoch,2),dt_word(sequence,6),dt_word(n,2),body)
+; AEAD record (RFC 5288): the nonce is the 4 byte salt and the 8 bytes sent in front of the ciphertext; the additional data is epoch, sequence, type, version and plaintext length.
+private fn dt_seal(key:Arr u8 k,salt:Arr u8 s,sequence:i64,kind:i64,plain:Arr u8 n) -> Arr u8 _
+  = let explicit=concat("\x00\x01",dt_word(sequence,6)) in let secured=aes128_gcm_seal(key,concat(salt,explicit),concat(explicit,dt_word(kind,1),"\xfe\xfd",dt_word(n,2)),plain) in
+    if !secured.ok then "" else dt_record(kind,1,sequence,concat(explicit,secured.value))
+private fn dt_message(kind:i64,sequence:i64,body:Arr u8 n) -> Arr u8 _ = concat(dt_word(kind,1),dt_word(n,3),dt_word(sequence,2),"\x00\x00\x00",dt_word(n,3),body)
+; A flight is kept as (type, epoch, length, plaintext) entries, because every send needs fresh record sequence numbers.
+private fn dt_entry(kind:i64,epoch:i64,body:Arr u8 n) -> Arr u8 _ = if n==0 then "" else concat(dt_word(kind,1),dt_word(epoch,1),dt_word(n,2),body)
+private fn dt_idle(state:Dtls) -> DtlsStep = DtlsStep { state=state,send="",data="" }
+private fn dt_emit(state:Dtls,now:i64) -> DtlsStep
+  = let flight=state.flight in
+    loop(at=0,s=state,wire="") while at+4<=len(flight) next(at+4+dt_u16(flight,at+2),
+      if str_byte(flight,at+1)==0 then s with { plain_sent=s.plain_sent+1 } else s with { sealed_sent=s.sealed_sent+1 },
+      let body=str_slice(flight,at+4,at+4+dt_u16(flight,at+2)) in
+        concat(wire,if str_byte(flight,at+1)==0 then dt_record(str_byte(flight,at),0,s.plain_sent,body) else dt_seal(s.write_key,s.write_iv,s.sealed_sent,str_byte(flight,at),body))) yield
+      DtlsStep { state=s with { flight_at=now },send=wire,data="" }
+private fn dt_fail(step:DtlsStep,why:Arr u8 n) -> DtlsStep = step with { state=step.state with { phase=9,error=why,flight="" } }
+private fn dt_flight(step:DtlsStep,state:Dtls,entries:Arr u8 n,now:i64) -> DtlsStep
+  = let sent=dt_emit(state with { flight=entries,flight_wait=1000,tries=0 },now) in step with { state=sent.state,send=concat(step.send,sent.send) }
+private fn dt_extension(bytes:Arr u8 n,start:i64,end:i64,kind:i64) -> DtlsFound
+  = loop(at=start,found=DtlsFound { present=false,value="" }) while !found.present && at+4<=end && at+4<=n next(at+4+dt_u16(bytes,at+2),
+      if dt_u16(bytes,at)==kind && at+4+dt_u16(bytes,at+2)<=end then DtlsFound { present=true,value=str_slice(bytes,at+4,at+4+dt_u16(bytes,at+2)) } else found) yield found
+private fn dt_client_hello(state:Dtls,cookie:Arr u8 c) -> Arr u8 _
+  = let extensions="\x00\x0a\x00\x04\x00\x02\x00\x17\x00\x0b\x00\x02\x01\x00\x00\x0d\x00\x04\x00\x02\x04\x03\x00\x0e\x00\x05\x00\x02\x00\x01\x00\x00\x17\x00\x00\xff\x01\x00\x01\x00" in
+    dt_message(1,state.message,concat("\xfe\xfd",state.random,"\x00",dt_word(c,1),cookie,"\x00\x02\xc0\x2b\x01\x00",dt_word(len(extensions),2),extensions))
+; The client's first datagram.
+fn dtls_start(state:Dtls,now:i64) -> DtlsStep
+  = if !state.client || state.phase!=0 then dt_idle(state) else let hello=dt_client_hello(state,"") in
+    dt_flight(dt_idle(state),state with { phase=1,message=1,transcript=hello },dt_entry(22,0,hello),now)
+private fn dt_master(extended:bool,shared:Arr u8 n,transcript:Arr u8 t,randoms:Arr u8 r) -> Arr u8 _
+  = if extended then dt_prf(shared,"extended master secret",sha256(transcript),48) else dt_prf(shared,"master secret",randoms,48)
+private fn dt_certificate(state:Dtls,sequence:i64) -> Arr u8 _ = let size=len(state.certificate) in dt_message(11,sequence,concat(dt_word(size+3,3),dt_word(size,3),state.certificate))
+private fn dt_keys(state:Dtls,master:Arr u8 m) -> Dtls
+  = let keys=dt_prf(master,"key expansion",dt_randoms(state,false),40) in
+    if state.client then state with { master=master,write_key=str_slice(keys,0,16),read_key=str_slice(keys,16,32),write_iv=str_slice(keys,32,36),read_iv=str_slice(keys,36,40) }
+    else state with { master=master,read_key=str_slice(keys,0,16),write_key=str_slice(keys,16,32),read_iv=str_slice(keys,32,36),write_iv=str_slice(keys,36,40) }
+; ServerHelloDone arrived: certificate, key exchange, proof of the key, and Finished.
+private fn dt_client_finish(step:DtlsStep,done:Arr u8 d,now:i64) -> DtlsStep
+  = let s=step.state in let before=concat(s.transcript,done) in let public=p256_public(s.share) in let shared=p256_ecdh(s.share,s.peer_share) in
+    if !public.ok || !shared.ok then dt_fail(step,"key agreement failed") else
+    let certificate=if s.asked then dt_certificate(s,s.message) else "" in let second=if s.asked then s.message+1 else s.message in
+    let exchange=dt_message(16,second,concat("\x41",public.value)) in let through=concat(before,certificate,exchange) in
+    let signature=ecdsa_p256_sign_sha256(s.secret,through) in if !signature.ok then dt_fail(step,"signing failed") else
+    let proof=if s.asked then dt_message(15,second+1,concat("\x04\x03",dt_word(len(signature.value),2),signature.value)) else "" in let last=if s.asked then second+2 else second+1 in
+    let keyed=dt_keys(s,dt_master(s.extended,shared.value,through,dt_randoms(s,true))) in let all=concat(through,proof) in
+    let finished=dt_message(20,last,dt_prf(keyed.master,"client finished",sha256(all),12)) in
+    dt_flight(step,keyed with { transcript=concat(all,finished),message=last+1,phase=6 },concat(dt_entry(22,0,certificate),dt_entry(22,0,exchange),dt_entry(22,0,proof),dt_entry(20,0,"\x01"),dt_entry(22,1,finished)),now)
+private fn dt_client_in(step:DtlsStep,kind:i64,body:Arr u8 n,full:Arr u8 f,secured:bool,now:i64) -> DtlsStep
+  = let s=step.state in
+    if kind==3 && s.phase==1 && !secured then
+      (let cookie=str_slice(body,3,3+str_byte(body,2)) in let hello=dt_client_hello(s,cookie) in dt_flight(step,s with { message=s.message+1,transcript=hello },dt_entry(22,0,hello),now)) else
+    if kind==2 && s.phase==1 && !secured then
+      (let at=35+str_byte(body,34) in let extensions=at+5 in let srtp=dt_extension(body,extensions,n,14) in
+       if n<at+3 || dt_u16(body,at)!=49195 || str_byte(body,at+2)!=0 then dt_fail(step,"peer chose another cipher suite") else
+       step with { state=s with { phase=2,peer_random=str_slice(body,2,34),extended=dt_extension(body,extensions,n,23).present,profile=if srtp.present then dt_u16(srtp.value,2) else 0,transcript=concat(s.transcript,full) } }) else
+    if kind==11 && s.phase==2 && !secured then
+      (let certificate=str_slice(body,6,6+dt_u24(body,3)) in if len(dtls_certificate_key(certificate))==0 then dt_fail(step,"peer certificate is not ECDSA P-256") else
+       step with { state=s with { phase=3,peer_certificate=certificate,transcript=concat(s.transcript,full) } }) else
+    if kind==12 && s.phase==3 && !secured then
+      (let size=dt_u16(body,71) in let signed=concat(s.random,s.peer_random,str_slice(body,0,69)) in
+       if n<73+size || dt_u24(body,0)!=196631 || str_byte(body,3)!=65 || dt_u16(body,69)!=1027 || !ecdsa_p256_verify_sha256(dtls_certificate_key(s.peer_certificate),signed,str_slice(body,73,73+size)) then dt_fail(step,"peer's key exchange signature is wrong") else
+       step with { state=s with { phase=4,peer_share=str_slice(body,4,69),transcript=concat(s.transcript,full) } }) else
+    if kind==13 && s.phase==4 && !secured then step with { state=s with { phase=5,asked=true,transcript=concat(s.transcript,full) } } else
+    if kind==14 && (s.phase==4 || s.phase==5) && !secured then dt_client_finish(step,full,now) else
+    if kind==20 && s.phase==6 && secured then
+      (if !crypto_equal(body,dt_prf(s.master,"server finished",sha256(s.transcript),12)) then dt_fail(step,"peer's Finished is wrong") else step with { state=s with { phase=7,flight="",transcript="" } }) else
+    dt_fail(step,"unexpected handshake message")
+private fn dt_offers(body:Arr u8 n,at:i64,size:i64,suite:i64) -> bool = loop(i=0,found=false) while !found && i+2<=size next(i+2,dt_u16(body,at+i)==suite) yield found
+private fn dt_server_hello(step:DtlsStep,body:Arr u8 n,full:Arr u8 f,now:i64) -> DtlsStep
+  = let s=step.state in let cookie=35+str_byte(body,34) in let suites=cookie+1+str_byte(body,cookie) in let methods=suites+2+dt_u16(body,suites) in let extensions=methods+1+str_byte(body,methods) in
+    let groups=dt_extension(body,extensions+2,n,10) in let srtp=dt_extension(body,extensions+2,n,14) in let extended=dt_extension(body,extensions+2,n,23).present in
+    let profile=if srtp.present && dt_offers(srtp.value,2,dt_u16(srtp.value,0),1) then 1 else 0 in let public=p256_public(s.share) in
+    if n<extensions+2 || str_byte(body,0)!=254 || !dt_offers(body,suites+2,dt_u16(body,suites),49195) then dt_fail(step,"peer offers no cipher suite in common") else
+    if (groups.present && !dt_offers(groups.value,2,dt_u16(groups.value,0),23)) || !public.ok then dt_fail(step,"peer offers no curve in common") else
+    let answer=concat("\xff\x01\x00\x01\x00\x00\x0b\x00\x02\x01\x00",if extended then "\x00\x17\x00\x00" else "",if profile==1 then "\x00\x0e\x00\x05\x00\x02\x00\x01\x00" else "") in
+    let hello=dt_message(2,0,concat("\xfe\xfd",s.random,"\x00\xc0\x2b\x00",dt_word(len(answer),2),answer)) in let certificate=dt_certificate(s,1) in
+    let parameters=concat("\x03\x00\x17\x41",public.value) in let signature=ecdsa_p256_sign_sha256(s.secret,concat(str_slice(body,2,34),s.random,parameters)) in if !signature.ok then dt_fail(step,"signing failed") else
+    let exchange=dt_message(12,2,concat(parameters,"\x04\x03",dt_word(len(signature.value),2),signature.value)) in let request=dt_message(13,3,"\x01\x40\x00\x02\x04\x03\x00\x00") in let done=dt_message(14,4,"") in
+    dt_flight(step,s with { phase=1,peer_random=str_slice(body,2,34),extended=extended,profile=profile,message=5,transcript=concat(full,hello,certificate,exchange,request,done) },
+      concat(dt_entry(22,0,hello),dt_entry(22,0,certificate),dt_entry(22,0,exchange),dt_entry(22,0,request),dt_entry(22,0,done)),now)
+private fn dt_server_in(step:DtlsStep,kind:i64,body:Arr u8 n,full:Arr u8 f,secured:bool,now:i64) -> DtlsStep
+  = let s=step.state in
+    if kind==1 && s.phase==0 && !secured then dt_server_hello(step,body,full,now) else
+    if kind==11 && s.phase==1 && !secured then
+      (let certificate=if n>=6 then str_slice(body,6,6+dt_u24(body,3)) else "" in if len(dtls_certificate_key(certificate))==0 then dt_fail(step,"peer certificate is missing or not ECDSA P-256") else
+       step with { state=s with { phase=2,peer_certificate=certificate,transcript=concat(s.transcript,full) } }) else
+    if kind==16 && s.phase==2 && !secured then
+      (let through=concat(s.transcript,full) in let shared=p256_ecdh(s.share,str_slice(body,1,66)) in if n!=66 || !shared.ok then dt_fail(step,"key agreement failed") else
+       step with { state=dt_keys(s with { peer_share=str_slice(body,1,66) },dt_master(s.extended,shared.value,through,dt_randoms(s,true))) with { phase=3,transcript=through } }) else
+    if kind==15 && s.phase==3 && !secured then
+      (let size=dt_u16(body,2) in if n<4+size || dt_u16(body,0)!=1027 || !ecdsa_p256_verify_sha256(dtls_certificate_key(s.peer_certificate),s.transcript,str_slice(body,4,4+size)) then dt_fail(step,"peer does not hold its certificate's key") else
+       step with { state=s with { phase=4,transcript=concat(s.transcript,full) } }) else
+    if kind==20 && s.phase==4 && secured then
+      (if !crypto_equal(body,dt_prf(s.master,"client finished",sha256(s.transcript),12)) then dt_fail(step,"peer's Finished is wrong") else
+       let finished=dt_message(20,s.message,dt_prf(s.master,"server finished",sha256(concat(s.transcript,full)),12)) in
+       dt_flight(step,s with { phase=7,message=s.message+1,transcript="" },concat(dt_entry(20,0,"\x01"),dt_entry(22,1,finished)),now)) else
+    dt_fail(step,"unexpected handshake message")
+; One handshake fragment. Messages are taken in order and fragments front to back; anything else waits for the peer to repeat it.
+private fn dt_fragment_in(step:DtlsStep,plain:Arr u8 n,p:i64,secured:bool,now:i64) -> DtlsStep
+  = let s=step.state in let kind=str_byte(plain,p) in let length=dt_u24(plain,p+1) in let sequence=dt_u16(plain,p+4) in let offset=dt_u24(plain,p+6) in let size=dt_u24(plain,p+9) in
+    if s.phase==9 || p+12+size>n || length>16384 then step else
+    ; An old message again: the peer missed our last flight.
+    if sequence<s.expect then (if len(step.send)==0 && len(s.flight)>0 then (let again=dt_emit(s,now) in step with { state=again.state,send=again.send }) else step) else
+    if s.phase==7 || sequence>s.expect || offset!=len(s.partial) then step else
+    let body=concat(s.partial,str_slice(plain,p+12,p+12+size)) in if len(body)<length then step with { state=s with { partial=body } } else
+    let full=concat(dt_word(kind,1),dt_word(length,3),dt_word(sequence,2),"\x00\x00\x00",dt_word(length,3),body) in let ready=step with { state=s with { partial="",expect=s.expect+1 } } in
+    if s.client then dt_client_in(ready,kind,body,full,secured,now) else dt_server_in(ready,kind,body,full,secured,now)
+private fn dt_content(step:DtlsStep,kind:i64,secured:bool,plain:Arr u8 n,now:i64) -> DtlsStep
+  = let s=step.state in
+    if kind==20 && !secured then (if len(s.master)>0 then step with { state=s with { reading=true } } else step) else
+    ; An alert in the clear cannot end a connection that is up.
+    if kind==21 then (if n>=2 && (secured || s.phase!=7) && (str_byte(plain,0)==2 || str_byte(plain,1)==0) then dt_fail(step,if str_byte(plain,1)==0 then "closed by the peer" else concat("alert ",int_text(str_byte(plain,1)))) else step) else
+    if kind==23 then (if secured && s.phase==7 then step with { data=concat(step.data,plain) } else step) else
+    if kind!=22 then step else
+    loop(p=0,step=step) while p+12<=n next(p+12+dt_u24(plain,p+9),dt_fragment_in(step,plain,p,secured,now)) yield step
+private fn dt_replayed(s:Dtls,sequence:i64) -> bool = sequence<=s.top-64 || (sequence<=s.top && bit_and(shift_right(s.seen,s.top-sequence),1)!=0)
+private fn dt_mark(s:Dtls,sequence:i64) -> Dtls
+  = if sequence>s.top then s with { top=sequence,seen=if sequence-s.top>=64 then 1 else bit_or(shift_left(s.seen,sequence-s.top),1) } else s with { seen=bit_or(s.seen,shift_left(1,s.top-sequence)) }
+private fn dt_record_in(step:DtlsStep,d:Arr u8 n,at:i64,now:i64) -> DtlsStep
+  = let s=step.state in let kind=str_byte(d,at) in let epoch=dt_u16(d,at+3) in let size=dt_u16(d,at+11) in
+    if s.phase==9 || at+13+size>n || str_byte(d,at+1)!=254 then step else
+    if epoch==0 then dt_content(step,kind,false,str_slice(d,at+13,at+13+size),now) else
+    if epoch!=1 || !s.reading || size<24 then step else
+    let sequence=dt_u48(d,at+5) in if dt_replayed(s,sequence) then step else
+    let plain=aes128_gcm_open(s.read_key,concat(s.read_iv,str_slice(d,at+13,at+21)),concat(str_slice(d,at+3,at+11),dt_word(kind,1),str_slice(d,at+1,at+3),dt_word(size-24,2)),str_slice(d,at+21,at+13+size)) in
+    if !plain.ok then step else dt_content(step with { state=dt_mark(s,sequence) },kind,true,plain.value,now)
+; A datagram from the peer (it may hold several records).
+fn dtls_receive(state:Dtls,datagram:Arr u8 n,now:i64) -> DtlsStep
+  = loop(at=0,step=dt_idle(state)) while at+13<=n next(at+13+dt_u16(datagram,at+11),dt_record_in(step,datagram,at,now)) yield step
+; The clock moved: the last flight is repeated after 1 s, 2 s, 4 s, ... and the handshake gives up after seven repeats.
+fn dtls_tick(state:Dtls,now:i64) -> DtlsStep
+  = if state.phase==0 || state.phase>=7 || len(state.flight)==0 || now<state.flight_at+state.flight_wait then dt_idle(state) else
+    if state.tries>=7 then dt_fail(dt_idle(state),"handshake timed out") else
+    dt_emit(state with { tries=state.tries+1,flight_wait=if state.flight_wait*2>8000 then 8000 else state.flight_wait*2 },now)
+; When dtls_tick next has something to do, or -1.
+fn dtls_wake(state:Dtls) -> i64 = if state.phase==0 || state.phase>=7 || len(state.flight)==0 then 0-1 else state.flight_at+state.flight_wait
+; Application data, once connected (up to 16,384 bytes a record; keep datagrams under the path's limit).
+fn dtls_send(state:Dtls,data:Arr u8 n) -> DtlsStep
+  = if state.phase!=7 || n>16384 then dt_idle(state) else DtlsStep { state=state with { sealed_sent=state.sealed_sent+1 },send=dt_seal(state.write_key,state.write_iv,state.sealed_sent,23,data),data="" }
+; Tells the peer the connection is over.
+fn dtls_close(state:Dtls) -> DtlsStep
+  = if state.phase!=7 then dt_idle(state with { phase=9,error="closed",flight="" }) else
+    DtlsStep { state=state with { phase=9,error="closed",flight="",sealed_sent=state.sealed_sent+1 },send=dt_seal(state.write_key,state.write_iv,state.sealed_sent,21,"\x01\x00"),data="" }

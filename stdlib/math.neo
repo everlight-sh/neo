@@ -29,3 +29,23 @@ fn math_pow(base:f64,exponent:f64) -> FloatResult
     if exponent==0.0 then float_ok(1.0) else if base==0.0 then if exponent>0.0 then float_ok(0.0) else float_error("zero to a negative power",0) else
     if base<0.0 then float_error("real pow requires a nonnegative base",0) else
     let logarithm=math_log(base) in if !logarithm.ok then logarithm else math_exp(logarithm.value*exponent)
+
+; Sine and cosine. The argument is reduced by multiples of pi/2 kept in two
+; parts, then a polynomial for |r|<=pi/4 is evaluated (the coefficients of
+; fdlibm's kernels). Within about 1e-15 for |value| up to a million; the
+; reduction loses accuracy beyond that. Not finite gives 0.
+fn math_pi() -> f64 = 3.14159265358979323846
+private fn math_sin_kernel(r:f64) -> f64
+  = let z=r*r in r+r*z*(0.0-0.166666666666666324348+z*(0.00833333333332248946124+z*(0.0-0.000198412698298579493134+z*(0.00000275573137070700676789+z*(0.0-0.0000000250507602534068634195+z*0.000000000158969099521155010221)))))
+private fn math_cos_kernel(r:f64) -> f64
+  = let z=r*r in 1.0-0.5*z+z*z*(0.0416666666666666019037+z*(0.0-0.00138888888888741095749+z*(0.0000248015872894767294178+z*(0.0-0.000000275573143513906633035+z*(0.00000000208757232129817482790-z*0.0000000000113596475577881948265)))))
+; value = k*(pi/2) + r with |r|<=pi/4, for value>=0; which: 0 sine, 1 cosine.
+private fn math_circular(value:f64,which:i64) -> f64
+  = if !float_finite(value) then 0.0 else if value<0.0 then (if which==0 then 0.0-math_circular(0.0-value,0) else math_circular(0.0-value,1)) else
+    if value>4503599627370496.0 then 0.0 else
+    let k=i64(value*0.636619772367581343076+0.5) in
+    let r=value-f64(k)*1.57079632673412561417-f64(k)*0.0000000000607710050650619224932 in
+    let quadrant=bit_and(k+which,3) in
+    if quadrant==0 then math_sin_kernel(r) else if quadrant==1 then math_cos_kernel(r) else if quadrant==2 then 0.0-math_sin_kernel(r) else 0.0-math_cos_kernel(r)
+fn math_sin(value:f64) -> f64 = math_circular(value,0)
+fn math_cos(value:f64) -> f64 = math_circular(value,1)

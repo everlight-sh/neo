@@ -1,0 +1,62 @@
+; A notice: one value that one process publishes and any process that holds
+; the notice reads, across fork and between tasks. It is how an HTTP handler
+; sees the live state of the process that started the server:
+;
+;   using board=new_notice(65536) in
+;   let api=Api { inbox=mailbox_sender(box),state=notice_reader(board) } in ... serve_with(8080,api,function(handle))
+;   ; the agent, whenever its state changes:   notice_publish(board,json_encode(state))
+;   ; a handler:                               let state=notice_read(request_context.state) in
+;
+; A reader always gets a whole value, the latest one published before the read
+; ended, and waits for the publisher only while a value is being copied in: a
+; version number is odd while a value is being written, and a read is taken
+; again when the number changed under it. notice_version counts the values
+; published, so a reader can tell whether anything is new without copying.
+; One process publishes (the first that does; another gets error 16). Before
+; the first publish a read gives "".
+;
+; The mapping: its size at 0, the version at 8, the length at 16, the
+; publisher's process at 24, the limit at 32, the bytes from 64.
+import "std:errors"
+import "std:strings"
+resource type Notice = { token:i64 } drop notice_release
+; limit: the largest value in bytes, 1 to 16 MiB.
+effect(process) fn new_notice(limit:i64) -> Notice
+  = if limit<1 || limit>16777216 then Notice { token=-22 } else
+    let size=64+limit in let address=rt_mmap(size) in
+    if address<0 then Notice { token=address } else
+      let p=ptr_from_i64(address) in let length=store_i64(p,0,size) in let clear=memset(ptr_add(p,8),i32(0),56) in let kept=store_i64(p,32,limit) in
+      Notice { token=rt_handle_new(address,6) }
+private effect(process) fn notice_release(notice:Notice) -> unit = if rt_handle_fd(notice.token,6)<0 then noop() else rt_handle_drop(notice.token,6)
+effect(process) fn notice_status(notice:Notice) -> IntResult
+  = if rt_handle_fd(notice.token,6)<0 then int_error(9,"invalid notice owner",0) else int_ok(0)
+; Replaces the value. Gives the new version.
+effect(process) fn notice_publish(notice:Notice,value:Arr u8 n) -> IntResult
+  = let address=rt_handle_fd(notice.token,6) in if address<0 then int_error(9,"invalid notice owner",0) else
+    let p=ptr_from_i64(address) in let limit=load_i64(p,32) in
+    if n>limit then int_error(90,concat("notice value exceeds ",int_text(limit)," bytes"),0) else
+    let pid=rt_getpid() in let publisher=atomic_compare_exchange_i64(p,24,0,pid) in
+    if publisher!=0 && publisher!=pid then int_error(16,"notice already has a publisher process",0) else
+    let version=atomic_load_i64(p,8) in let writing=atomic_store_i64(p,8,version+1) in
+    let copied=memcpy(ptr_add(p,64),data(value),n) in let length=atomic_store_i64(p,16,n) in
+    let published=atomic_store_i64(p,8,version+2) in let woken=rt_word_wake(ptr_add(p,8)) in int_ok((version+2)/2)
+; A reader: a plain value that names a notice, for a record field, a task's
+; argument or the context of serve_with. It reads while the notice's owner is
+; alive in the process that uses it; after that a read gives error 9.
+sealed type NoticeReader = { token:i64 }
+effect(process) fn notice_reader(notice:Notice) -> NoticeReader = NoticeReader { token=notice.token }
+private effect(process) fn notice_take(token:i64) -> BytesResult
+  = let address=rt_handle_fd(token,6) in if address<0 then bytes_error(9,"invalid notice owner",0) else
+    let p=ptr_from_i64(address) in let limit=load_i64(p,32) in
+    loop(tries=0,result=bytes_error(11,"notice is being written",0)) while !result.ok && result.error.code==11 && tries<100000
+      next(tries+1,
+        let before=atomic_load_i64(p,8) in let n=atomic_load_i64(p,16) in
+        if before%2!=0 then (let waited=rt_word_wait(ptr_add(p,8),before,1) in bytes_error(11,"notice is being written",0)) else
+        if n<0 || n>limit then bytes_error(11,"notice is being written",0) else
+        let copy=byte_uninit(n) in let copied=memcpy(data(copy),ptr_add(p,64),n) in
+        if atomic_load_i64(p,8)==before then bytes_ok(copy) else bytes_error(11,"notice is being written",0)) yield result
+effect(process) fn notice_read(reader:NoticeReader) -> BytesResult = notice_take(reader.token)
+effect(process) fn notice_value(notice:Notice) -> BytesResult = notice_take(notice.token)
+; How many values have been published; 0 before the first.
+effect(process) fn notice_version(reader:NoticeReader) -> i64
+  = let address=rt_handle_fd(reader.token,6) in if address<0 then 0 else atomic_load_i64(ptr_from_i64(address),8)/2

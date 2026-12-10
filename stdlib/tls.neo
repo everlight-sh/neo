@@ -719,6 +719,32 @@ private fn tls_pem_step(state:TlsPem,text:Arr u8 n) -> TlsPem
 fn tls_pem_certificates(text:Arr u8 n) -> Arr Certificate _
   = let state=loop(state=TlsPem { at=0,certificates=arr(i in 0..0) x509_parse("") }) while state.at<n next(tls_pem_step(state,text)) yield state in
     state.certificates
+; What a PEM bundle holds: the certificates accepted, how many blocks it had,
+; and for each block left out its place in the bundle (from 0), its subject
+; when the certificate could be read that far (DER, as in Certificate.subject)
+; and the reason, from x509_problem. More than 256 accepted is "more than 256
+; trust anchors".
+type TlsSkipped = { index:i64,subject:Arr u8 _,reason:Arr u8 _ }
+type TlsRoots = { path:Arr u8 _,certificates:Arr Certificate _,found:i64,skipped:Arr TlsSkipped _ }
+private fn tls_no_skipped() -> Arr TlsSkipped _ = arr(i in 0..0) TlsSkipped { index=0,subject="",reason="" }
+private fn tls_roots_step(state:TlsRoots,at:i64,text:Arr u8 n) -> TlsRoots
+  = let end=str_find(str_slice(text,at,n),"-----END CERTIFICATE-----") in
+    if !end.present then state else
+    let der=base64_decode(tls_pem_body(str_slice(text,at,at+end.value))) in let wire=if der.ok then der.value else "" in
+    let certificate=x509_parse(wire) in let full=len(state.certificates)>=256 in
+    if certificate.valid && !full then state with { certificates=push(state.certificates,certificate),found=state.found+1 } else
+    state with { found=state.found+1,skipped=push(state.skipped,TlsSkipped { index=state.found,subject=certificate.subject,reason=if certificate.valid then "more than 256 trust anchors" else x509_problem(wire) }) }
+fn tls_pem_report(text:Arr u8 n) -> TlsRoots
+  = let s=loop(at=0,state=TlsRoots { path="",certificates=arr(i in 0..0) x509_parse(""),found=0,skipped=tls_no_skipped() }) while at<n
+      next(let begin=str_find(str_slice(text,at,n),"-----BEGIN CERTIFICATE-----") in
+          if !begin.present then n else let start=at+begin.value+27 in let end=str_find(str_slice(text,start,n),"-----END CERTIFICATE-----") in if end.present then start+end.value+25 else n,
+        let begin=str_find(str_slice(text,at,n),"-----BEGIN CERTIFICATE-----") in if !begin.present then state else tls_roots_step(state,at+begin.value+27,text)) yield state in s
+; tls_system_roots with the account: which file was read and what was left out of it.
+effect(fs) fn tls_system_roots_report() -> TlsRoots
+  = loop(i=0,found=tls_pem_report("")) while len(found.certificates)==0 && i<5
+      next(i+1,let path=if i==0 then "/etc/ssl/certs/ca-certificates.crt" else if i==1 then "/etc/pki/tls/certs/ca-bundle.crt"
+          else if i==2 then "/etc/ssl/ca-bundle.pem" else if i==3 then "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem" else "/etc/ssl/cert.pem" in
+        let bundle=fs_read(path) in if bundle.ok then tls_pem_report(bundle.value) with { path=path } else found) yield found
 ; The system trust store, from the first bundle found in the usual places
 ; (Debian/Ubuntu, Fedora/RHEL, openSUSE, the extracted RHEL bundle, Alpine).
 effect(fs) fn tls_system_roots() -> Arr Certificate _

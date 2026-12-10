@@ -109,6 +109,38 @@ stdout = "serve_with OK\n"
 env.NEO_THREADS = "2"
 timeout = 60
 
+# std:notice (a value one process publishes and others read whole), mailboxes with a chosen message limit, http_workers.
+[[test]]
+name = "stdlib-notice-and-sized-mailbox"
+file = "fixtures/notice.neo"
+stdout = "notice OK\n"
+timeout = 60
+
+# std:sse gives the same events however the stream is cut into chunks; tls_pem_report names what a bundle leaves out.
+[[test]]
+name = "stdlib-sse-chunk-boundaries"
+file = "fixtures/sse_chunks.neo"
+stdout = "sse OK\n"
+timeout = 60
+
+[[test]]
+name = "stdlib-math-sine-cosine"
+file = "fixtures/math_circular.neo"
+stdout = "math circular OK\n"
+timeout = 60
+
+[[test]]
+name = "stdlib-md5"
+file = "fixtures/md5.neo"
+stdout = "md5 OK\n"
+timeout = 60
+
+[[test]]
+name = "stdlib-dtls"
+file = "fixtures/dtls.neo"
+stdout = "dtls OK\n"
+timeout = 120
+
 [[test]]
 name = "sha256-binary-stream"
 file = "fixtures/sha256_stdin.neo"

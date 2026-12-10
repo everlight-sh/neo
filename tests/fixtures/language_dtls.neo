@@ -1,0 +1,33 @@
+import "std:dtls"
+import "std:datagram"
+import "std:reactor"
+import "std:random"
+import "std:time"
+import "std:io"
+import "std:strings"
+; dtls_live client PORT | server PORT | certificate: a DTLS end over UDP on 127.0.0.1, for tests against other implementations.
+type Live = { state:Dtls,host:Arr u8 _,port:i64,data:Arr u8 _,said:bool }
+private fn hex(bytes:Arr u8 n) -> Arr u8 _ = let d="0123456789ABCDEF" in arr(i in 0..(n*2)) let b=str_byte(bytes,i/2) in let v=if i%2==0 then b/16 else b%16 in if v>=0 && v<16 then d[v] else '0'
+private effect(net) fn put(socket:Datagram,host:Arr u8 _,port:i64,bytes:Arr u8 n) -> unit = if n==0 || port==0 then noop() else let sent=datagram_try_send(socket,host,port,bytes) in noop()
+private effect(net,time,process) fn turn(socket:Datagram,cancellation:Cancellation,live:Live) -> Live
+  = let now=monotonic_ms().value in let wake=dtls_wake(live.state) in let wait=if wake<0 || wake-now>200 then 200 else if wake-now<1 then 1 else wake-now in
+    let said=dtls_connected(live.state) && !live.said in let hello=if said then dtls_send(live.state,"hello from neo\n") else dtls_tick(live.state,now) in
+    let sent=put(socket,live.host,live.port,hello.send) in let got=datagram_receive(socket,65507,deadline_after(wait).value,cancellation) in
+    let base=live with { state=hello.state,said=live.said || said } in if !got.ok then base else
+    let step=dtls_receive(base.state,got.bytes,monotonic_ms().value) in let answered=put(socket,got.host,got.port,step.send) in
+    base with { state=step.state,host=got.host,port=got.port,data=concat(base.data,step.data) }
+effect(fs,net,env,time,process) fn main() -> unit
+  = let mode=cli_arg(1).value in let identity=dtls_identity(random_bytes(32).value,random_bytes(8).value,"neo",1796860800,30) in check identity.ok in
+    if str_equal(mode,"certificate") then let out=print_out(identity.certificate) in noop() else
+    ; pause MS: a wait for the test script, which runs where there is no sleep tool.
+    if str_equal(mode,"pause") then let slept=sleep_ms(int_parse(cli_arg(2).value).value) in noop() else
+    let port=int_parse(cli_arg(2).value).value in let client=str_equal(mode,"client") in
+    using socket=udp_bind_ipv4("127.0.0.1",if client then 0 else port) in using cancellation=new_cancellation() in
+    let first=if client then dtls_start(dtls_client(identity,random_bytes(64).value),monotonic_ms().value) else DtlsStep { state=dtls_server(identity,random_bytes(64).value),send="",data="" } in
+    let sent=put(socket,"127.0.0.1",if client then port else 0,first.send) in let out=print_out(concat("fingerprint ",identity.fingerprint,"\n")) in let until=monotonic_ms().value+15000 in
+    let done=loop(live=Live { state=first.state,host="127.0.0.1",port=if client then port else 0,data="",said=false }) while monotonic_ms().value<until && !dtls_failed(live.state) && !(live.said && len(live.data)>0)
+      next(turn(socket,cancellation,live)) yield live in
+    let keys=dtls_srtp(done.state) in
+    let out=print_out(concat(if dtls_connected(done.state) then "connected" else concat("failed: ",done.state.error),"\npeer ",dtls_peer_fingerprint(done.state),"\nkeys ",hex(dtls_export(done.state,"EXTRACTOR-dtls_srtp",60)),
+      "\nprofile ",int_text(keys.profile)," extended ",if done.state.extended then "yes" else "no","\nheard [",done.data,"]\n")) in
+    let bye=dtls_close(done.state) in let sent=put(socket,done.host,done.port,bye.send) in noop()

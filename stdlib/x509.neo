@@ -144,6 +144,27 @@ fn x509_parse(wire:Arr u8 n) -> Certificate
         low != -9223372036854775807 && high>=low && (key.valid || len(ec)==65 || len(ec)==97) && mode!=0 && x509_signature_mode(wire,inner)==mode && extension.valid,
       der=wire,tbs=der_encoded(wire,tbs),issuer=der_encoded(wire,issuer),subject=der_encoded(wire,subject),key=key,ec_key=ec,
       signature=str_slice(wire,signature.body+1,signature.end),sig_mode=mode,not_before=low,not_after=high,extensions=extension }
+; Why x509_parse does not accept a certificate, in words; "" when it does.
+; The first thing found is named, in the order: the DER structure, the serial
+; number, the dates, the key, the signature algorithm, the extensions.
+fn x509_problem(wire:Arr u8 n) -> Arr u8 _
+  = if x509_parse(wire).valid then "" else
+    let outer=der_node(wire,0,n) in let tbs=der_node(wire,outer.body,outer.end) in let algorithm=der_node(wire,tbs.end,outer.end) in let signature=der_node(wire,algorithm.end,outer.end) in
+    let version=der_node(wire,tbs.body,tbs.end) in
+    let serial=der_node(wire,if version.tag==160 then version.end else tbs.body,tbs.end) in let inner=der_node(wire,serial.end,tbs.end) in
+    let issuer=der_node(wire,inner.end,tbs.end) in let validity=der_node(wire,issuer.end,tbs.end) in let before=der_node(wire,validity.body,validity.end) in let after=der_node(wire,before.end,validity.end) in
+    let subject=der_node(wire,validity.end,tbs.end) in let spki=der_node(wire,subject.end,tbs.end) in let key=x509_key(wire,spki) in let ec=x509_ec_key(wire,spki) in
+    let mode=x509_signature_mode(wire,algorithm) in let low=x509_time(wire,before) in let high=x509_time(wire,after) in
+    if n==0 then "not base64 or empty" else if n>65536 then "larger than 64 KiB" else
+    if !der_tree(wire,outer,0) || !outer.ok || outer.tag!=48 || outer.end!=n || !tbs.ok || tbs.tag!=48 || !algorithm.ok || !signature.ok || signature.tag!=3 || signature.end!=outer.end then "not a DER certificate" else
+    if !serial.ok || serial.tag!=2 || serial.end-serial.body<1 then "no serial number" else
+    if serial.end-serial.body>20 then "serial number longer than 20 bytes" else if str_byte(wire,serial.body)>=128 then "negative serial number" else
+    if serial.end-serial.body>1 && str_byte(wire,serial.body)==0 && str_byte(wire,serial.body+1)<128 then "serial number with a needless leading zero" else
+    if !issuer.ok || issuer.tag!=48 || !subject.ok || subject.tag!=48 then "issuer or subject is not a name" else
+    if !validity.ok || validity.tag!=48 || after.end!=validity.end || low== -9223372036854775807 || high<low then "invalid dates" else
+    if !(key.valid || len(ec)==65 || len(ec)==97) then "key is not an RSA, P-256 or P-384 key that this library accepts" else
+    if mode==0 then "signature algorithm is not RSA or ECDSA with SHA-256, SHA-384 or SHA-512" else
+    if x509_signature_mode(wire,inner)!=mode then "the two signature algorithm fields differ" else "an extension is malformed, repeated, or critical and unknown"
 private fn x509_dns_match(pattern:Arr u8 n,hostname:Arr u8 m) -> bool
   = let name=http_lower(pattern) in
     if str_equal(name,hostname) then dns_hostname(name) else

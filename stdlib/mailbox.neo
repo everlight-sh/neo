@@ -3,7 +3,8 @@ import "std:cancel"
 ; A bounded queue with many senders and one receiver, across fork and between
 ; the tasks of one process. Any process that holds the mailbox may send; the
 ; first process that receives is the receiver, and a second one gets an error.
-; At most capacity messages of <=4096 bytes, delivered whole, each once, and
+; At most capacity messages of <=4096 bytes (new_mailbox) or of the limit given
+; to new_mailbox_sized, up to 1 MiB, delivered whole, each once, and
 ; in the order the senders claimed their places; the messages of one sender
 ; keep their order. Nothing locks: a sender claims a place with one atomic
 ; compare-and-exchange, writes the message and publishes it, so senders never
@@ -13,18 +14,27 @@ import "std:cancel"
 ;
 ; The mapping: its size at 0, the next place to claim at 8, the next place to
 ; receive at 16, the count of published messages at 24, the receiver's process
-; at 40, closed at 48; then capacity slots of 4112 bytes: a turn number, the
-; length, the bytes. A slot can be claimed for place k when its turn is k, is
+; at 40, closed at 48, the slot size at 56; then capacity slots of that size
+; (the message limit and 16): a turn number, the length, the bytes. The
+; mapping is filled by the kernel as slots are first used, so a large limit
+; costs memory only for messages that large. A slot can be claimed for place k when its turn is k, is
 ; ready to receive when its turn is k+1, and is free again at k+capacity.
 resource type Mailbox = { token:i64 } drop mailbox_release
-effect(process) fn new_mailbox(capacity:i64) -> Mailbox
-  = if capacity<1 || capacity>1024 then Mailbox { token=-22 } else
-    let size=64+capacity*4112 in let address=rt_mmap(size) in
+effect(process) fn new_mailbox(capacity:i64) -> Mailbox = new_mailbox_sized(capacity,4096)
+; limit: the largest message in bytes, 1 to 1,048,576 (rounded up to a multiple of 8). capacity*limit may be at most 256 MiB.
+effect(process) fn new_mailbox_sized(capacity:i64,limit:i64) -> Mailbox
+  = if capacity<1 || capacity>1024 || limit<1 || limit>1048576 || capacity*limit>268435456 then Mailbox { token=-22 } else
+    let slot=(limit+7)/8*8+16 in let size=64+capacity*slot in let address=rt_mmap(size) in
     if address<0 then Mailbox { token=address } else
       let p=ptr_from_i64(address) in let length=store_i64(p,0,size) in
-      let clear=memset(ptr_add(p,8),i32(0),56) in
-      let turns=loop (i=0) while i<capacity next (let turn=store_i64(ptr_add(p,64+i*4112),0,i) in i+1) yield i in
+      let clear=memset(ptr_add(p,8),i32(0),56) in let sized=store_i64(p,56,slot) in
+      let turns=loop (i=0) while i<capacity next (let turn=store_i64(ptr_add(p,64+i*slot),0,i) in i+1) yield i in
       Mailbox { token=rt_handle_new(address,6) }
+; The largest message this mailbox takes.
+effect(process) fn mailbox_limit(mailbox:Mailbox) -> i64
+  = let address=rt_handle_fd(mailbox.token,6) in if address<0 then 0 else mailbox_slot(ptr_from_i64(address))-16
+private effect(process) fn mailbox_slot(p:ptr) -> i64 {result>=24, result<=1048592}
+  = let slot=load_i64(p,56) in if slot>=24 && slot<=1048592 then slot else 4112
 effect(process) fn mailbox_status(mailbox:Mailbox) -> IntResult
   = let address=rt_handle_fd(mailbox.token,6) in if address<0 then int_error(9,"invalid mailbox owner",0) else int_ok(0)
 ; The receiver letting go closes the mailbox: senders then get error 32.
@@ -45,12 +55,13 @@ effect(process) fn mailbox_waiting(mailbox:Mailbox) -> i64
     let p=ptr_from_i64(address) in let tail=atomic_load_i64(p,16) in let head=atomic_load_i64(p,8) in if head>tail then head-tail else 0
 ; One attempt to claim a place: error 4 when another sender took it first.
 private effect(process) fn mailbox_offer(p:ptr,message:Arr u8 n) -> IntResult
-  = if n>4096 then int_error(90,"mailbox message exceeds 4096 bytes",0) else
+  = let size=mailbox_slot(p) in
+    if n>size-16 then int_error(90,concat("mailbox message exceeds ",int_text(size-16)," bytes"),0) else
     if atomic_load_i64(p,48)!=0 then int_error(32,"mailbox is closed",0) else
-    let head=atomic_load_i64(p,8) in let capacity=(load_i64(p,0)-64)/4112 in
+    let head=atomic_load_i64(p,8) in let capacity=(load_i64(p,0)-64)/size in
     check capacity>=1 && capacity<=1024 && head>=0 in
     if head==9223372036854775807 then int_error(75,"mailbox sequence exhausted",0) else
-    let slot=ptr_add(p,64+(head%capacity)*4112) in let turn=atomic_load_i64(slot,0) in
+    let slot=ptr_add(p,64+(head%capacity)*size) in let turn=atomic_load_i64(slot,0) in
     if turn<head then int_error(11,"mailbox is full",0) else
     if turn>head || atomic_compare_exchange_i64(p,8,head,head+1)!=head then int_error(4,"mailbox place taken",0) else
       let length=store_i64(slot,8,n) in let copied=memcpy(ptr_add(slot,16),data(message),n) in
@@ -67,20 +78,20 @@ effect(process) fn mailbox_try_receive(mailbox:Mailbox) -> BytesResult
   = let address=rt_handle_fd(mailbox.token,6) in if address<0 then bytes_error(9,"invalid mailbox owner",0) else
     let p=ptr_from_i64(address) in let pid=rt_getpid() in let receiver=atomic_compare_exchange_i64(p,40,0,pid) in
     if receiver!=0 && receiver!=pid then bytes_error(16,"mailbox already has a receiver process",0) else
-    let tail=atomic_load_i64(p,16) in let capacity=(load_i64(p,0)-64)/4112 in
+    let size=mailbox_slot(p) in let tail=atomic_load_i64(p,16) in let capacity=(load_i64(p,0)-64)/size in
     check capacity>=1 && capacity<=1024 && tail>=0 in
-    let slot=ptr_add(p,64+(tail%capacity)*4112) in let closed=atomic_load_i64(p,48) in
+    let slot=ptr_add(p,64+(tail%capacity)*size) in let closed=atomic_load_i64(p,48) in
     if atomic_load_i64(slot,0)!=tail+1 then
       (if closed!=0 && atomic_load_i64(p,8)==tail then bytes_error(32,"mailbox is closed",0) else bytes_error(11,"mailbox is empty",0)) else
-      let n=load_i64(slot,8) in check n>=0 && n<=4096 in let result=bytes_ok(view(ptr_add(slot,16),n)) in
+      let n=load_i64(slot,8) in check n>=0 && n<=size-16 in let result=bytes_ok(view(ptr_add(slot,16),n)) in
       let freed=atomic_store_i64(slot,0,tail+capacity) in
       let consumed=atomic_store_i64(p,16,tail+1) in let wake=rt_word_wake(ptr_add(p,16)) in result
 private effect(process,time) fn mailbox_pause(token:i64,sending:bool,deadline:i64) -> unit
   = let address=rt_handle_fd(token,6) in if address<0 then noop() else
     let p=ptr_from_i64(address) in let word=if sending then 16 else 24 in let expected=atomic_load_i64(p,word) in
-    let capacity=(load_i64(p,0)-64)/4112 in check capacity>=1 && capacity<=1024 in
+    let size=mailbox_slot(p) in let capacity=(load_i64(p,0)-64)/size in check capacity>=1 && capacity<=1024 in
     let place=atomic_load_i64(p,if sending then 8 else 16) in check place>=0 in
-    let turn=atomic_load_i64(ptr_add(p,64+(place%capacity)*4112),0) in
+    let turn=atomic_load_i64(ptr_add(p,64+(place%capacity)*size),0) in
     let blocked=atomic_load_i64(p,48)==0 && (if sending then turn<place else turn!=place+1) in
     if !blocked || deadline_remaining(deadline)==0 then noop() else let waited=rt_word_wait(ptr_add(p,word),expected,1) in noop()
 private effect(process,time) fn mailbox_put_wait(token:i64,message:Arr u8 n,deadline:i64,cancellation:Cancellation) -> IntResult

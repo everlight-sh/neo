@@ -1,0 +1,30 @@
+; std:sse: the events of a stream do not depend on where its chunks are cut.
+; One stream with every line form is fed whole, a byte at a time, and in
+; pieces of 2 to 40 bytes; each feeding must give the same events.
+import "std:sse"
+import "std:vec"
+import "std:strings"
+import "std:io"
+import "std:tls"
+fn stream() -> Arr u8 _
+  = concat("\xef\xbb\xbf: a comment\n","data: one\n\n","event: named\r\ndata: two\r\ndata: lines\r\n\r\n","id: 7\rretry: 250\rdata:no space\r\r",
+      "data\n\n","unknown: field\ndata:  two spaces\nid: bad\0id\n\n","retry: 12x\ndata: {\"delta\":\"a: b\"}\n\n\n\n","event: last\ndata: tail\n\n","data: never dispatched")
+fn show(events:Vec<SSEEvent>) -> Arr u8 _
+  = loop(i=0,out="") while i<vec_len(events) next(i+1,match vec_get(events,i) { None => out,Some(e) => concat(out,"[",e.event,"|",e.data,"|",e.id,"|",int_text(e.retry),"]") }) yield out
+type Fed = { state:SSE,out:Arr u8 _,ok:bool }
+fn feed(text:Arr u8 n,piece:i64) -> Arr u8 _
+  = let step=if piece<1 then n+1 else piece in
+    let fed=loop(at=0,f=Fed { state=sse_new(),out="",ok=true }) while at<n && f.ok
+      next(at+step,let part=sse_feed(f.state,str_slice(text,at,if at+step<n then at+step else n),4096) in Fed { state=part.state,out=concat(f.out,show(part.events)),ok=part.ok }) yield f in
+    if fed.ok then fed.out else concat(fed.out,"FAILED")
+fn main() -> Arr u8 _
+  = let text=stream() in let whole=feed(text,0) in
+    let expected=concat("[message|one||-1]","[named|two\nlines||-1]","[message|no space|7|250]","[message||7|250]","[message| two spaces|7|250]","[message|{\"delta\":\"a: b\"}|7|250]","[last|tail|7|250]") in
+    let same=loop(piece=1,good=true) while good && piece<=40 next(piece+1,str_equal(feed(text,piece),whole)) yield good in
+    ; A line longer than the limit fails, whether it comes whole or in pieces; a failed parser stays failed.
+    let long=concat("data: ",arr(i in 0..5000) u8(97),"\n\n") in let a=sse_feed(sse_new(),long,4096) in let pieces=feed(long,7) in let b=len(pieces)>=6 && str_equal(str_slice(pieces,len(pieces)-6,len(pieces)),"FAILED") in let c=sse_feed(a.state,"data: x\n\n",4096) in
+    ; A bundle with no certificate, and one whose block is not a certificate.
+    let none=tls_pem_report("nothing here") in let bad=tls_pem_report("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n") in
+    let roots=none.found==0 && len(none.skipped)==0 && bad.found==2 && len(bad.certificates)==0 && len(bad.skipped)==2 &&
+      (if len(bad.skipped)==2 then bad.skipped[0].index==0 && str_equal(bad.skipped[0].reason,"not a DER certificate") && bad.skipped[1].index==1 && str_equal(bad.skipped[1].reason,"not base64 or empty") else false) in
+    if str_equal(whole,expected) && same && !a.ok && b && !c.ok && roots then "sse OK\n" else concat("sse FAILED\n",whole,"\n",if same then "" else "pieces differ\n",if roots then "" else "roots\n")

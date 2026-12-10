@@ -619,3 +619,14 @@ PASS a proxy that wants credentials: 407 without them, Basic credentials from th
 PASS proxies from the environment: http_proxy before HTTP_PROXY, ALL_PROXY for https, NO_PROXY
 """
 timeout = 300
+
+# DTLS 1.2 with SRTP key export (std:dtls) against openssl s_server and s_client.
+[[test]]
+name = "dtls-language"
+file = "drivers/dtls_language.neo"
+stdout = """
+PASS openssl reads the generated certificate and verifies its signature
+PASS client against openssl s_server: same SRTP keys, the peer's fingerprint, data both ways
+PASS server against openssl s_client: same SRTP keys, the peer's fingerprint, data both ways
+"""
+timeout = 300

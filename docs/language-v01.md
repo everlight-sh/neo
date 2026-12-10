@@ -411,6 +411,19 @@ and the CPU's AES instructions, a record whose plaintext fits is opened straight
 into it. More application data than the room given fails the session, and after
 an error that memory may hold unauthenticated bytes.
 
+`tls_system_roots()` reads the system's certificate bundle and keeps the
+certificates this library can use as trust anchors; others are left out.
+`tls_system_roots_report()` gives the same certificates with the account:
+`path` (the file read), `found` (the blocks in it) and `skipped`, one entry
+for each block left out with its `index` in the bundle, its `subject` and
+the `reason` (a negative serial number, a key that is not an accepted RSA,
+P-256 or P-384 key, an extension the parser refuses, and so on).
+`tls_pem_report(text)` does the same for PEM text, and `x509_problem(der)`
+gives the reason for one certificate. On a current macOS bundle 120 of 128
+load and on the Ubuntu test machine 143 of 148; the ones left out are old
+roots whose key or serial number the parser refuses and roots with an
+extension it does not accept.
+
 This is a deliberately limited, unaudited implementation: a TLS 1.2 client
 (ECDHE with AES-128-GCM or ChaCha20-Poly1305) exists beside TLS 1.3, but no
 client certificates, 0-RTT, AIA fetching,
@@ -1025,7 +1038,9 @@ other than through a type parameter.
 
 `std:mailbox` is a bounded queue with many senders and one receiver, across
 `process_fork` and between the tasks of one process. `new_mailbox(capacity)`
-(1..1,024 messages of 0..4,096 bytes), `mailbox_try_send`, `mailbox_try_receive`,
+(1..1,024 messages of 0..4,096 bytes) or `new_mailbox_sized(capacity, limit)`
+for messages of up to `limit` bytes (at most 1 MiB; memory is used only for
+messages that large; `mailbox_limit` gives it back), `mailbox_try_send`, `mailbox_try_receive`,
 `mailbox_send` and `mailbox_receive` with a monotonic deadline and a
 Cancellation, `mailbox_waiting`, `mailbox_close`. Any process holding the
 mailbox may send; the first process to receive is the receiver and a second
@@ -1079,6 +1094,23 @@ A program that uses `serve_with` counts references atomically on memory its
 workers share; in a measurement with two workers its throughput equalled
 `serve_effect`'s (about 100,000 requests a second on a two-core machine, where
 the load generator is the limit).
+
+`std:notice` is the other direction: one value that one process publishes
+and every process holding the notice reads. `new_notice(limit)` (up to
+16 MiB), `notice_publish(notice, bytes)` replaces the value and gives its
+version; `notice_reader(notice)` is a plain value for a record field or the
+context of `serve_with`, and `notice_read(reader)` gives the latest value,
+always a whole one, without waiting for the publisher. `notice_version`
+counts the values published, so a reader can tell whether anything changed
+without copying. The first process that publishes is the publisher; another
+gets error 16. With a mailbox in and a notice out, an HTTP handler can pass
+events to the process that started the server and answer questions about its
+live state without a file between them.
+
+`std:http_workers`: `http_workers(count)` sets how many worker processes
+`serve`, `serve_effect` and `serve_with` start (1 to 256; 0 for the default,
+one for each core or `NEO_THREADS`). It does not change how many threads
+parallel loops use. Call it before serving.
 
 ## More additions (2026-12-08)
 
@@ -1319,6 +1351,33 @@ WebSocket/STUN/SRTP compatibility. These source algorithms and their generated
 machine code have not been independently audited for cryptographic security or
 constant-time behavior. Independent NIST/RFC and Go vectors are regression
 evidence, not security certification.
+
+`std:md5` gives `md5`, `md5_hex` and `hmac_md5`. MD5 is broken as a hash;
+it is here because SIP and HTTP digest authentication and TURN long-term keys
+are defined with it. `std:math` also has `math_pi`, `math_sin` and `math_cos`.
+
+`std:dtls` is DTLS 1.2 for WebRTC media set-up. It does no input or output:
+a connection is a value, and each call returns the next value together with
+the datagrams to send and any application data that arrived. Make an identity
+with `dtls_identity(secret, serial, name, from_seconds, days)` (a self-signed
+P-256 certificate; `fingerprint` is the SHA-256 text an SDP offer carries),
+start with `dtls_client` or `dtls_server` and `dtls_start`, pass each received
+datagram to `dtls_receive`, and call `dtls_tick` when the time `dtls_wake`
+gives has passed (lost flights are sent again after 1 s, doubling to 8 s; the
+handshake fails after seven repeats). When `dtls_connected` is true,
+`dtls_peer_fingerprint` is what must equal the fingerprint the peer announced,
+`dtls_srtp` gives the SRTP keys and salts for both directions, `dtls_export`
+any other exported keying material, and `dtls_send` and `dtls_close` protect
+application data and the closing alert. The profile is one suite,
+TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 on P-256, with the extended master
+secret when the peer offers it, SRTP_AES128_CM_HMAC_SHA1_80, and a certificate
+from both ends. The client follows a HelloVerifyRequest; the server does not
+send one, so put it behind ICE or another address check. Not here: DTLS 1.3,
+RSA or other curves, session resumption, sending handshake messages in
+fragments (received fragments are put together when they arrive in order),
+and certificate chains: the peer is identified by its fingerprint alone.
+`tests/drivers/dtls_language.neo` runs both roles against OpenSSL. The same
+caution as for the other source cryptography applies.
 
 A resource factory may use a temporary owner internally and return a distinct
 new resource. Cleanup still occurs once; returning the temporary itself or a

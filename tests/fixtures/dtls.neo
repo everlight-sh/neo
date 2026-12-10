@@ -1,0 +1,41 @@
+import "std:dtls"
+import "std:io"
+import "std:strings"
+; Two DTLS ends in one process, passing datagrams by hand.
+type Pair = { client:Dtls,server:Dtls,to_server:Arr u8 _,to_client:Arr u8 _,rounds:i64 }
+private fn bytes(seed:i64,count:i64) -> Arr u8 _ = check count>=0 in arr(i in 0..count) u8(bit_and(seed*131+i*197+i*i*7+11,255))
+private fn turn(pair:Pair,now:i64) -> Pair
+  = let at_server=dtls_receive(pair.server,pair.to_server,now) in let at_client=dtls_receive(pair.client,pair.to_client,now) in
+    Pair { client=at_client.state,server=at_server.state,to_server=at_client.send,to_client=at_server.send,rounds=pair.rounds+1 }
+private fn run(pair:Pair,now:i64) -> Pair = loop(pair=pair) while pair.rounds<20 && (len(pair.to_server)>0 || len(pair.to_client)>0) next(turn(pair,now)) yield pair
+private fn flip(text:Arr u8 n,at:i64) -> Arr u8 _ = arr(i in 0..n) if i==at then u8(bit_xor(i64(text[i]),1)) else text[i]
+effect(fs) fn main() -> unit
+  = let alice=dtls_identity(bytes(1,32),bytes(2,8),"alice",1796860800,30) in let bob=dtls_identity(bytes(3,32),bytes(4,8),"bob",1796860800,30) in
+    check alice.ok && bob.ok && len(alice.fingerprint)==95 && !str_equal(alice.fingerprint,bob.fingerprint) && len(dtls_certificate_key(alice.certificate))==65 in
+    let hello=dtls_start(dtls_client(alice,bytes(5,64)),0) in check len(hello.send)>0 && dtls_wake(hello.state)==1000 in
+    let done=run(Pair { client=hello.state,server=dtls_server(bob,bytes(6,64)),to_server=hello.send,to_client="",rounds=0 },10) in
+    check dtls_connected(done.client) && dtls_connected(done.server) in
+    check str_equal(dtls_peer_fingerprint(done.client),bob.fingerprint) && str_equal(dtls_peer_fingerprint(done.server),alice.fingerprint) in
+    let mine=dtls_srtp(done.client) in let theirs=dtls_srtp(done.server) in
+    check mine.ok && theirs.ok && len(mine.client_key)==16 && len(mine.server_salt)==14 && str_equal(mine.client_key,theirs.client_key) && str_equal(mine.server_key,theirs.server_key) in
+    check str_equal(mine.client_salt,theirs.client_salt) && str_equal(mine.server_salt,theirs.server_salt) && !str_equal(mine.client_key,mine.server_key) in
+    ; Application data both ways; a changed byte or a repeat is dropped.
+    let out=dtls_send(done.client,"to the server") in let got=dtls_receive(done.server,out.send,20) in check str_equal(got.data,"to the server") in
+    let again=dtls_receive(got.state,out.send,21) in check len(again.data)==0 in
+    let bad=dtls_receive(got.state,flip(out.send,len(out.send)-1),21) in check len(bad.data)==0 && dtls_connected(bad.state) in
+    let back=dtls_send(got.state,"to the client") in let heard=dtls_receive(out.state,back.send,22) in check str_equal(heard.data,"to the client") in
+    ; A lost first flight is sent again when the clock says so, with new record numbers.
+    let first=dtls_start(dtls_client(alice,bytes(7,64)),0) in let early=dtls_tick(first.state,999) in check len(early.send)==0 in
+    let repeat=dtls_tick(first.state,1000) in check len(repeat.send)==len(first.send) && !str_equal(repeat.send,first.send) && dtls_wake(repeat.state)==3000 in
+    let late=run(Pair { client=repeat.state,server=dtls_server(bob,bytes(8,64)),to_server=repeat.send,to_client="",rounds=0 },1010) in check dtls_connected(late.client) && dtls_connected(late.server) in
+    ; The server's last flight is lost: the client repeats its own, and the server answers again.
+    let start=dtls_start(dtls_client(alice,bytes(9,64)),0) in let s1=dtls_receive(dtls_server(bob,bytes(10,64)),start.send,1) in let c1=dtls_receive(start.state,s1.send,2) in
+    let s2=dtls_receive(s1.state,c1.send,3) in check dtls_connected(s2.state) && !dtls_connected(c1.state) && len(s2.send)>0 in
+    let c2=dtls_tick(c1.state,1002) in check len(c2.send)>0 in let s3=dtls_receive(s2.state,c2.send,1003) in check len(s3.send)>0 in
+    let c3=dtls_receive(c2.state,s3.send,1004) in check dtls_connected(c3.state) && str_equal(dtls_srtp(c3.state).client_key,dtls_srtp(s3.state).client_key) in
+    ; Nobody answers: the handshake gives up.
+    let lonely=loop(i=0,s=start.state,now=0) while i<12 && !dtls_failed(s) next(i+1,dtls_tick(s,now+8000).state,now+8000) yield s in check dtls_failed(lonely) && str_equal(lonely.error,"handshake timed out") in
+    ; A changed server flight is refused.
+    let forged=dtls_receive(start.state,flip(s1.send,len(s1.send)-40),2) in check !dtls_connected(forged.state) in
+    let closing=dtls_close(done.client) in let closed=dtls_receive(done.server,closing.send,30) in check dtls_failed(closed.state) && str_equal(closed.state.error,"closed by the peer") in
+    let out=print_out("dtls OK\n") in noop()

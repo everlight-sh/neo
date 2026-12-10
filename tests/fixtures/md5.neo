@@ -1,0 +1,12 @@
+; std:md5 against RFC 1321's test suite, lengths around the padding boundary
+; (checked against Python's hashlib) and RFC 2202 HMAC-MD5 cases 2 and 6.
+import "std:md5"
+import "std:io"
+import "std:strings"
+fn pattern(n:i64) -> Arr u8 _ = arr(i in 0..(if n>0 then n else 0)) u8((i*7+3)%251)
+fn same(borrow got:Arr u8 _, borrow want:Arr u8 _) -> i64 = if str_equal(got,want) then 0 else 1
+fn hex(borrow bytes:Arr u8 _) -> Arr u8 _
+  = let digits="0123456789abcdef" in arr(i in 0..(len(bytes)*2)) check i/2>=0 && i/2<len(bytes) in let b=i64(bytes[i/2]) in let v=if i%2==0 then b/16 else b%16 in check v>=0 && v<16 in digits[v]
+effect(fs) fn main() -> unit
+  = let bad=same(md5_hex(""),"d41d8cd98f00b204e9800998ecf8427e")+same(md5_hex("a"),"0cc175b9c0f1b6a831c399e269772661")+same(md5_hex("abc"),"900150983cd24fb0d6963f7d28e17f72")+same(md5_hex("message digest"),"f96b697d7cb7938d525a2f31aaf161d0")+same(md5_hex("abcdefghijklmnopqrstuvwxyz"),"c3fcd3d76192e4007dfb496cca67e13b")+same(md5_hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),"d174ab98d277d9f5a5611c2c9f419d9f")+same(md5_hex("12345678901234567890123456789012345678901234567890123456789012345678901234567890"),"57edf4a22be3c955ac49da2e2107b67a")+same(md5_hex(pattern(55)),"030157be00035d098644cfc70e5deaea")+same(md5_hex(pattern(56)),"8e758df1ec8681fc06daa64253668f13")+same(md5_hex(pattern(57)),"7cc4dbe44c422ac3e98466e4ff92bb95")+same(md5_hex(pattern(63)),"4a805576b511a836fefee199fb797ae5")+same(md5_hex(pattern(64)),"7a0cbe2eab91195c56eae7f83588d243")+same(md5_hex(pattern(65)),"940b4e909b09d4828b0eebe642613192")+same(md5_hex(pattern(119)),"c78b1987e67f5f382adb7de5fed3e55e")+same(md5_hex(pattern(120)),"4bebaf2293f8b2e434f1a4f024eea593")+same(md5_hex(pattern(121)),"3c68a71adfe5801bdfdfe28e0cf56421")+same(md5_hex(pattern(1000)),"c90582fbbeb1275142915b85da61ade9")+same(md5_hex(pattern(100000)),"e82210e5ca4fe2021408617cb7b4c5e7")+same(hex(hmac_md5("Jefe","what do ya want for nothing?")),"750c783e6ab0b503eaa86e310a5db738")+same(hex(hmac_md5(arr(i in 0..80) u8(170),"Test Using Larger Than Block-Size Key - Hash Key First")),"6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd")+same(hex(md5("abc")),md5_hex("abc")) in
+    let shown=print_out(if bad==0 then "md5 OK\n" else concat("md5 failed: ",int_text(bad),"\n")) in noop()

@@ -1,0 +1,13 @@
+; How many worker processes serve, serve_effect and serve_with start.
+;
+;   let set=http_workers(1) in serve_effect(8080,function(handle))
+;
+; Without a call the server starts one worker for each CPU core, or NEO_THREADS
+; of them when that is set. NEO_THREADS also sets how many threads parallel
+; loops use; http_workers changes only the server. A control API with a few
+; requests a minute wants 1; a count above the core count gains nothing.
+; count: 1 to 256; 0 goes back to the default. Call it before serving: a
+; running server keeps the count it started with. Gives the count now set.
+effect(process) fn http_workers(count:i64) -> i64
+  = let bounded=if count<0 then 0 else if count>256 then 256 else count in
+    let saved=store_i64(runtime_state(),1712,bounded) in bounded

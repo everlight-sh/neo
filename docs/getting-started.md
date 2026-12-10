@@ -83,6 +83,17 @@ fn main () -> i64
 42
 ```
 
+What `main` returns is printed: an `i64` as a number and a line end, bytes as
+they are. A program that prints for itself and should print nothing more
+returns `unit` (`effect(...) fn main() -> unit`, ending in `noop()`); a
+`main` that ends in `0` prints a `0`. To set the exit status, call
+`process_exit(code)`.
+
+A function value that captures the values around it is pure: it cannot do
+input or output. A callback that reads or writes is a named top-level `effect fn`,
+passed with `function(name)`, and what it needs travels in an explicit
+context value, as in `serve_with(port, context, function(handle))`.
+
 ## Modules and data
 
 `import "helpers.neo"` loads a relative file. `import "std:json"` loads the
@@ -192,6 +203,10 @@ with the current `neoc` compiler.
 | `std:reactor`, `std:datagram` | Kernel poll over generational interests and scoped IPv4 UDP |
 | `std:buffer` | Scoped private mutable bytes/words with checked access and copied snapshots |
 | `std:aes`, `std:p256`, `std:sha1` | Experimental Neo crypto and legacy protocol compatibility |
+| `std:mailbox`, `std:notice` | Many senders to one receiver across processes (messages up to a chosen limit); one value a process publishes for others to read whole |
+| `std:http_workers` | How many worker processes the HTTP server starts, apart from `NEO_THREADS` |
+| `std:md5` | MD5 and HMAC-MD5, for protocols that still require them (SIP and HTTP digest, TURN keys); not for new designs |
+| `std:dtls` | Experimental DTLS 1.2 over datagrams the caller sends and receives, with SRTP key export for WebRTC |
 
 JSON values own source slices and object-member indexes. Parsing validates strict
 syntax and UTF-8 together; accessors reuse that invariant instead of revalidating

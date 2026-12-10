@@ -1,0 +1,21 @@
+; DTLS 1.2 (std:dtls) against openssl, both roles: the program in
+; tests/fixtures/language_dtls.neo is run by tests/fixtures/dtls_openssl.sh,
+; which compares the exported SRTP keying material, the certificate
+; fingerprints and the application data on each side.
+import "std:fs"
+import "std:io"
+import "std:process"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/build.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/test_process.neo"
+import "../../compiler/src/text.neo"
+
+effect fn main() -> unit
+  = let tools=dv_tools() in let dir=dv_temp("dtls") in let live=pt_join(dir,"dtls_live") in
+    let built=dv_build(tools,pt_join(tools.here,"../fixtures/language_dtls.neo"),live,md_words()) in
+    let args=push(push(push(push(md_words(),pt_join(tools.here,"../fixtures/dtls_openssl.sh")),dir),live),int_text(nw_port())) in
+    let output=dv_output(bd_find_tool("sh"),push(args,int_text(nw_port())),md_words(),"") in
+    let shown=print_out(output) in dv_clean(dir)

@@ -1,0 +1,41 @@
+; MD5 (RFC 1321), for protocols that still require it: HTTP and SIP digest
+; authentication, legacy checksums. It is broken for collisions; do not use it
+; for signatures or integrity in new designs.
+import "std:strings"
+private fn md5_u32(v:i64) -> i64 = bit_and(v,4294967295)
+private fn md5_rol(v:i64,n:i64) -> i64 = md5_u32(bit_or(shift_left(v,n),shift_right(v,32-n)))
+private fn md5_digit(c:u8) -> i64 = if i64(c)<=57 then i64(c)-48 else i64(c)-87
+; floor(2^32 * abs(sin(i+1))) for i in 0..64, as hex.
+private fn md5_constants() -> Arr i64 _
+  = let text="d76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc821e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8afffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd16fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391" in
+    arr(i in 0..64) loop(k=0,value=0) while k<8 next(k+1,let at=i*8+k in check at>=0 && at<len(text) in value*16+md5_digit(text[at])) yield value
+; The rotation of each step, as a letter (a is 1).
+private fn md5_shifts() -> Arr i64 _
+  = let text="glqvglqvglqvglqveinteinteinteintdkpwdkpwdkpwdkpwfjoufjoufjoufjou" in arr(i in 0..64) check i<len(text) in i64(text[i])-96
+type Md5State = { a:i64,b:i64,c:i64,d:i64 }
+private fn md5_block(s:Md5State,text:Arr u8 n,block:i64,padded:i64,borrow constants:Arr i64 _,borrow shifts:Arr i64 _) -> Md5State
+  = check n<=16777216 && block>=0 && block<=262145 && padded>=8 && len(constants)==64 && len(shifts)==64 in
+    ; Little-endian words; the padding is a 1 bit, zeros, then the bit length in 8 bytes.
+    let words=arr(j in 0..16) loop(k=0,value=0) while k<4 next(k+1,
+      let at=block*64+j*4+k in let byte=if at<n then check at>=0 && at<n in i64(text[at]) else if at==n then 128 else if at>=padded-8 then bit_and(shift_right(n*8,(at-(padded-8))*8),255) else 0 in
+      bit_or(value,shift_left(byte,k*8))) yield value in
+    let r=loop(i=0,r=s) while i<64 next(i+1,check i>=0 && i<64 in
+      let f=if i<16 then bit_or(bit_and(r.b,r.c),bit_and(bit_xor(r.b,4294967295),r.d)) else if i<32 then bit_or(bit_and(r.d,r.b),bit_and(bit_xor(r.d,4294967295),r.c))
+        else if i<48 then bit_xor(bit_xor(r.b,r.c),r.d) else bit_xor(r.c,bit_or(r.b,bit_xor(r.d,4294967295))) in
+      let g=if i<16 then i else if i<32 then (5*i+1)%16 else if i<48 then (3*i+5)%16 else (7*i)%16 in check g>=0 && g<16 in
+      Md5State { a=r.d,b=md5_u32(r.b+md5_rol(md5_u32(r.a+f+constants[i]+words[g]),shifts[i])),c=r.b,d=r.c }) yield r in
+    Md5State { a=md5_u32(s.a+r.a),b=md5_u32(s.b+r.b),c=md5_u32(s.c+r.c),d=md5_u32(s.d+r.d) }
+; The 16-byte digest of up to 16 MiB.
+fn md5(text:Arr u8 n) -> Arr u8 _
+  = check n<=16777216 in let padded=(n+72)/64*64 in let constants=md5_constants() in let shifts=md5_shifts() in
+    let result=loop(i=0,s=Md5State { a=1732584193,b=4023233417,c=2562383102,d=271733878 }) while i<padded/64 next(i+1,md5_block(s,text,i,padded,constants,shifts)) yield s in
+    arr(i in 0..16) u8(bit_and(shift_right(if i/4==0 then result.a else if i/4==1 then result.b else if i/4==2 then result.c else result.d,(i%4)*8),255))
+; The digest as 32 lower-case hex digits, the form digest authentication uses.
+fn md5_hex(text:Arr u8 n) -> Arr u8 _
+  = let digest=md5(text) in let digits="0123456789abcdef" in
+    arr(i in 0..32) check i/2<len(digest) in let byte=i64(digest[i/2]) in let nibble=if i%2==0 then byte/16 else byte%16 in check nibble>=0 && nibble<16 in digits[nibble]
+fn hmac_md5(key:Arr u8 n,message:Arr u8 m) -> Arr u8 _
+  = check n<=16777216 && m<=16777000 in let bounded=if n>64 then md5(key) else key in
+    let inner=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,54)) in
+    let outer=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,92)) in
+    md5(concat(outer,md5(concat(inner,message))))

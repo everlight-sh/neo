@@ -503,7 +503,9 @@ effect fn rt_http_supervise(listener:i64, handler:ptr, control:ptr, workers:i64{
 export effect fn ax_serve_shared (port : i64, handler : ptr) -> i64 = ax_serve(port, handler)
 export effect fn ax_serve (port : i64, handler : ptr) -> i64
   = let listener = rt_listener(port) in
-    let workers = rt_threads() in
+    ; The HTTP worker count set in code (http_workers, state 1712) comes before NEO_THREADS and the core count.
+    let chosen = load_i64(runtime_state(), 1712) in
+    let workers = if chosen >= 1 && chosen <= 256 then chosen else rt_threads() in
     let parent = rt_getpid() in
     let control = rt_map(65536) in
     let flags=store_i64(control,16,load_i64(runtime_state(),1680)) in let grace=store_i64(control,24,load_i64(runtime_state(),1688)) in let count=store_i64(control,40,workers) in

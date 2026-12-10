@@ -1,0 +1,39 @@
+; std:notice and sized mailboxes: one publisher, four reader processes that
+; must only ever see whole values, and a mailbox that carries 200,000 bytes.
+import "std:io"
+import "std:strings"
+import "std:mailbox"
+import "std:notice"
+import "std:http_workers"
+import "std:cancel"
+import "std:time"
+; Value k: a length that follows from k, every byte k%251.
+fn value(k:i64) -> Arr u8 _ = let size=1+(k*7919)%60000 in arr(i in 0..(if size>0 then size else 0)) u8(k%251)
+fn whole(borrow bytes:Arr u8 n) -> bool
+  = n==0 || str_equal(bytes,"beta, longer") || (let k=str_byte(bytes,0) in loop(i=0,good=true) while good && i<n next(i+1,str_byte(bytes,i)==k) yield good)
+effect(fs,process,time,unsafe) fn read_all(reader:NoticeReader) -> i64
+  = loop(i=0,bad=0,last=0) while bad==0 && last<2000 && i<4000000
+      next(i+1,let got=notice_read(reader) in if got.ok && whole(got.value) then 0 else 1,notice_version(reader)) yield bad
+effect(fs,process,time,unsafe) fn start(reader:NoticeReader) -> i64
+  = let forked=process_fork() in check forked.ok in
+    if forked.value==0 then let bad=read_all(reader) in let gone=process_exit(bad) in 0 else forked.value
+effect(fs,process,time,unsafe) fn main() -> unit
+  = using stop=new_cancellation() in using board=new_notice(65536) in using box=new_mailbox_sized(3,200000) in using none=new_notice(0) in
+    let reader=notice_reader(board) in let before=notice_read(reader) in
+    let a=before.ok && len(before.value)==0 && notice_version(reader)==0 && !notice_status(none).ok in
+    let first=notice_publish(board,"alpha") in let held=notice_read(reader) in let second=notice_publish(board,"beta, longer") in let now=notice_read(reader) in
+    let b=first.ok && first.value==1 && second.ok && second.value==2 && str_equal(held.value,"alpha") && str_equal(now.value,"beta, longer") && notice_version(reader)==2 in
+    let large=notice_publish(board,arr(i in 0..65537) u8(1)) in let c=!large.ok && large.error.code==90 && str_equal(notice_value(board).value,"beta, longer") in
+    let pids=loop(i=0,pids=arr(k in 0..4) 0) while i<4 next(i+1,let pid=start(reader) in arr(k in 0..4) if k==i then pid else (if k>=0 && k<len(pids) then pids[k] else 0)) yield pids in
+    let published=loop(k=3,good=true) while good && k<=2000 next(k+1,notice_publish(board,value(k)).ok) yield good in
+    let exits=loop(i=0,good=true) while i<4 next(i+1,let done=process_wait(if i>=0 && i<len(pids) then pids[i] else 0) in good && done.ok && done.value==0) yield good in
+    ; A reader in another process cannot publish.
+    let forked=process_fork() in check forked.ok in
+    let child=if forked.value==0 then (let tried=notice_publish(board,"intruder") in let gone=process_exit(if !tried.ok && tried.error.code==16 then 0 else 1) in 0) else forked.value in
+    let other=process_wait(child) in let d=published && exits && other.ok && other.value==0 && whole(notice_value(board).value) && notice_version(reader)==2000 in
+    ; The sized mailbox: its limit, a message at the limit, one over it.
+    let big=arr(i in 0..200000) u8(i%253) in let sent=mailbox_try_send(box,big) in let over=mailbox_try_send(box,arr(i in 0..200001) u8(0)) in let got=mailbox_try_receive(box) in
+    let e=mailbox_limit(box)==200000 && sent.ok && !over.ok && over.error.code==90 && got.ok && str_equal(got.value,big) in
+    using plain=new_mailbox(2) in let f=mailbox_limit(plain)==4096 && !mailbox_try_send(plain,arr(i in 0..4097) u8(0)).ok && mailbox_try_send(plain,arr(i in 0..4096) u8(0)).ok in
+    let g=http_workers(3)==3 && http_workers(999)==256 && http_workers(-1)==0 in
+    let out=print_out(if a && b && c && d && e && f && g then "notice OK\n" else concat("notice FAILED ",if a then "" else "a",if b then "" else "b",if c then "" else "c",if d then "" else concat("d[",if published then "" else "p",if exits then "" else "x",if other.ok && other.value==0 then "" else "o",int_text(notice_version(reader)),"]"),if e then "" else "e",if f then "" else "f",if g then "" else "g","\n")) in noop()
