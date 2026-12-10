@@ -16,7 +16,7 @@ options="-cert ec.pem -key ec.key -use_srtp SRTP_AES128_CM_SHA1_80 -keymatexport
 
 "$live" certificate > neo.der
 openssl x509 -inform der -in neo.der -out neo.pem 2>/dev/null
-if openssl verify -CAfile neo.pem neo.pem >/dev/null 2>&1 && [ "$(openssl x509 -in neo.pem -noout -subject)" = "subject=CN=neo" ]
+if openssl verify -CAfile neo.pem neo.pem >/dev/null 2>&1 && [ "$(openssl x509 -in neo.pem -noout -subject | sed 's/ //g')" = "subject=CN=neo" ]
 then echo "PASS openssl reads the generated certificate and verifies its signature"
 else echo "FAIL generated certificate: $(openssl verify -CAfile neo.pem neo.pem 2>&1 | awk 'END{print}')"; fi
 
