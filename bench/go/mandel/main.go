@@ -10,9 +10,11 @@ import (
 
 func escape(cx, cy float64, max int64) int64 {
 	zx, zy, k := 0.0, 0.0, int64(0)
-	for k < max && zx*zx+zy*zy <= 4.0 {
-		nx := zx*zx - zy*zy + cx
-		zy = 2.0*zx*zy + cy
+	// Round each product before adding or subtracting. A fused operation
+	// changes the escape count near the boundary on ARM64.
+	for k < max && float64(zx*zx)+float64(zy*zy) <= 4.0 {
+		nx := float64(zx*zx) - float64(zy*zy) + cx
+		zy = float64(2.0*zx*zy) + cy
 		zx = nx
 		k++
 	}
