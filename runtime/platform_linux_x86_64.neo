@@ -5,7 +5,19 @@ effect fn rt_writev (fd : i64, iov : ptr, count : i64) -> i64 = rt_result(syscal
 effect fn rt_close (fd : i64) -> i64 = rt_result(syscall6(3, fd, 0, 0, 0, 0, 0))
 export effect fn ax_exit (status : i64) -> unit = let result = syscall6(231, status, 0, 0, 0, 0, 0) in noop()
 effect fn rt_mmap (n : i64) -> i64 = syscall6(9, 0, n, 3, 33, -1, 0)
-effect fn rt_private_map(n:i64) -> i64 = syscall6(9,0,n,3,34,-1,0)
+; Align large private mappings so a power-of-two payload can use all of
+; its complete huge pages despite the allocator header. Reserve address
+; space only, then return both unused ends before faulting any pages.
+effect fn rt_private_map(n:i64) -> i64
+  = if n<4194304 then syscall6(9,0,n,3,34,-1,0) else
+    let size=bit_and(n+4095,-4096) in let reserve=size+2093056 in
+    let base=syscall6(9,0,reserve,3,34,-1,0) in
+    if base<0 then syscall6(9,0,n,3,34,-1,0) else
+    let aligned=bit_and(base+2097151,-2097152) in
+    let prefix=aligned-base in let suffix=reserve-prefix-size in
+    let left=if prefix>0 then rt_munmap(ptr_from_i64(base),prefix) else 0 in
+    let right=if suffix>0 then rt_munmap(ptr_from_i64(aligned+size),suffix) else 0 in
+    aligned
 ; Shared, prefaulted mapping of a kernel object (io_uring rings).
 effect fn rt_map_ring(fd:i64,n:i64,offset:i64) -> i64 = syscall6(9,0,n,3,32769,fd,offset)
 ; HTTP serves with io_uring unless NEO_HTTP_URING=0 (measured and tested on x86-64).
@@ -20,6 +32,7 @@ effect fn rt_munmap (p : ptr, n : i64) -> i64 = syscall6(11, ptr_to_i64(p), n, 0
 effect fn rt_advise_unused (p : ptr, n : i64) -> i64 = syscall6(28, ptr_to_i64(p), n, 4, 0, 0, 0)
 ; madvise(MADV_HUGEPAGE): large private blocks ask for transparent huge pages.
 effect fn rt_advise_huge (p : ptr, n : i64) -> i64 = syscall6(28, ptr_to_i64(p), n, 14, 0, 0, 0)
+effect fn rt_advise_small (p : ptr, n : i64) -> i64 = syscall6(28, ptr_to_i64(p), n, 15, 0, 0, 0)
 ; madvise(MADV_POPULATE_WRITE, Linux 5.14+): fault a fresh block in with one call. Older kernels fail it harmlessly.
 effect fn rt_populate (p : ptr, n : i64) -> i64 = syscall6(28, ptr_to_i64(p), n, 23, 0, 0, 0)
 ; madvise(MADV_COLLAPSE, Linux 6.1+): back populated 2 MiB regions with huge pages, whatever the THP setting.

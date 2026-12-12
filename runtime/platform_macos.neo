@@ -15,6 +15,7 @@ effect fn rt_munmap (p : ptr, n : i64) -> i64 = syscall6(73, ptr_to_i64(p), n, 0
 effect fn rt_advise_unused (p : ptr, n : i64) -> i64 = syscall6(75, ptr_to_i64(p), n, 4, 0, 0, 0)
 ; Darwin has no transparent huge page advice for anonymous memory.
 effect fn rt_advise_huge (p : ptr, n : i64) -> i64 = 0
+effect fn rt_advise_small (p : ptr, n : i64) -> i64 = 0
 effect fn rt_populate (p : ptr, n : i64) -> i64 = 0
 effect fn rt_collapse (p : ptr, n : i64) -> i64 = 0
 fn rt_huge_fallback () -> bool = false

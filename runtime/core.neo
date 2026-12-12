@@ -139,7 +139,7 @@ export effect fn memmove (dst : ptr, src : ptr, n : i64) -> ptr
 
 export effect fn memset (dst : ptr, byte : i32, n : i64) -> ptr
   = let b = (i64(byte) % 256 + 256) % 256 in
-    let pattern = b * 72340172838076673 in
+    let pattern = wrapping_mul(b,72340172838076673) in
     let blocks = loop (i = 0) while i + 32 <= n
       next (let a = store_i64(dst, i, pattern) in let b = store_i64(dst, i + 8, pattern) in
             let c = store_i64(dst, i + 16, pattern) in let d = store_i64(dst, i + 24, pattern) in i + 32) yield i in
@@ -277,6 +277,11 @@ cold effect fn rt_park(p:ptr,is_private:bool) -> unit
 ; it disabled, ignore the advice.
 effect fn rt_advise_block(header:ptr,bytes:i64) -> unit
   = let start=ptr_to_i64(header) in let stop=bit_and(start+16+bytes,0-2097152) in
+    ; In Linux's "always" mode a fault in the final, partially used
+    ; region can populate up to 2 MiB of unused capacity. Exclude only
+    ; that tail, within the allocation. A later larger reuse may promote it.
+    let end=start+16+bytes in
+    let tail=if stop>start && stop<end then rt_advise_small(ptr_from_i64(stop),end-stop) else 0 in
     if stop-start<2097152 then noop() else let advised=rt_advise_huge(header,stop-start) in noop()
 effect fn rt_map_kind(bytes:i64,is_private:bool) -> ptr
   = let evicted=rt_unpark_all() in
@@ -295,7 +300,7 @@ cold effect fn rt_large_block(bytes:i64,capacity:i64,k:i64,is_private:bool) -> p
     let block=if reused then let taken=store_ptr(state,at,null()) in ptr_add(parked,-16)
       else rt_map_kind(capacity+16,is_private) in
     let advised=if is_private && k>=18 then rt_advise_block(block,bytes) else noop() in let collapsed=if is_private && k>=18 && !reused && rt_huge_fallback() then rt_collapse_block(block,bytes) else noop() in
-    let populated=if is_private && k>=18 && !reused && rt_threads()==1 then rt_populate(block,bytes+16) else 0 in block
+    let populated=if is_private && k>=16 && !reused && rt_threads()==1 then rt_populate(block,bytes+16) else 0 in block
 ; Raw allocations preserve their cross-fork shared mapping contract. Managed
 ; arrays use private pages with one numeric worker; multiple workers retain
 ; shared pages for the allocating fork dispatcher. A program whose parallel
