@@ -16,24 +16,34 @@ fn tasks_spawn<S>(move tasks:Tasks<S>,state:S,step:Effect<fs,net,env,time,proces
   = if !tasks.accepting || vec_len(tasks.slots)>=tasks.limit then TaskAdmission::<S> { tasks=tasks,accepted=false } else
     TaskAdmission::<S> { tasks=tasks with { slots=vec_push(tasks.slots,Task::<S> { state=state,step=step,wake_ms=0,done=false }) },accepted=true }
 effect(fs,net,env,time,process) fn tasks_tick<S>(move tasks:Tasks<S>,cancelled:bool,now:i64) -> TaskTick<S>
-  = let source=tasks.slots in let count=vec_len(source) in
-    loop(i=0,out=vec_empty::<Task<S>>(),wake=9223372036854775807) while i<count next(i+1,
+  = tasks_tick_budget(tasks,cancelled,now,65536)
+; Rotate the visited prefix behind the unvisited tasks. This bounds
+; callbacks per turn even if every task remains runnable. Cancellation
+; always visits the entire queue, including sleeping tasks.
+effect(fs,net,env,time,process) fn tasks_tick_budget<S>(move tasks:Tasks<S>,cancelled:bool,now:i64,budget:i64) -> TaskTick<S>
+  = check budget>0 in let source=tasks.slots in let count=vec_len(source) in
+    let visit=if cancelled || budget>=count then count else budget in
+    let out=loop(j=0,out=vec_with_capacity::<Task<S>>(count)) while j<count next(j+1,
+      let i=if j<count-visit then j+visit else j-(count-visit) in
       match vec_get(source,i) { None => out,Some(task) =>
-        let ready=cancelled || task.wake_ms<=now in let invoke=task.step in
-        let step=if ready then invoke(task.state,cancelled,now) else TaskStep::<S> { state=task.state,done=task.done,wake_ms=task.wake_ms } in
-        if step.done then out else vec_push(out,task with { state=step.state,wake_ms=step.wake_ms,done=false }) },
-      match vec_get(source,i) { None => wake,Some(task) => if task.wake_ms<wake then task.wake_ms else wake }) yield
-        TaskTick::<S> { tasks=tasks with { slots=out,accepting=tasks.accepting && !cancelled },active=vec_len(out),next_wake=loop(k=0,nearest=9223372036854775807) while k<vec_len(out) next(k+1,match vec_get(out,k) { None => nearest,Some(task) => if task.wake_ms<nearest then task.wake_ms else nearest }) yield nearest }
+        if i>=visit || !cancelled && task.wake_ms>now then vec_push(out,task) else
+        let invoke=task.step in let step=invoke(task.state,cancelled,now) in
+        if step.done then out else vec_push(out,task with { state=step.state,wake_ms=step.wake_ms,done=false }) }) yield out in
+    let wake=loop(k=0,nearest=9223372036854775807) while k<vec_len(out)
+      next(k+1,match vec_get(out,k) { None => nearest,Some(task) => if task.wake_ms<nearest then task.wake_ms else nearest }) yield nearest in
+    TaskTick::<S> { tasks=tasks with { slots=out,accepting=tasks.accepting && !cancelled },active=vec_len(out),next_wake=wake }
 ; Cancellation is observed at most every 10 ms between ticks. A finite grace
 ; deadline bounds shutdown even if a step refuses to mark itself done. Callback
 ; code itself must return: cooperative scheduling cannot preempt user code.
 effect(fs,net,env,time,process) fn tasks_run<S>(move tasks:Tasks<S>,cancellation:Cancellation,deadline:i64) -> TaskTick<S>
   = loop(result=TaskTick::<S> { tasks=tasks,active=tasks_count(tasks),next_wake=0 },running=true) while running && result.active>0 next(
       let now=monotonic_ms() in if !now.ok then result else
-        tasks_tick(result.tasks,is_cancelled(cancellation) || now.value>=deadline,now.value),
-      let now=monotonic_ms() in if !now.ok || now.value>=deadline then false else
-        let until=result.next_wake-now.value in let remaining=deadline-now.value in
-        let delay=if until<=0 then 0 else if until<remaining && until<10 then until else if remaining<10 then remaining else 10 in
-        let pause=if delay>0 then sleep_ms(delay) else int_ok(0) in true) yield result
+        let until=if result.next_wake<=now.value then 0 else result.next_wake-now.value in
+        let remaining=if deadline<=now.value then 0 else deadline-now.value in
+        let delay=if until<remaining then until else remaining in
+        let pause=if delay==0 || is_cancelled(cancellation) then int_ok(0) else sleep_ms(if delay<10 then delay else 10) in
+        let stamp=monotonic_ms() in if !stamp.ok then result else
+        tasks_tick(result.tasks,is_cancelled(cancellation) || stamp.value>=deadline,stamp.value),
+      let now=monotonic_ms() in now.ok && now.value<deadline) yield result
 fn tasks_state<S>(tasks:Tasks<S>,index:i64) -> Option<S>
   = match vec_get(tasks.slots,index) { None => None::<S>(),Some(task) => Some::<S>(task.state) }

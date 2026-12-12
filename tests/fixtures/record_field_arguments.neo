@@ -1,0 +1,10 @@
+; The first argument takes the whole record. The second argument must
+; own a separate reference before mutating a field of that same record.
+type Outer = {bytes:Arr u8 _}
+fn replace(move x:Arr u8 n)->Arr u8 _ = check n>0 in set(x,0,u8(99))
+fn inspect(move all:Outer,move bytes:Arr u8 m)->i64
+  = let old=all.bytes in check len(old)>0 && m>0 in i64(old[0])*100+i64(bytes[0])
+fn exercise(flag:bool)->i64
+  = let item=Outer {bytes=arr(i in 0..64) u8(i+1)} in
+    inspect(item,if flag then replace(item.bytes) else replace(item.bytes))
+fn main()->i64 = exercise(true)

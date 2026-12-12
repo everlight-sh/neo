@@ -1759,7 +1759,7 @@ name = "capturing-functions-effect"
 file = "fixtures/test_closures/effect.neo"
 reject = true
 exit = 1
-diagnostic = "an effect function written in place cannot use prefix of the function around it: pass it as an argument"
+diagnostic = "effect function values require explicit capabilities"
 
 [[test]]
 name = "capturing-functions-three"
@@ -1788,3 +1788,15 @@ file = "fixtures/test_closures/plain_as_closure.neo"
 reject = true
 exit = 1
 diagnostic = "cannot infer C"
+
+[[test]]
+name = "capturing-functions-declared-effects"
+file = "fixtures/test_closures/captured_effect.neo"
+stdout = "> ok\n"
+
+[[test]]
+name = "capturing-functions-capability-gate"
+file = "fixtures/test_closures/missing_effect.neo"
+reject = true
+exit = 1
+diagnostic = "missing effect capabilities: fs"

@@ -87,7 +87,7 @@ form by the compiler (see "Additions (2026-12-08)"). It lowers to ordinary branc
 unrestricted return expression, or an unwinder. Generic bodies are checked when
 specialized; unused generic declarations do not establish universal trait bounds.
 Interfaces give bounds for type parameters (see "Interfaces" under "More
-additions (2026-12-08)"). Automatic lexical closure capture remains absent. Generic external/exported ABIs are rejected. Typed function values,
+additions (2026-12-08)"). Local functions can capture values through `std:callback`. Generic external/exported ABIs are rejected. Typed function values,
 explicit capture records and typed resource references are described below.
 
 ## Values, effects and resources
@@ -552,14 +552,24 @@ shared mutable heap or thread-safe reference counting.
 
 `std:queue` supplies a bounded generic FIFO. Rejected pushes retain the queue;
 popped slots release their managed contents. `std:task` supplies bounded task
-admission and cooperative explicit-state callbacks. A tick visits each admitted
-task once; completed tasks are removed and timers gate execution. Cancellation
+admission and cooperative explicit-state callbacks. A normal tick visits each admitted
+task once. `tasks_tick_budget(tasks,cancelled,now,budget)` rotates up to
+`budget` slots behind the rest of the queue. The scheduler still scans the
+queue to find the next wake time. Completed tasks are removed and timers gate execution. Cancellation
 stops admission and wakes all tasks for cleanup. A shutdown deadline bounds the
 scheduler's outer loop and reports unfinished tasks. Callback code must return:
 there is no preemption, stackful task, M:N scheduler or compiler-generated async
 state machine. Blocking I/O must not run in a step. `std:reactor` waits on up to
 4096 socket/process/listener/datagram interests together using kernel poll.
 Interests are non-owning generational tokens; stale descriptor reuse is rejected.
+
+`std:async_file` provides bounded regular file jobs via a child process and a
+shared mapping per transfer. Use `using` with `async_file_read(path,limit)` or
+`async_file_write(path,bytes)` for up to 16 MiB. `async_file_poll(job)` returns
+0 while pending and 1 on success. `async_file_result(job)` gives error 11
+while pending and the transferred bytes after success. Drop joins the worker
+and can block. Writes truncate the target. Limit concurrent jobs and avoid
+submitting one per small read.
 
 `socket_try_read`/`socket_try_write` report EAGAIN without blocking.
 `std:socket_cancel` offers socket reads/writes with monotonic deadlines and
@@ -1034,8 +1044,21 @@ any other use of the name. A function inside such a function can use the
 same outer values. A function that uses nothing from outside stays a plain
 `Fn(...)->R` value and does not fit a `Closure` parameter.
 
-Limits. One or two parameters. Not for `effect fn` written in place: pass the
-values as arguments. Each function written has its own type, so a vector
+An effectful function that captures outer values needs an explicit capability
+list. It produces `EffectClosure<C,F>` where `F` includes those capabilities.
+Bind the function to a local and pass the capture first.
+
+```neo
+import "std:io"
+import "std:callback"
+effect(fs) fn main() -> unit
+  = let prefix="> " in
+    let show=effect(fs) fn(text:Arr u8 _) -> IntResult = print_out(concat(prefix,text)) in
+    let invoke=show.function in let done=invoke(show.capture,"ok\n") in
+    check done.ok in noop()
+```
+
+Captures support one or two parameters. Each function written has its own type, so a vector
 holds copies of one closure, not different ones (use an interface value or an
 enum for that), and a function cannot name the type of a closure it returns
 other than through a type parameter.

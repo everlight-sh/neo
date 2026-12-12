@@ -34,8 +34,13 @@ effect(fs,net,env,time,process) fn main() -> unit
     check !sse_feed(sse_new(),"data: too long",4).ok && vec_len(sse_feed(sse_new(),"data: incomplete",4096).events)==0 in
     let spawned=tasks_spawn(tasks_new::<i64>(2),0,function(task_step)) in let other=tasks_spawn(spawned.tasks,0,function(task_step)) in
     let refused=tasks_spawn(other.tasks,0,function(task_step)) in check !refused.accepted in
-    let tick=tasks_tick(refused.tasks,false,100) in check tick.active==2 && tick.next_wake==110 in
+    let first=tasks_tick_budget(refused.tasks,false,100,1) in
+    check first.active==2 && first.next_wake==0 in
+    let unvisited=match tasks_state(first.tasks,0){None=> -1,Some(s)=>s} in
+    let visited=match tasks_state(first.tasks,1){None=> -1,Some(s)=>s} in
+    check unvisited==0 && visited==1 in
+    let tick=tasks_tick_budget(first.tasks,false,100,1) in check tick.active==2 && tick.next_wake==110 in
     let asleep=tasks_tick(tick.tasks,false,105) in check asleep.active==2 && asleep.next_wake==110 in
-    let stopped=tasks_tick(asleep.tasks,true,106) in check stopped.active==0 in
+    let stopped=tasks_tick_budget(asleep.tasks,true,106,1) in check stopped.active==0 in
     let again=tasks_spawn(stopped.tasks,0,function(task_step)) in check !again.accepted in
     let printed=print_out("agent libraries OK\n") in noop()

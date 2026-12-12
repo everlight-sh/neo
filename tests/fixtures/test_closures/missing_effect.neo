@@ -1,0 +1,8 @@
+import "std:io"
+import "std:callback"
+effect(time) fn main() -> unit
+  = let prefix="> " in
+    let show=effect(fs) fn(text:Arr u8 _) -> IntResult = print_out(concat(prefix,text)) in
+    let invoke=show.function in let done=invoke(show.capture,"ok\n") in check done.ok in
+    let n=10 in let add=effect(fs) fn(a:i64,b:i64) -> i64 = n+a+b in
+    let call=add.function in let total=call(add.capture,20,12) in check total==42 in noop()

@@ -1,0 +1,63 @@
+; Nonblocking submission and polling for bounded regular file transfers.
+; Each job owns a child process. The child uses only the job mapping after
+; fork, never a caller's heap buffer. Drop joins an unfinished job and can
+; block. Writes have ordinary truncating file semantics, not atomic replace.
+import "std:io"
+resource type AsyncFile = { token:i64 } drop af_release
+
+; Header words: mapping length, owner pid, child pid, status (-1 running,
+; 0 complete, positive errno), transferred bytes. Path and data follow.
+private effect(fs,process) fn af_copy(p:ptr,fd:i64,write:bool,limit:i64) -> i64
+  = let cap=if write then limit else limit+1 in
+    let at=loop(at=0) while at>=0 && at<cap
+      next(let buf=ptr_add(p,4096+at) in
+        let n=if write then rt_write(fd,buf,cap-at) else rt_read(fd,buf,cap-at) in
+        if n>0 then at+n else if n==0 then (if write then -5 else
+          let saved=store_i64(p,32,at) in cap+1)
+        else let code=i64(load_i32(rt_errno(),0)) in if code==4 then at else 0-code)
+      yield at in
+    if at<0 then 0-at else if !write && at==cap then 27 else
+    let saved=if write then store_i64(p,32,limit) else noop() in 0
+
+private effect(fs,process) fn af_worker(p:ptr,write:bool,limit:i64) -> unit
+  = let fd=rt_open(ptr_add(p,64),if write then rt_open_write() else 0) in
+    let result=if fd<0 then i64(load_i32(rt_errno(),0)) else
+      let code=af_copy(p,fd,write,limit) in let closed=rt_close(fd) in
+      if code==0 && closed<0 then i64(load_i32(rt_errno(),0)) else code in
+    let saved=atomic_store_i64(p,24,result) in process_exit(0)
+
+private effect(fs,process) fn af_start(path:Arr u8 n,limit:i64,write:bool,bytes:Arr u8 m) -> AsyncFile
+  = if !io_path_valid(path) || n>4031 || limit<0 || limit>16777216 || write && m!=limit then AsyncFile { token= -22 } else
+    let size=4097+limit in let addr=rt_mmap(size) in
+    if addr<0 then AsyncFile { token=addr } else
+    let p=ptr_from_i64(addr) in let length=store_i64(p,0,size) in
+    let token=rt_handle_new(addr,6) in if token<0 then AsyncFile { token=token } else
+    let owner=store_i64(p,8,rt_getpid()) in let running=atomic_store_i64(p,24,-1) in
+    let name=memcpy(ptr_add(p,64),data(path),n) in let payload=memcpy(ptr_add(p,4096),data(bytes),m) in
+    let pid=rt_fork() in
+    if pid==0 then (let exit=af_worker(p,write,limit) in AsyncFile { token= -5 }) else
+    if pid<0 then (let free=rt_handle_drop(token,6) in AsyncFile { token= -11 }) else
+    let child=store_i64(p,16,pid) in AsyncFile { token=token }
+
+effect(fs,process) fn async_file_read(path:Arr u8 _,limit:i64) -> AsyncFile = af_start(path,limit,false,"")
+effect(fs,process) fn async_file_write(path:Arr u8 _,bytes:Arr u8 n) -> AsyncFile = af_start(path,n,true,bytes)
+private effect(process) fn af_release(job:AsyncFile) -> unit
+  = let addr=rt_handle_fd(job.token,6) in if addr<0 then noop() else
+    let p=ptr_from_i64(addr) in let child=load_i64(p,16) in
+    let joined=if load_i64(p,8)==rt_getpid() && child>0 then rt_wait(child) else 0 in rt_handle_drop(job.token,6)
+; A successful poll returns 0 while pending and 1 when complete.
+effect(process) fn async_file_poll(job:AsyncFile) -> IntResult
+  = let addr=rt_handle_fd(job.token,6) in if addr<0 then int_error(if job.token<0 then 0-job.token else 9,"invalid file job",0) else
+    let p=ptr_from_i64(addr) in if load_i64(p,8)!=rt_getpid() then int_error(9,"foreign file job",0) else
+    let child=load_i64(p,16) in let status=stack_alloc(8) in
+    let seen=if child==0 then 1 else rt_wait_status(child,status,1) in
+    if seen==0 || seen<0 && load_i32(rt_errno(),0)==i32(4) then int_ok(0) else
+    let reaped=store_i64(p,16,0) in
+    let failed=if seen<0 || child!=0 && load_i32(status,0)!=i32(0) then atomic_store_i64(p,24,5) else noop() in
+    let code=atomic_load_i64(p,24) in if code==0 then int_ok(1) else int_error(if code<0 then 5 else code,"file worker failed",0)
+; A result can be read repeatedly. A write returns the bytes written.
+effect(fs,process) fn async_file_result(job:AsyncFile) -> BytesResult
+  = let status=async_file_poll(job) in if !status.ok then bytes_error(status.error.code,status.error.message,0) else
+    if status.value==0 then bytes_error(11,"pending file job",0) else
+    let p=ptr_from_i64(rt_handle_fd(job.token,6)) in let n=load_i64(p,32) in
+    check n>=0 && n<=16777216 in let out=byte_uninit(n) in let copied=memcpy(data(out),ptr_add(p,4096),n) in bytes_ok(out)

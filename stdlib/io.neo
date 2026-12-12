@@ -39,14 +39,15 @@ effect(fs) fn file_truncate (fd: i64, length: i64) -> IntResult
     let result = rt_truncate(fd, length) in if result < 0 then int_error(i64(load_i32(rt_errno(), 0)), "truncate failed", 0) else int_ok(0)
 effect(fs) fn file_read_chunk (fd: i64, limit: i64) -> BytesResult
   = if limit < 1 || limit > 65536 then bytes_error(22, "invalid read size", 0) else
-    let buffer = ax_alloc(limit) in
+    ; A full read already owns the result. Only the initialized prefix
+    ; may escape on short reads, and a tiny result need not pin a large buffer.
+    let buffer = byte_uninit(limit) in
     let count = loop (r = -1, again = true) while again
-      next (let clear = store_i32(rt_errno(), 0, i32(0)) in rt_read(fd, buffer, limit),
+      next (let clear = store_i32(rt_errno(), 0, i32(0)) in rt_read(fd, data(buffer), limit),
             load_i32(rt_errno(), 0) == i32(4)) yield r in
-    let result = if count < 0 then bytes_error(i64(load_i32(rt_errno(), 0)), "read failed", 0)
-      else let bounded = if count > limit then limit else count in
-        check bounded >= 0 in bytes_ok(view(buffer, bounded)) in
-    let released = ax_release(buffer) in result
+    if count < 0 then bytes_error(i64(load_i32(rt_errno(), 0)), "read failed", 0)
+    else if count >= limit then bytes_ok(buffer) else if count==0 then bytes_ok("")
+    else check count>=0 in bytes_ok(view(data(buffer),count))
 effect(fs) fn file_read (fd: i64, limit: i64) -> BytesResult
   = if limit < 0 || limit > 67108864 then bytes_error(22, "invalid file size limit", 0) else
     loop (chunk = file_read_chunk(fd, 65536), out = "")

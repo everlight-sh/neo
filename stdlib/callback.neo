@@ -10,3 +10,8 @@ fn closure2<C,A,B,R>(function:Fn(C,A,B)->R,capture:C) -> Closure2<C,A,B,R>
   = Closure2::<C,A,B,R> { function=function,capture=capture }
 fn closure2_apply<C,A,B,R>(callback:Closure2<C,A,B,R>,first:A,second:B) -> R
   = let invoke=callback.function in invoke(callback.capture,first,second)
+; Preserve the exact capabilities and arity in F. Bind callback.function
+; to a local, then call it with callback.capture before the arguments.
+sealed type EffectClosure<C,F> = { function:F,capture:C }
+fn effect_closure<C,F>(function:F,capture:C) -> EffectClosure<C,F>
+  = EffectClosure::<C,F> { function=function,capture=capture }

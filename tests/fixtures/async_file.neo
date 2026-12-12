@@ -1,0 +1,28 @@
+import "std:fs"
+import "std:random"
+import "std:async_file"
+import "std:debug"
+import "std:time"
+effect(fs,process,time) fn wait_for(job:AsyncFile) -> BytesResult
+  = loop(i=0,got=async_file_result(job)) while !got.ok && got.error.code==11 && i<3000
+      next(i+1,let pause=sleep_ms(1) in async_file_result(job)) yield got
+effect(fs,process,time) fn exercise(path:Arr u8 _) -> i64
+  = let data=arr(i in 0..131073) u8(i%251) in
+    using w=async_file_write(path,data) in let written=wait_for(w) in
+    check written.ok && str_equal(written.value,data) in
+    let fd=file_open(path,0) in check fd.ok in
+    let sync=file_read(fd.value,1048576) in let closed=file_close(fd.value) in
+    check closed.ok && sync.ok && str_equal(sync.value,data) in
+    using r=async_file_read(path,len(data)) in using short=async_file_read(path,len(data)-1) in
+    let good=wait_for(r) in let bad=wait_for(short) in
+    check good.ok && str_equal(good.value,data) && !bad.ok && bad.error.code==27 in
+    using no=async_file_read("",123) in let invalid=async_file_poll(no) in
+    check !invalid.ok && invalid.error.code==22 in 1
+effect(fs,process,time) fn main() -> i64
+  = let before=live_resources() in let id=random_i64() in check id.ok in
+    let dir=concat("/tmp/neo-file-test-",int_text(id.value)) in
+    let made=fs_mkdir_mode(dir,448) in check made.ok in let path=concat(dir,"/data") in
+    let result=exercise(path) in let removed=fs_remove(path) in let cleaned=fs_rmdir(dir) in
+    using missing=async_file_read(path,10) in let error=wait_for(missing) in
+    check !error.ok && error.error.code==2 && removed.ok && cleaned.ok in
+    let after=live_resources() in check before+1==after in result

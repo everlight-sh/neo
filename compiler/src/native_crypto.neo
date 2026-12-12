@@ -399,11 +399,11 @@ exit:
 ; wide-kernel-end
 "
 
-fn na_crypto_arm() -> Arr u8 _
-  = "declare <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8>, <16 x i8>)
+fn na_crypto_arm(apple:bool) -> Arr u8 _
+  = concat("declare <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8>, <16 x i8>)
 declare <16 x i8> @llvm.aarch64.crypto.aesmc(<16 x i8>)
 declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64)
-@ax_aes_state = internal global i8 0
+",if apple then "define internal i1 @neo_crypto_hardware() { ret i1 true }\n" else "@ax_aes_state = internal global i8 0
 define internal i1 @neo_crypto_hardware() {
 entry:
   %known = load atomic i8, ptr @ax_aes_state monotonic, align 1
@@ -445,7 +445,7 @@ done:
   ret i1 %yes
 }
 
-define internal i64 @neo_crypto_aes_round_low(i64 %a, i64 %b, i64 %c, i64 %d) #77 {
+","define internal i64 @neo_crypto_aes_round_low(i64 %a, i64 %b, i64 %c, i64 %d) #77 {
 entry:
   %x0 = insertelement <2 x i64> poison, i64 %a, i32 0
   %x = insertelement <2 x i64> %x0, i64 %b, i32 1
@@ -530,7 +530,7 @@ entry:
 attributes #77 = { noinline \"target-features\"=\"+aes\" }
 define internal i1 @neo_crypto_wide() { ret i1 false }
 define internal i64 @neo_crypto_aes_gcm_wide(i64 %state, i64 %src, i64 %dst, i64 %bytes) { ret i64 0 }
-"
+")
 
 fn na_crypto_none() -> Arr u8 _
   = "define internal i1 @neo_crypto_hardware() { ret i1 false }
@@ -582,7 +582,10 @@ entry:
 fn na_crypto(borrow target:Arr u8 _, borrow text:Arr u8 _) -> Arr u8 _
   = if !str_find(text,"@neo_crypto_").present then ""
     else if str_starts(target,"x86_64-") then na_crypto_x86()
-    else if (str_starts(target,"aarch64-") || str_starts(target,"arm64-")) && str_find(target,"-linux").present then na_crypto_arm()
+    else if (str_starts(target,"aarch64-") || str_starts(target,"arm64-")) && str_find(target,"-linux").present then na_crypto_arm(false)
+    ; Apple Silicon includes AES and PMULL in the arm64 macOS baseline.
+    ; The Linux HWCAP probe cannot be used with Darwin's process image.
+    else if str_starts(target,"arm64-apple-darwin") then na_crypto_arm(true)
     else na_crypto_none()
 
 private fn na_byte(borrow text:Arr u8 _, i:i64) -> i64 = if i>=0 && i<len(text) then i64(text[i]) else -1

@@ -1,0 +1,22 @@
+; Force death at two deterministic points of the notice protocol. Fork
+; shares the mapping. Wait for the child to be reaped before probing its PID.
+import "std:notice"
+import "std:io"
+import "std:strings"
+effect(fs,process,time,unsafe) fn abandon(p:ptr,writing:bool) -> unit
+  = let forked=process_fork() in check forked.ok in
+    if forked.value==0 then
+      (let pid=rt_getpid() in let old=atomic_compare_exchange_i64(p,40,0,pid) in
+       let flag=if writing then atomic_store_i64(p,48,1) else noop() in
+       process_exit(if old==0 then 0 else 1))
+    else let joined=process_wait(forked.value) in
+      let lock=atomic_load_i64(p,40) in check joined.ok && joined.value==0 && lock==forked.value in noop()
+effect(fs,process,time,unsafe) fn main() -> i64
+  = using board=new_notice(32) in let first=notice_publish(board,"stable") in check first.ok in
+    let table=rt_handles() in let kind=load_i64(table,16) in check kind==6 in let addr=load_i64(table,8) in check addr>=0 in let p=ptr_from_i64(addr) in
+    let dead=abandon(p,false) in let read=notice_value(board) in
+    let lock=atomic_load_i64(p,40) in check read.ok && str_equal(read.value,"stable") && lock==0 in
+    let again=abandon(p,false) in let second=notice_publish(board,"second") in
+    let lock=atomic_load_i64(p,40) in check second.ok && second.value==2 && lock==0 in
+    let torn=abandon(p,true) in let bad=notice_value(board) in
+    let lock=atomic_load_i64(p,40) in check !bad.ok && bad.error.code==5 && lock==0 in 1

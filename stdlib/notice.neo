@@ -35,11 +35,12 @@ private effect(process) fn notice_release(notice:Notice) -> unit = if rt_handle_
 effect(process) fn notice_status(notice:Notice) -> IntResult
   = if rt_handle_fd(notice.token,6)<0 then int_error(9,"invalid notice owner",0) else int_ok(0)
 ; Takes the lock for process pid: waits a millisecond at a time while another
-; holds it, and every 64 waits takes it over if that holder is gone.
+; holds it. Only ESRCH (3) establishes that the holder is gone.
+; EPERM or an interrupted probe must never authorize stealing a live lock.
 private effect(process) fn notice_lock(p:ptr,pid:i64) -> i64
   = loop(tries=0,holder=atomic_compare_exchange_i64(p,40,0,pid)) while holder!=0
       next(tries+1,
-        let gone=tries%64==63 && rt_kill(holder,0)<0 in
+        let gone=tries%64==63 && rt_kill(holder,0)<0 && i64(load_i32(rt_errno(),0))==3 in
         if gone && atomic_compare_exchange_i64(p,40,holder,pid)==holder then 0 else
         let waited=if gone then 0 else rt_word_wait(ptr_add(p,40),holder,1) in atomic_compare_exchange_i64(p,40,0,pid)) yield tries
 private effect(process) fn notice_unlock(p:ptr) -> i64 = let freed=atomic_store_i64(p,40,0) in rt_word_wake(ptr_add(p,40))

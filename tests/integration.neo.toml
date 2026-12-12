@@ -203,3 +203,32 @@ name = "process-retry-full-stdin"
 file = "fixtures/slow_stdin.neo"
 stdin-file = "vectors/deflate_language/deflate.in"
 stdout = "18332067\n"
+
+[[test]]
+name = "notice-abandoned-reader-and-writer"
+file = "fixtures/notice_recovery.neo"
+stdout = "1\n"
+timeout = 10
+
+[[test]]
+name = "bounded-async-file"
+file = "fixtures/async_file.neo"
+stdout = "1\n"
+timeout = 15
+
+[[test]]
+name = "bounded-product-index"
+file = "fixtures/product_bounds.neo"
+stdout = "35\n"
+
+[[test]]
+name = "product-index-overrun"
+file = "fixtures/product_overrun.neo"
+reject = true
+exit = 1
+diagnostic = "bounds"
+
+[[test]]
+name = "record-and-nested-field-call-ownership"
+file = "fixtures/record_field_arguments.neo"
+stdout = "199\n"

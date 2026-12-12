@@ -134,8 +134,8 @@ fn tc_binary(borrow env:TcEnv, at:i64, op:i64, borrow a:TcValue, borrow b:TcValu
       else if op<=26 then
         let term=if op==24 then tl_add(a.term,b.term) else if op==25 then tl_sub(a.term,b.term) else tl_mul(a.term,b.term) in
         let result=tc_integer(if len(term)>0 then term else tc_symbol(at,0)) in
-        if op==26 && len(term)==0 && tc_same_term(a.term,b.term) then
-          tc_known(tc_success(result),tc_condition(result.term,tl_constant(0),9).yes)
+        if op==26 && len(term)==0 then
+          tc_known(tc_success(result),tl_product(env.facts,a.term,b.term,result.term))
         else tc_success(result)
       else if len(b.term)==0 && !env.allow_unproven then tc_unsupported(at,"division proof exceeds the current checker")
       else let zero=tc_condition(b.term,tl_constant(0),6) in

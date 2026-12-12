@@ -221,3 +221,22 @@ fn tl_division(borrow facts:TlFormula, borrow dividend:Arr i64 _, borrow divisor
     let bounded=tl_and(tl_atom(tl_sub(rem,limit)),tl_atom(tl_sub(lower,limit))) in
     if tl_entails(facts,tl_scaled(dividend,-1))==1 then tl_and(bounded,tl_atom(lower))
     else if tl_entails(facts,dividend)==1 then tl_and(bounded,tl_atom(rem)) else bounded
+
+; Each row means row <= 0. If term - row is a constant, it bounds
+; term from above. Work only with facts common to all alternatives.
+fn tl_explicit_max(borrow rows:Arr Arr i64 _ _,borrow term:Arr i64 _) -> Arr i64 _
+  = loop(i=0,limit=tx_ints()) while i<len(rows) next(i+1,
+      let gap=tl_sub(term,tl_row(rows,i)) in
+      if tl_is_constant(gap) && tx_at(gap,0)>=0 && (len(limit)==0 || tx_at(tl_sub(gap,limit),0)<0) then gap else limit) yield limit
+; For 0 <= a <= A and 0 <= b <= B, a*b <= A*b and a*b <= B*a.
+; Arbitrary-precision coefficients keep the proof independent of i64 overflow.
+fn tl_product(borrow facts:TlFormula,borrow a:Arr i64 _,borrow b:Arr i64 _,borrow result:Arr i64 _) -> TlFormula
+  = if len(a)==0 || len(b)==0 then tl_true() else
+    let zero=tl_atom(tl_scaled(result,-1)) in let square=tl_same(a,b) in
+    let fallback=if square then zero else tl_true() in
+    if len(facts.branches)>4 then fallback else
+    let rows=tl_common(facts) in
+    if len(rows)>64 || !tl_contains(rows,tl_scaled(a,-1)) || !tl_contains(rows,tl_scaled(b,-1)) then fallback else
+    let x=tl_explicit_max(rows,a) in let y=if square then x else tl_explicit_max(rows,b) in
+    let bound=if len(x)==0 then zero else tl_and(zero,tl_atom(tl_sub(result,tl_mul(x,b)))) in
+    if len(y)==0 || square then bound else tl_and(bound,tl_atom(tl_sub(result,tl_mul(y,a))))

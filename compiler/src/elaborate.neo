@@ -664,8 +664,8 @@ fn lm_one(move d:Dy, decl:i64) -> Dy
   = let f=md_node(d.m,decl) in let module=el_at(d.m.owners,decl) in let names=lm_names(d.m,decl) in
     let count=ast_list_len(d.m.ast,f.b) in
     if len(names)==0 then d else
-    if ast_flag(f,fl_effect()) then
-      d with { m=md_fail(d.m,concat("an effect function written in place cannot use ",md_str(d.m,el_at(names,0))," of the function around it: pass it as an argument"),md_path(d.m,module),f.line,f.col) } else
+    if ast_flag(f,fl_effect()) && f.g<0 then
+      d with { m=md_fail(d.m,"effect function values require explicit capabilities",md_path(d.m,module),f.line,f.col) } else
     if count<1 || count>2 then
       d with { m=md_fail(d.m,concat("a function that uses ",md_str(d.m,el_at(names,0))," of the function around it takes one or two parameters"),md_path(d.m,module),f.line,f.col) } else
     let canon=pt_copy(md_str(d.m,f.a)) in
@@ -704,7 +704,7 @@ fn lm_program(move m:Mods) -> Mods
 fn lm_closure(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, n:Node, target:i64) -> ElExpr
   = let f=md_node(s.m,target) in let holder=md_node(s.m,md_node(s.m,ast_list_at(s.m.ast,f.b,0)).b) in
     let fields=md_node(s.m,el_at(s.type_index,holder.a)).b in let count=ast_list_len(s.m.ast,fields) in
-    let maker=md_lookup(s.m,ctx.module,if ast_list_len(s.m.ast,f.b)==2 then "closure" else "closure2") in
+    let maker=md_lookup(s.m,ctx.module,if ast_flag(f,fl_effect()) then "effect_closure" else if ast_list_len(s.m.ast,f.b)==2 then "closure" else "closure2") in
     if maker<0 then el_expr_error(s,ctx.module,n,"a function that uses values of the function around it needs import \"std:callback\"") else
     let missing=loop (i=0, found=-1) while found<0 && i<count
       next (i+1,let name=md_node(s.m,ast_list_at(s.m.ast,fields,i)).a in let at=el_local(s.m,env.names,name) in if at<0 || el_at(env.types,at)<0 then name else -1) yield found in

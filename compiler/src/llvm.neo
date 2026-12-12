@@ -371,7 +371,10 @@ fn cg_argument_owned(borrow m:Mods, decl:i64, i:i64) -> bool
 type CgArguments = { plan:CgPlan, quiet:bool }
 fn cg_plan_argument(borrow m:Mods, borrow fns:Arr i64 _, n:Node, name:i64, field:i64, decl:i64, i:i64, later:CgArguments) -> CgArguments
   = let id=ast_list_at(m.ast,n.b,i) in let owned=cg_argument_owned(m,decl,i) in
-    let held=!owned && cg_rooted(m,id,name,field) in
+    ; A whole record handed to the callee still owns each field while
+    ; the remaining arguments run. A later argument cannot also take a
+    ; field, even when it passes that field through another owning call.
+    let held=(!owned && cg_rooted(m,id,name,field)) || (field>=0 && cg_is_target(m,id,name,-1)) in
     let own=cg_plan(m,fns,id,name,field,owned) in let plan=later.plan in
     let merged=if plan.state==0 then own
       else if held then (if plan.state==1 then cg_plan_kept() else plan)
@@ -981,7 +984,7 @@ fn cg_concat_copy(move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr 
   = let s=cg_array_allocate(s,cg_element(cg_arg(values,0)),total) in let result=s.value in
     cg_concat_parts(s,values,owned,result,0,"0") with { value=result }
 ; grow: the first part is a value of this concat's own (a temporary or a
-; binding's last use). When it holds the only reference to a byte buffer with
+; binding's last use). When it holds the only reference to a u8 or u16 buffer with
 ; room for the whole text, the other parts are written after its end, so text
 ; built by repeated concat grows in amortised linear time. Parts that share
 ; that buffer hold references of their own, which rules the case out.
@@ -991,8 +994,9 @@ fn cg_concat(move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr i64 _
         let total=cg_checked_arithmetic(part,"add",copy.offset,part.value.operand) in
         CgCopy { state=total, offset=total.value.operand }) yield copy in
     let total=lengths.offset in let first=cg_arg(values,0) in let element=cg_element(first) in
-    if !grow || len(values)<2 || cg_managed(element) || cg_width(element.ty)!=1 then cg_concat_copy(lengths.state,values,owned,total) else
-    let tested=cg_ins(lengths.state,n_t_bool(),concat("call i1 @neo_spare(",cg_typed(first),", i64 ",total,", i64 0)")) in
+    if !grow || len(values)<2 || cg_managed(element) then cg_concat_copy(lengths.state,values,owned,total) else
+    let bytes=cg_byte_count(lengths.state,element,total) in
+    let tested=cg_ins(bytes,n_t_bool(),concat("call i1 @neo_spare(",cg_typed(first),", i64 ",bytes.value.operand,", i64 0)")) in
     let direct=tested.serial in let copy=direct+1 in let done=copy+1 in
     let s=cg_block(cg_branch(tested with { serial=done+1 },tested.value.operand,direct,copy),direct) in
     let s=cg_extract(s,first,1,n_t_i64()) in
@@ -2869,7 +2873,7 @@ fn cg_loop_picks(borrow m:Mods, borrow env:Arr CgBinding _, n:Node) -> Arr i64 _
 ; traps.
 fn cg_loop_fold(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move a:CgArgs, n:Node) -> CgArgs
   = let s=a.state in
-    if s.runtime || s.lazy || s.flat || len(s.par)==0 || !str_find(s.target,"-linux").present then a else
+    if s.runtime || s.lazy || s.flat || len(s.par)==0 || !(str_find(s.target,"-linux").present || str_find(s.target,"-apple-").present) then a else
     let fold=rg_fold(m,fns,n) in if !fold.ok then a else
     let c=if cg_named(m,md_node(m,ast_list_at(m.ast,n.a,0)).a,fold.counter) then 0 else 1 in
     let first=cg_arg(a.values,c) in let start=cg_arg(a.values,1-c) in
