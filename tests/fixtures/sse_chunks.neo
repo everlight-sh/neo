@@ -17,6 +17,13 @@ fn feed(text:Arr u8 n,piece:i64) -> Arr u8 _
     let fed=loop(at=0,f=Fed { state=sse_new(),out="",ok=true }) while at<n && f.ok
       next(at+step,let part=sse_feed(f.state,str_slice(text,at,if at+step<n then at+step else n),4096) in Fed { state=part.state,out=concat(f.out,show(part.events)),ok=part.ok }) yield f in
     if fed.ok then fed.out else concat(fed.out,"FAILED")
+; Every word lane, both delimiters and short final reads. Neighbors a
+; single bit away from CR and LF must remain part of the payload.
+fn lanes(width:i64)->bool
+  = check width>=0 in let data=concat(arr(i in 0..width) u8(97),"\x0b\x0c") in
+    let text=concat("data: ",data,"\n\ndata: ",data,"\r\rdata: ",data,"\r\n\r\n") in
+    let one=concat("[message|",data,"||-1]") in let expected=concat(one,one,one) in
+    str_equal(feed(text,0),expected) && str_equal(feed(text,8),expected) && str_equal(feed(text,17),expected)
 fn main() -> Arr u8 _
   = let text=stream() in let whole=feed(text,0) in
     let expected=concat("[message|one||-1]","[named|two\nlines||-1]","[message|no space|7|250]","[message||7|250]","[message| two spaces|7|250]","[message|{\"delta\":\"a: b\"}|7|250]","[last|tail|7|250]") in
@@ -27,4 +34,5 @@ fn main() -> Arr u8 _
     let none=tls_pem_report("nothing here") in let bad=tls_pem_report("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n") in
     let roots=none.found==0 && len(none.skipped)==0 && bad.found==2 && len(bad.certificates)==0 && len(bad.skipped)==2 &&
       (if len(bad.skipped)==2 then bad.skipped[0].index==0 && str_equal(bad.skipped[0].reason,"not a DER certificate") && bad.skipped[1].index==1 && str_equal(bad.skipped[1].reason,"not base64 or empty") else false) in
-    if str_equal(whole,expected) && same && !a.ok && b && !c.ok && roots then "sse OK\n" else concat("sse FAILED\n",whole,"\n",if same then "" else "pieces differ\n",if roots then "" else "roots\n")
+    let aligned=loop(i=0,ok=true) while ok && i<32 next(i+1,lanes(i)) yield ok in
+    if aligned && str_equal(whole,expected) && same && !a.ok && b && !c.ok && roots then "sse OK\n" else concat("sse FAILED\n",whole,"\n",if same then "" else "pieces differ\n",if roots then "" else "roots\n")

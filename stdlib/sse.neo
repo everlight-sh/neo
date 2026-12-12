@@ -30,8 +30,18 @@ private fn sse_line(state:SSE,events:Vec<SSEEvent>) -> SSEFeed
 ; inside one chunk is taken from it in one piece, and only a line cut by a
 ; chunk boundary is carried over in pending.
 private type SSEScan = { at:i64,feed:SSEFeed }
+; Locate the earliest CR or LF in each full word. A subtraction may
+; borrow across lanes, but only after the first matching byte.
+private inline fn sse_zero_bytes(v:i64)->i64
+  = bit_and(bit_and(wrapping_sub(v,72340172838076673),bit_xor(v,-1)),-9187201950435737472)
+private inline fn sse_breaks(word:i64)->i64
+  = let ones=72340172838076673 in
+    bit_or(sse_zero_bytes(bit_xor(word,10*ones)),sse_zero_bytes(bit_xor(word,13*ones)))
 private fn sse_line_end(borrow chunk:Arr u8 n,from:i64) -> i64
-  = loop(j=from) while j<n && str_byte(chunk,j)!=10 && str_byte(chunk,j)!=13 next(j+1) yield j
+  = loop(i=from,found= -1) while found<0 && i>=0 && i<=n-8 next(i+8,
+      let mask=sse_breaks(byte_read_le(chunk,i,8)) in if mask==0 then -1 else i+count_trailing_zeros(mask)/8)
+    yield if found>=0 then found else
+      loop(j=i) while j<n && str_byte(chunk,j)!=10 && str_byte(chunk,j)!=13 next(j+1) yield j
 private fn sse_step(s:SSEScan,borrow chunk:Arr u8 n,limit:i64) -> SSEScan
   = let i=s.at in let current=s.feed.state in let events=s.feed.events in let c=str_byte(chunk,i) in
     if current.skip_lf && c==10 then SSEScan { at=i+1,feed=SSEFeed { state=current with { skip_lf=false },events=events,ok=true } } else
