@@ -128,7 +128,7 @@ effect fn pc_compare(borrow p:PcPair) -> i64
     let k5=pc_both(p,k4,"verify",md_words(),"","") in
     let b=ru_write(pt_join(app,"neo.toml"),concat(pc_manifest(),"note = \"only lock checks extra fields\"\n")) in
     let k6=pc_both(p,k5,"verify",md_words(),"","") in
-    let k7=pc_both(p,k6,"lock",md_words(),"","requires only path and exact version") in
+    let k7=pc_both(p,k6,"lock",md_words(),"","requires a path, tagged git source or registry and a version") in
     let c=ru_write(pt_join(app,"neo.toml"),pc_manifest()) in
     let d=ru_write(pt_join(core,"a.neo"),"changed") in
     let k8=pc_both(p,k7,"verify",md_words(),"","locked source changed") in
@@ -193,9 +193,41 @@ effect fn pc_errors(borrow p:PcPair, k:i64) -> i64
     let staged=loop (s=0, count=0) while s<len(names) next (s+1,if str_starts(md_word(names,s),".stage-") then count+1 else count) yield count in
     let r=dv_expect(tx_equal(dv_read(lock),before) && staged==0,"a refused vendor changed axon.lock or left a .stage- directory") in k7
 
+effect fn pc_publish(borrow base:Arr u8 _,borrow version:Arr u8 _) -> unit
+  = let member=pt_join(base,concat("catalog/math/",version)) in
+    let a=pc_write(pt_join(member,"neo.toml"),concat("[package]\nname=\"math\"\nversion=\"",version,"\"\n")) in
+    pc_write(pt_join(member,"src/lib.neo"),"fn answer() -> i64 = 42\n")
+
+effect fn pc_registry(borrow p:PcPair) -> unit
+  = let manifest=pt_join(p.app,"neo.toml") in let lock=pt_join(p.app,"neo.lock") in
+    let request=concat("[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\n",
+      "helper={registry=\"../catalog\",package=\"math\",version=\"^1.2.0\"}\n") in
+    let a=pc_write(manifest,request) in
+    let b=pc_publish(p.base,"1.2.3") in let c=pc_publish(p.base,"1.12.1") in let d=pc_publish(p.base,"2.0.0") in
+    let created=pc_run(p,"","lock",md_words(),-1) in
+    let e=dv_expect(created.code==0 && str_find(dv_read(lock),"math@1.12.1").present,"caret selection failed") in
+    let original=dv_read(lock) in let f=pc_publish(p.base,"1.13.0") in
+    let verified=pc_run(p,"","verify",md_words(),-1) in
+    let g=dv_expect(verified.code==0 && tx_equal(original,dv_read(lock)),"verify must preserve a compatible lock") in
+    let h=pc_write(manifest,nt_replace(request,"^1.2.0","~1.2.0")) in
+    let stale=pc_run(p,"","verify",md_words(),-1) in
+    let i=dv_expect(stale.code!=0,"verify accepted an incompatible version") in
+    let updated=pc_run(p,"","lock",md_words(),-1) in
+    let j=dv_expect(updated.code==0 && str_find(dv_read(lock),"math@1.2.3").present,"tilde selection failed") in
+    let before=dv_read(lock) in
+    let k=pc_write(manifest,nt_replace(request,"^1.2.0","^0.2.0")) in
+    let refused=pc_run(p,"","lock",md_words(),-1) in
+    let l=dv_expect(refused.code!=0 && tx_equal(before,dv_read(lock)),"failed lock changed the previous resolution") in
+    let m=pc_write(manifest,nt_replace(request,"^1.2.0","~1.2.0")) in
+    let vendored=pc_run(p,"","vendor",md_words(),-1) in
+    let hidden=fs_rename(pt_join(p.base,"catalog"),pt_join(p.base,"hidden")) in
+    let offline=pc_run(p,"","verify",md_words(),-1) in
+    dv_expect(hidden.ok && vendored.code==0 && offline.code==0,"registry vendor failed offline")
+
 effect fn main() -> unit
   = let tools=dv_tools() in let dir=pt_realpath(dv_temp("package-commands")) in
     let environment=tg_env(tools,tg_empty_path(dir)) in
+    let registry=pc_registry(pc_pair(tools,"registry",dir,environment)) in
     let compared=pc_compare(pc_pair(tools,"compare",dir,environment)) in
     let finished=pc_errors(pc_pair(tools,"errors",dir,environment),compared) in
     let steps=tg_lines(tg_golden(tools,"package_commands","steps.txt")) in

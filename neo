@@ -17,7 +17,21 @@ launcher_root=$(CDPATH= cd -- "${self%/*}" && pwd -P)
 export NEO_ROOT=${NEO_ROOT:-$launcher_root}
 
 # Large source files can exhaust the platform's default soft stack limit.
-if stack=$(ulimit -S -s 2>/dev/null) && hard_stack=$(ulimit -H -s 2>/dev/null); then
+# On Linux read both limits in the shell, avoiding two subprocesses
+# per invocation. Fall back to the shell's ulimit on other platforms.
+stack_limits() {
+  if [ -r /proc/self/limits ]; then
+    while read -r first second third soft hard units; do
+      if [ "$first $second $third" = "Max stack size" ] && [ "$units" = bytes ]; then
+        case $soft in unlimited) stack=unlimited ;; *) stack=$((soft / 1024)) ;; esac
+        case $hard in unlimited) hard_stack=unlimited ;; *) hard_stack=$((hard / 1024)) ;; esac
+        return 0
+      fi
+    done < /proc/self/limits
+  fi
+  stack=$(ulimit -S -s 2>/dev/null) && hard_stack=$(ulimit -H -s 2>/dev/null)
+}
+if stack_limits; then
   wanted_stack=65536
   case $hard_stack in
     ''|unlimited) ;;

@@ -1,5 +1,9 @@
 import "std:fs"
 import "std:io"
+import "std:hashmap"
+import "std:option"
+import "std:random"
+import "std:strings"
 import "build.neo"
 import "packages.neo"
 import "package_manifest.neo"
@@ -12,33 +16,52 @@ import "text.neo"
 fn pk_action(borrow action:Arr u8 _) -> bool
   = tx_equal(action,"lock") || tx_equal(action,"verify") || tx_equal(action,"vendor") || tx_equal(action,"fetch")
 
+; A branch can have the requested name too. Check the actual tag object,
+; peeling annotated tags before comparing to the checked-out commit.
+effect fn pk_tag_matches(borrow git:Arr u8 _,borrow stage:Arr u8 _,borrow tag:Arr u8 _) -> bool
+  = let args=push(push(push(push(md_words(),"-C"),stage),"rev-parse"),"--verify") in
+    let head=nt_process(git,push(args,"HEAD"),env_list(),30000,512) in
+    let ref=nt_process(git,push(args,concat("refs/tags/",tag,"^{commit}")),env_list(),30000,512) in
+    head.ok && head.code==0 && ref.ok && ref.code==0 && len(ref.output)>0 && tx_equal(head.output,ref.output)
+
 ; Clones a repository at a tag into target, through a directory beside it so
 ; that a clone cut short leaves nothing that looks fetched. "" or the error.
 effect fn pk_clone(borrow spec:PkSpec, borrow target:Arr u8 _) -> Arr u8 _
   = let git=bd_find_tool("git") in if len(git)==0 then "git is not on PATH" else
     let made=pf_mkdirs(pt_parent(target)) in if !made.ok then concat("cannot create ",pt_parent(target)) else
-    let stage=concat(target,".partial") in
-    let cleared=if pf_kind(stage,false)>=0 then pk_remove_stage(stage) else noop() in
+    let random=random_bytes(16) in if !random.ok then random.error.message else
+    let stage=concat(target,".partial-",tx_hex_bytes("",random.value)) in
     let arguments=push(push(push(push(push(push(push(push(push(push(md_words(),"-c"),"protocol.ext.allow=never"),"clone"),"--quiet"),"--depth"),"1"),"--branch"),spec.tag),"--"),spec.git) in
     let ran=nt_process(git,push(arguments,stage),env_list(),600000,65536) in
     if !ran.ok || ran.code!=0 then
       let cleared=if pf_kind(stage,false)>=0 then pk_remove_stage(stage) else noop() in
       concat("cannot fetch ",spec.alias," at ",spec.tag,": ",if ran.timeout then "timed out" else if len(ran.errors)>0 then ran.errors else "git failed")
-    else let moved=fs_rename(stage,target) in if moved.ok then "" else concat("cannot place ",target)
-type PkFetched = { count:i64, error:Arr u8 _ }
-; Fetches the git dependencies of the package in dir, then those of every
-; package it depends on.
-effect fn pk_fetch(borrow dir:Arr u8 _, depth:i64, move done:PkFetched) -> PkFetched
-  = let meta=pk_metadata(dir,true) in if len(meta.error)>0 then done with { error=meta.error } else
-    if depth>32 then done with { error="dependencies nest too deeply" } else
-    loop (i=0, state=done) while i<len(meta.specs) && len(state.error)==0 next (i+1,
-      let spec=pk_spec(meta.specs,i) in let target=pt_join(dir,spec.path) in
+    else if len(spec.collection)>0 && !pk_tag_matches(git,stage,spec.tag) then
+      let cleared=pk_remove_stage(stage) in concat("registry requires a release tag: ",spec.tag)
+    else let moved=fs_rename(stage,target) in if moved.ok then "" else
+      let cleared=pk_remove_stage(stage) in if pf_kind(target,false)==4 then "" else concat("cannot place ",target)
+type PkFetched = { count:i64, error:Arr u8 _, seen:HashMap<Arr u8 _,bool> }
+; Visit shared dependencies once. Cycles are diagnosed by lock with the
+; full source chain. Remote manifests cannot fetch local repositories.
+effect fn pk_fetch(borrow dir:Arr u8 _,depth:i64,borrow fence:Arr u8 _,move done:PkFetched) -> PkFetched
+  = if option_is_some(hashmap_get(done.seen,dir)) then done else
+    if depth>64 then done with { error="dependencies nest too deeply" } else
+    let meta=pk_metadata(dir,true) in if len(meta.error)>0 then done with { error=meta.error } else
+    let visited=done with {seen=hashmap_put(done.seen,dir,true)} in
+    loop (i=0, state=visited) while i<len(meta.specs) && len(state.error)==0 next (i+1,
+      let spec=pk_spec(meta.specs,i) in let target=pk_source_root(dir,spec) in
+      if len(fence)>0 && (!pt_within(target,fence) || len(spec.git)>0 && !str_starts(spec.git,"https://")) then
+        state with {error=concat("dependency leaves fetched source: ",spec.alias)} else
       let missing=len(spec.git)>0 && pf_kind(target,true)!=4 in
       let cloned=if missing then pk_clone(spec,target) else "" in
       if len(cloned)>0 then state with { error=cloned } else
-      pk_fetch(pt_realpath(target),depth+1,state with { count=state.count+(if missing then 1 else 0) })) yield state
+      let selected=pk_select(dir,spec) in if !selected.ok then state with {error=selected.error.message} else
+      let path=if len(spec.collection)==0 then target else pt_real_from(dir,selected.value) in
+      let bound=if len(spec.git)>0 then target else fence in
+      if len(bound)>0 && !pt_within(path,bound) then state with {error=concat("dependency leaves fetched source: ",spec.alias)} else
+      pk_fetch(path,depth+1,bound,state with { count=state.count+(if missing then 1 else 0) })) yield state
 effect fn pk_fetch_command(borrow root:Arr u8 _) -> unit
-  = let fetched=pk_fetch(root,0,PkFetched { count=0,error="" }) in
+  = let fetched=pk_fetch(root,0,"",PkFetched { count=0,error="",seen=hashmap_empty::<Arr u8 _,bool>(13,17) }) in
     if len(fetched.error)>0 then bd_error(fetched.error) else
     let shown=print_out(concat("{\"action\": \"fetch\", \"ok\": true, \"fetched\": ",int_text(fetched.count),"}\n")) in noop()
 

@@ -458,7 +458,7 @@ writes exact versions, source hashes and dependency edges. Verification rejects
 changed dependency sources; editing root-package source does not require a lock
 update. `neo pkg vendor` copies locked sources into `.neo/vendor`; later builds
 need neither the original directories nor network access. Packages execute no
-install/build scripts. There is no registry or range-version solver.
+install/build scripts.
 
 A dependency can also be a git repository at a tag:
 `math = { git = "https://example.org/math.git", tag = "v1.2.3", version = "1.2.3" }`.
@@ -467,6 +467,39 @@ commit deep) into `.neo/git/<alias>-<tag>` beside the manifest that asks for
 it, and the same for what those packages depend on. From there it is a local
 dependency: `neo pkg lock` records its source hash, so a tag that is moved
 later is refused like any other changed source.
+
+### Registry snapshots
+
+A registry is a directory or a tagged Git repository containing packages.
+For example, the following dependencies share one repository checkout.
+
+```toml
+[dependencies]
+audio = { registry = "https://github.com/everlight-sh/neo-libs.git", tag = "v0.4.0", version = "^0.1.0" }
+rpc = { registry = "https://github.com/everlight-sh/neo-libs.git", tag = "v0.4.0", package = "mcp", version = "~0.1.0" }
+```
+
+Use `import "pkg:rpc" as rpc` for the second dependency. The alias defaults
+to the directory name when `package` is omitted. For a local directory use
+`registry = "../catalog"` and omit the tag. A catalog contains either
+`math/neo.toml` or a directory per stable version such as `math/1.2.3/neo.toml`.
+The package version must agree with the version directory.
+
+Path, Git and registry dependencies accept exact versions, including exact
+prereleases, or a stable three-component range. `~1.2.3` permits newer patches
+in 1.2. `^1.2.3` permits compatible versions below 2.0.0, `^0.2.3` below
+0.3.0 and `^0.0.3` only 0.0.3. Each range includes its lower bound.
+Each edge selects its highest matching stable version independently. Multiple
+versions can coexist. There is no global backtracking or hosted index.
+
+Run `neo pkg fetch` to populate missing Git snapshots, then `neo pkg lock`
+to record exact paths and source hashes. Commit the lock. Builds and
+`neo pkg verify` use the locked selection offline, even if a newer matching
+version appears. Rerun lock to update. Fetch and review a new tag explicitly
+to upgrade a remote snapshot. Tags name snapshots and do not authenticate
+the publisher. Vendor before removing the source directories.
+
+### Tooling
 
 `neo lsp` speaks stdio LSP with full-document UTF-16 synchronization, checking of
 unsaved buffers, completion, hover, definitions, symbols and formatting. Configure

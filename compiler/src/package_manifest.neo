@@ -1,4 +1,6 @@
 import "std:io"
+import "std:sha256"
+import "package_versions.neo"
 import "std:json"
 import "std:strings"
 import "paths.neo"
@@ -37,13 +39,12 @@ fn pk_version(borrow version:Arr u8 _) -> bool
       loop (i=patch+1, ok=true) while ok && i<len(version)
         next (i+1,let c=tx_byte(version,i) in pk_alpha(c) || pk_digit(c) || c==45 || c==46) yield ok))
 
-; A dependency is a local path, or a git repository at a tag (`git` and `tag`
-; set): that one lives in .neo/git/<alias>-<tag> beside the manifest that asks
-; for it, where `neo pkg fetch` puts it, and is a path dependency from then on.
-type PkSpec = { alias:Arr u8 _, path:Arr u8 _, version:Arr u8 _, git:Arr u8 _, tag:Arr u8 _ }
+; A nonempty collection holds the shared root of a package registry.
+; path names the requested package within it, before version selection.
+type PkSpec = { collection:Arr u8 _,alias:Arr u8 _, path:Arr u8 _, version:Arr u8 _, git:Arr u8 _, tag:Arr u8 _ }
 type PkMeta = { name:Arr u8 _, version:Arr u8 _, entry:Arr u8 _, has_entry:bool, specs:Arr PkSpec _, error:Arr u8 _ }
 fn pk_meta_empty() -> PkMeta
-  = PkMeta { name="", version="", entry="", has_entry=false, specs=arr(i in 0..0) PkSpec { alias="",path="",version="",git="",tag="" }, error="" }
+  = PkMeta { name="", version="", entry="", has_entry=false, specs=arr(i in 0..0) PkSpec { collection="",alias="",path="",version="",git="",tag="" }, error="" }
 fn pk_field(borrow fields:Arr TmPackageField _, i:i64) -> TmPackageField
   = if i>=0 && i<len(fields) then fields[i] else TmPackageField { path=tm_words(),value="",kind=0 }
 fn pk_path_prefix(borrow left:Arr Arr u8 _ _, borrow right:Arr Arr u8 _ _) -> bool
@@ -51,9 +52,9 @@ fn pk_path_prefix(borrow left:Arr Arr u8 _ _, borrow right:Arr Arr u8 _ _) -> bo
     next (i+1,tx_equal(tx_word(left,i),tx_word(right,i))) yield ok
 
 fn pk_dep_error(borrow alias:Arr u8 _) -> Arr u8 _
-  = concat("dependency ",alias," requires only path and exact version")
+  = concat("dependency ",alias," requires a path, tagged git source or registry and a version")
 
-type PkSpecRead = { path:Arr u8 _, version:Arr u8 _, has_path:bool, has_version:bool, error:Arr u8 _, git:Arr u8 _, tag:Arr u8 _ }
+type PkSpecRead = { registry:Arr u8 _,member:Arr u8 _,path:Arr u8 _, version:Arr u8 _, has_path:bool, has_version:bool, error:Arr u8 _, git:Arr u8 _, tag:Arr u8 _ }
 ; A tag: 1 to 128 letters, digits, dots, underscores, pluses and hyphens, starting with a letter or digit.
 fn pk_tag(borrow tag:Arr u8 _) -> bool
   = len(tag)>=1 && len(tag)<=128 && (pk_alpha(tx_byte(tag,0)) || pk_digit(tx_byte(tag,0))) && loop (i=0, ok=true) while ok && i<len(tag)
@@ -64,16 +65,20 @@ fn pk_git(borrow address:Arr u8 _) -> bool
       next (i+1,let c=tx_byte(address,i) in c>32 && c<127) yield ok
 fn pk_git_path(borrow alias:Arr u8 _, borrow tag:Arr u8 _) -> Arr u8 _ = concat(".neo/git/",alias,"-",tag)
 fn pk_read_spec(borrow fields:Arr TmPackageField _, borrow alias:Arr u8 _, strict:bool) -> PkSpecRead
-  = loop (i=0, spec=PkSpecRead { path="",version="",has_path=false,has_version=false,error="",git="",tag="" })
+  = loop (i=0, spec=PkSpecRead { registry="",member="",path="",version="",has_path=false,has_version=false,error="",git="",tag="" })
       while i<len(fields) && len(spec.error)==0
       next (i+1, let field=pk_field(fields,i) in let keys=field.path in
         if len(keys)<2 || !tx_equal(tx_word(keys,0),"dependencies") || !tx_equal(tx_word(keys,1),alias) then spec
         else if len(keys)==2 then
           if field.kind==2 || field.kind==4 then spec else spec with { error=pk_dep_error(alias) }
         else let key=tx_word(keys,2) in
-        if !tx_equal(key,"path") && !tx_equal(key,"version") && !tx_equal(key,"git") && !tx_equal(key,"tag") then
+        if !tx_equal(key,"path") && !tx_equal(key,"version") && !tx_equal(key,"git") && !tx_equal(key,"tag") && !tx_equal(key,"registry") && !tx_equal(key,"package") then
           if strict then spec with { error=pk_dep_error(alias) } else spec
         else if len(keys)!=3 || field.kind!=1 then spec with { error=concat("dependency path and version must be strings: ",alias) }
+        else if (tx_equal(key,"registry") || tx_equal(key,"package") || tx_equal(key,"tag") || tx_equal(key,"git")) && len(field.value)==0 then
+          spec with {error=concat("empty dependency field: ",alias,".",key)}
+        else if tx_equal(key,"registry") then spec with { registry=field.value }
+        else if tx_equal(key,"package") then spec with { member=field.value }
         else if tx_equal(key,"git") then spec with { git=field.value }
         else if tx_equal(key,"tag") then spec with { tag=field.value }
         else if tx_equal(key,"path") then spec with { path=field.value, has_path=true }
@@ -118,14 +123,47 @@ effect(fs,unsafe) fn pk_metadata(borrow root:Arr u8 _, strict:bool) -> PkMeta
       next (i+1,let alias=tx_word(data.aliases,i) in let spec=pk_read_spec(fields,alias,strict) in
         if strict && !pk_name(alias) then meta with { error=pk_dep_error(alias) }
         else if len(spec.error)>0 then meta with { error=spec.error }
+        else if spec.has_version && (tx_byte(spec.version,0)==94 || tx_byte(spec.version,0)==126) &&
+                !pk_stable(pt_slice(spec.version,1,len(spec.version))).ok then
+          meta with {error=concat("invalid dependency range: ",alias)}
+        else if len(spec.registry)>0 then
+          (let member=if len(spec.member)>0 then spec.member else alias in
+           let remote=len(spec.tag)>0 in
+           let source=spec.registry in
+           let valid=if remote then pk_tag(spec.tag) && pk_git(source) &&
+              (str_starts(source,"https://") || pt_abs(source)) else !str_find(source,":").present && !tx_has(source,0) in
+           if !valid || !pk_name(member) || !pk_name(alias) || !spec.has_version || spec.has_path || len(spec.git)>0 then
+             meta with {error=concat("invalid registry dependency ",alias," (HTTPS requires a release tag)")} else
+           let base=if remote then concat(".neo/registry/",tx_hex_bytes("",sha256(concat(source,"\0",spec.tag)))) else source in
+           meta with {specs=push(meta.specs,PkSpec {collection=base,alias=alias,path=pt_join(base,member),version=spec.version,
+             git=if remote then source else "",tag=spec.tag})})
+        else if len(spec.member)>0 then meta with {error=concat("package requires a registry: ",alias)}
         else if len(spec.git)>0 || len(spec.tag)>0 then
-          (if spec.has_path || !spec.has_version then meta with { error=concat("dependency ",alias," requires git, tag and exact version, without path") }
+          (if spec.has_path || !spec.has_version then meta with { error=concat("dependency ",alias," requires git, tag and version, without path") }
            else if !pk_git(spec.git) || !pk_tag(spec.tag) then meta with { error=concat("invalid git address or tag: ",alias) }
-           else meta with { specs=push(meta.specs,PkSpec { alias=alias,path=pk_git_path(alias,spec.tag),version=spec.version,git=spec.git,tag=spec.tag }) })
+           else meta with { specs=push(meta.specs,PkSpec { collection="",alias=alias,path=pk_git_path(alias,spec.tag),version=spec.version,git=spec.git,tag=spec.tag }) })
         else if !spec.has_path || !spec.has_version then meta with { error=pk_dep_error(alias) }
         else if tx_has(spec.path,0) then meta with { error=concat("invalid dependency path: ",alias) }
-        else meta with { specs=push(meta.specs,PkSpec { alias=alias,path=spec.path,version=spec.version,git="",tag="" }) }) yield meta
+        else meta with { specs=push(meta.specs,PkSpec { collection="",alias=alias,path=spec.path,version=spec.version,git="",tag="" }) }) yield meta
 
 fn pk_identity(borrow meta:PkMeta) -> Arr u8 _ = concat(meta.name,"@",meta.version)
 fn pk_spec(borrow specs:Arr PkSpec _, i:i64) -> PkSpec
-  = if i>=0 && i<len(specs) then specs[i] else PkSpec { alias="",path="",version="",git="",tag="" }
+  = if i>=0 && i<len(specs) then specs[i] else PkSpec { collection="",alias="",path="",version="",git="",tag="" }
+
+; A collection can publish a single package at <member>/neo.toml, or
+; multiple versions under <member>/<major>.<minor>.<patch>/neo.toml.
+; Only lock and fetch select a version. Verify never enumerates candidates.
+effect(fs,unsafe) fn pk_select(borrow from:Arr u8 _,borrow spec:PkSpec) -> BytesResult
+  = if len(spec.collection)==0 then bytes_ok(spec.path) else
+    let dir=pt_join(from,spec.path) in
+    if pf_kind(pk_manifest_path(dir),true)==8 then bytes_ok(spec.path) else
+    let entries=pf_directory(dir) in
+    let best=loop(i=0,chosen="") while i<len(entries) next(i+1,
+      let name=pf_dirent(entries,i).name in let v=pk_stable(name) in
+      if !v.ok || !pk_satisfies(name,spec.version) || len(chosen)>0 && !pk_newer(v,pk_stable(chosen)) ||
+        pf_kind(pt_join(dir,name),false)!=4 then chosen else name) yield chosen in
+    if len(best)==0 then bytes_error(2,concat("no matching release for ",spec.alias," ",spec.version),0)
+    else bytes_ok(pt_join(spec.path,best))
+
+effect(fs) fn pk_source_root(borrow from:Arr u8 _,borrow spec:PkSpec) -> Arr u8 _
+  = pt_real_from(from,if len(spec.collection)>0 then spec.collection else spec.path)

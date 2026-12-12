@@ -188,7 +188,7 @@ checks and dependency audits.
 The [0.1 language contract](docs/language-v01.md) describes generic types,
 checked enums and Result binds, scoped resources, efficient collections,
 bounded process channels, DNS/streaming HTTP, experimental pure-Neo TLS,
-local packages, LSP and release tooling, with their current limits.
+[packages and registry snapshots](docs/language-v01.md#registry-snapshots), LSP and release tooling, with their current limits.
 
 The [application guide](docs/getting-started.md) covers modules, owned data,
 structured errors, capabilities, project commands, the JSON CLI, persistent notes,

@@ -109,7 +109,12 @@ effect(fs) fn pt_join_real(move r:Real, borrow rest:Arr u8 _) -> Real
 
 ; os.path.realpath(p), and so pathlib's resolve().
 effect(fs) fn pt_realpath(borrow p:Arr u8 _) -> Arr u8 _
-  = let r=pt_join_real(Real { path=tx_empty(), ok=true, seen=hashmap_empty::<Arr u8 _,i64>(13,17), resolved=arr(i in 0..0) tx_empty() },p) in
+  = pt_real_from(tx_empty(),p)
+
+; Start at a directory the caller has already canonicalized. Resolve only
+; the remaining components, including relative symlinks and parent steps.
+effect(fs) fn pt_real_from(borrow base:Arr u8 _,borrow p:Arr u8 _) -> Arr u8 _
+  = let r=pt_join_real(Real { path=pt_copy(base), ok=true, seen=hashmap_empty::<Arr u8 _,i64>(13,17), resolved=arr(i in 0..0) tx_empty() },p) in
     pt_abspath(r.path)
 
 ; pathlib's is_relative_to for normalized absolute paths.

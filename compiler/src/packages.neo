@@ -32,7 +32,10 @@ fn pk_quote_step(move out:Arr u8 _, code:i64) -> Arr u8 _
     else if code<65536 then tx_hex(concat(out,"\\u"),code,4)
     else let n=code-65536 in tx_hex(concat(tx_hex(concat(out,"\\u"),55296+n/1024,4),"\\u"),56320+n%1024,4)
 fn pk_quote(borrow value:Arr u8 _) -> Arr u8 _
-  = let quoted=loop (i=0, text="\"") while i<len(value)
+  = let plain=loop(i=0,ok=true) while i<len(value) && ok next(i+1,
+      check i>=0 && i<len(value) in let c=i64(value[i]) in c>=32 && c<127 && c!=34 && c!=92) yield ok in
+    if plain then concat("\"",value,"\"") else
+    let quoted=loop (i=0, text="\"") while i<len(value)
       next (let rune=unicode_next(value,i) in if rune.ok then rune.end else i+1,
         let rune=unicode_next(value,i) in pk_quote_step(text,if rune.ok then rune.code else 65533)) yield text in
     push(quoted,'"')
@@ -62,21 +65,28 @@ fn pk_visit_error(move graph:PkGraph, borrow error:Arr u8 _) -> PkVisit
   = PkVisit { graph=graph with { error=error },identity="" }
 
 effect(fs,unsafe) fn pk_visit_edge(move edges:PkEdges, borrow root:Arr u8 _, borrow from:Arr u8 _,
-                                  borrow active:Arr Arr u8 _ _, borrow spec:PkSpec) -> PkEdges
-  = let path=pt_realpath(pt_join(from,spec.path)) in
-    if len(spec.git)>0 && pf_kind(path,true)!=4 then
+                                  borrow active:Arr Arr u8 _ _, borrow spec:PkSpec, borrow fence:Arr u8 _) -> PkEdges
+  = let source=pk_source_root(from,spec) in
+    if len(spec.git)>0 && pf_kind(source,true)!=4 then
       edges with { graph=edges.graph with { error=concat("dependency ",spec.alias," is not fetched; run neo pkg fetch") } } else
+    let selected=pk_select(from,spec) in
+    if !selected.ok then edges with {graph=edges.graph with {error=selected.error.message}} else
+    let path=if len(spec.collection)==0 then source else pt_real_from(from,selected.value) in
+    let bound=if len(spec.git)>0 then source else fence in
+    if len(fence)>0 && !pt_within(source,fence) || len(bound)>0 && !pt_within(path,bound) then
+      edges with {graph=edges.graph with {error=concat("dependency leaves fetched source: ",spec.alias)}} else
     let meta=pk_metadata(path,true) in
     if len(meta.error)>0 then edges with { graph=edges.graph with { error=meta.error } }
-    else if !tx_equal(meta.version,spec.version) then
+    else if !pk_satisfies(meta.version,spec.version) || (!tx_equal(selected.value,spec.path) && !tx_equal(pt_tail(selected.value),meta.version)) then
       edges with { graph=edges.graph with { error=concat("version mismatch for dependency ",spec.alias) } }
-    else let child=pk_visit(edges.graph,root,path,active,meta) in
+    else let child=pk_visit(edges.graph,root,path,active,meta,bound) in
       PkEdges { graph=child.graph,dependencies=pk_set_text(edges.dependencies,spec.alias,child.identity),
-        paths=pk_set_text(edges.paths,spec.alias,spec.path) }
+        paths=pk_set_text(edges.paths,spec.alias,selected.value) }
 
 effect(fs,unsafe) fn pk_visit(move graph:PkGraph, borrow root:Arr u8 _, borrow path:Arr u8 _,
-                             borrow active:Arr Arr u8 _ _, borrow meta:PkMeta) -> PkVisit
-  = let cycle=loop (i=0, seen=false) while i<len(active) && !seen next (i+1,tx_equal(tx_word(active,i),path)) yield seen in
+                             borrow active:Arr Arr u8 _ _, borrow meta:PkMeta, borrow fence:Arr u8 _) -> PkVisit
+  = if len(active)>64 then pk_visit_error(graph,"dependencies nest too deeply") else
+    let cycle=loop (i=0, seen=false) while i<len(active) && !seen next (i+1,tx_equal(tx_word(active,i),path)) yield seen in
     if cycle then
       let chain=loop (i=0, text="cyclic package dependencies: ") while i<len(active)
         next (i+1,concat(text,tx_word(active,i)," -> ")) yield text in pk_visit_error(graph,concat(chain,path))
@@ -89,7 +99,7 @@ effect(fs,unsafe) fn pk_visit(move graph:PkGraph, borrow root:Arr u8 _, borrow p
     let stack=push(active,path) in
     let edges=loop (i=0, edges=PkEdges { graph=graph,dependencies=pk_object(),paths=pk_object() })
       while i<len(meta.specs) && len(edges.graph.error)==0
-      next (i+1,pk_visit_edge(edges,root,path,stack,pk_spec(meta.specs,i))) yield edges in
+      next (i+1,pk_visit_edge(edges,root,path,stack,pk_spec(meta.specs,i),fence)) yield edges in
     let graph=edges.graph in
     if len(graph.error)>0 then PkVisit { graph=graph,identity="" } else
     let is_root=tx_equal(root,path) in
@@ -106,7 +116,7 @@ fn pk_invalid(borrow error:Arr u8 _) -> PkLock = PkLock { value=json_value_null(
 
 effect(fs,unsafe) fn pk_create(borrow root:Arr u8 _) -> PkLock
   = let meta=pk_metadata(root,true) in if len(meta.error)>0 then pk_invalid(meta.error) else
-    let visited=pk_visit(pk_graph_empty(),root,root,tm_words(),meta) in
+    let visited=pk_visit(pk_graph_empty(),root,root,tm_words(),meta,"") in
     if len(visited.graph.error)>0 then pk_invalid(visited.graph.error)
     else let lock=pk_set_text(pk_put(pk_object(),"format",json_value_int(1)),"root",visited.identity) in
       PkLock { value=pk_put(lock,"packages",visited.graph.items),error="" }
@@ -133,12 +143,14 @@ effect(fs) fn pk_verify_edge(borrow root:Arr u8 _, borrow packages:Json, borrow 
                               borrow item:Json, borrow spec:PkSpec) -> Arr u8 _
   = let target=pk_text(pk_get(item,"dependencies"),spec.alias) in let child=json_get(packages,target) in
     let requested=pk_get(pk_get(item,"dependency_paths"),spec.alias) in let label=concat(identity,"/",spec.alias) in
-    if requested.kind!=4 || !tx_equal(json_text(requested).value,spec.path) then concat("locked dependency path changed: ",label)
-    else if !child.present || !tx_equal(pk_text(child.value,"version"),spec.version) then concat("locked dependency version changed: ",label)
+    let selected=json_text(requested).value in let version=pk_text(child.value,"version") in
+    if requested.kind!=4 || !(tx_equal(selected,spec.path) ||
+        len(spec.collection)>0 && pk_stable(version).ok && tx_equal(selected,pt_join(spec.path,version))) then concat("locked dependency path changed: ",label)
+    else if !child.present || !pk_satisfies(version,spec.version) then concat("locked dependency version changed: ",label)
     else let actual=pt_realpath(pt_join(root,pk_text(child.value,"path"))) in
     if json_bool(pk_get(child.value,"vendored")).value then
       if tx_equal(actual,pt_realpath(pt_join(root,pk_vendor_path(child.value)))) then "" else concat("invalid vendored source location ",target)
-    else if !tx_equal(actual,pt_realpath(pt_join(path,spec.path))) then concat("locked dependency source path changed: ",label)
+    else if !tx_equal(actual,pt_realpath(pt_join(path,selected))) then concat("locked dependency source path changed: ",label)
     else ""
 
 effect(fs,unsafe) fn pk_verify_item(borrow root:Arr u8 _, borrow packages:Json, borrow identity:Arr u8 _, is_root:bool) -> Arr u8 _

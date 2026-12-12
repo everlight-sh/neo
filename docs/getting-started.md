@@ -101,8 +101,9 @@ shipped library. Imports are transitive and deduplicated. Cycles, missing
 files, duplicate declarations and imported main functions are errors. This
 module system supports `import "helpers.neo" as helpers` and qualified names
 such as `helpers::answer()`. Declarations are public by default; `private` hides
-them. Exact local packages, lockfiles and offline vendoring are available; there
-is no remote registry or version-range solver. Run `neo pkg lock` after changing
+them. A dependency can point to a local path, a Git tag or a package in a
+[registry snapshot](language-v01.md#registry-snapshots). For remote sources,
+run `neo pkg fetch` first. Run `neo pkg lock` after changing
 dependencies, `neo pkg verify` to check the lock against disk, and
 `neo pkg vendor` to copy locked dependencies into `.neo/vendor` for offline use.
 Each command accepts a project path and defaults to the current directory.

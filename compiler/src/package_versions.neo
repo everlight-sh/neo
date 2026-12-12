@@ -1,0 +1,23 @@
+; Exact versions retain the existing prerelease spelling. Ranges and
+; directories use stable triples, compared numerically in each position.
+import "std:json"
+import "std:strings"
+import "paths.neo"
+import "text.neo"
+
+type PkVersion = { major:i64,minor:i64,patch:i64,ok:bool }
+private fn pk_number(borrow text:Arr u8 _,start:i64,end:i64) -> i64
+  = if end<=start || end-start>18 || end-start>1 && tx_byte(text,start)==48 then -1 else
+    int_parse(pt_slice(text,start,end)).value
+fn pk_stable(borrow text:Arr u8 _) -> PkVersion
+  = let i=json_digits(text,0) in let j=json_digits(text,i+1) in let k=json_digits(text,j+1) in
+    let a=pk_number(text,0,i) in let b=pk_number(text,i+1,j) in let c=pk_number(text,j+1,k) in
+    PkVersion {major=a,minor=b,patch=c,ok=a>=0 && b>=0 && c>=0 && tx_byte(text,i)==46 && tx_byte(text,j)==46 && k==len(text)}
+fn pk_newer(a:PkVersion,b:PkVersion) -> bool
+  = a.major>b.major || a.major==b.major && (a.minor>b.minor || a.minor==b.minor && a.patch>b.patch)
+fn pk_satisfies(borrow actual:Arr u8 _,borrow request:Arr u8 _) -> bool
+  = let op=tx_byte(request,0) in if op!=94 && op!=126 then tx_equal(actual,request) else
+    let floor=pk_stable(pt_slice(request,1,len(request))) in let v=pk_stable(actual) in
+    floor.ok && v.ok && !pk_newer(floor,v) && v.major==floor.major &&
+      (if op==126 then v.minor==floor.minor else
+        floor.major>0 || v.minor==floor.minor && (floor.minor>0 || v.patch==floor.patch))
