@@ -293,7 +293,10 @@ effect fn rt_uring_handoff (d : ptr, meta : ptr, state : ptr, index : i64) -> un
 ; receiving.
 effect fn rt_uring_next (d : ptr, meta : ptr, state : ptr, handler : ptr, index : i64) -> unit
   = let prepared = if load_i64(state, 16) > 0 && load_i64(state, 48) < 4 then rt_prepare(state, handler) else noop() in
-    if load_i64(state, 0) < 0 then rt_uring_retire(d, meta, index)
+    rt_uring_after_prepare(d, meta, state, index)
+
+effect fn rt_uring_after_prepare (d : ptr, meta : ptr, state : ptr, index : i64) -> unit
+  = if load_i64(state, 0) < 0 then rt_uring_retire(d, meta, index)
     else if load_i64(state, 48) == 2 then rt_uring_handoff(d, meta, state, index)
     else if load_i64(state, 32) > 0 then rt_uring_send_armed(d, meta, state, index)
     else if bit_and(load_i64(meta, 8), 5) == 0 then rt_uring_arm(d, meta, state, index) else noop()
@@ -320,7 +323,18 @@ effect fn rt_uring_received (d : ptr, meta : ptr, state : ptr, handler : ptr, in
   = let ended = if bit_and(flags, 2) != 0 then noop() else store_i64(meta, 8, bit_and(load_i64(meta, 8), -6)) in
     let sending = bit_and(load_i64(meta, 8), 2) != 0 in
     if result > 0 then
-      if bit_and(flags, 1) == 0 || !rt_uring_take(d, state, bit_and(shift_right(flags, 16), 65535), result) then rt_uring_close(d, meta, state, index)
+      let bid = bit_and(shift_right(flags, 16), 65535) in
+      if bit_and(flags, 1) == 0 then rt_uring_close(d, meta, state, index)
+      ; A single provided buffer fits in the initial 2 KiB input allocation.
+      ; With no pending input or send, parse it in place. Return it once the
+      ; handler has finished and any partial next request has been saved.
+      else if !sending && result <= 1024 && load_i64(state, 16) == 0 && load_i64(state, 48) == 0 then (
+        let source = ptr_add(load_ptr(d, 112), bid * 1024) in
+        let stamped = rt_http_received(state, 0) in
+        let parsed = rt_prepare_from(state, handler, source, result) in
+        let given = rt_uring_provide(load_ptr(d, 104), d, bid) in
+        rt_uring_after_prepare(d, meta, state, index))
+      else if !rt_uring_take(d, state, bid, result) then rt_uring_close(d, meta, state, index)
       else if load_i64(state, 48) == 4 then
         (if load_i64(state, 120) > 1048576 then rt_uring_close(d, meta, state, index) else rt_uring_next(d, meta, state, handler, index))
       else if !sending then rt_uring_next(d, meta, state, handler, index)

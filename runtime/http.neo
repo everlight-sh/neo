@@ -11,7 +11,8 @@ fn rt_lower (c : u8) -> u8
 fn rt_match (a : Arr u8 n, at : i64{at >= 0}, b : Arr u8 m) -> bool
   = at <= n - m &&
     (if m==4 then byte_read_le(a,at,4)==byte_read_le(b,0,4)
-     else if m==8 then byte_read_le(a,at,8)==byte_read_le(b,0,8)
+     else if m>=8 && m<=16 then byte_read_le(a,at,8)==byte_read_le(b,0,8) &&
+       (m==8 || byte_read_le(a,at+(m-8),8)==byte_read_le(b,m-8,8))
      else loop (i : i64{i >= 0} = 0, ok = true)
        while ok && i < m next (i + 1, a[at + i] == b[i]) yield ok)
 
@@ -213,15 +214,21 @@ effect fn rt_batch_next (state : ptr, handler : ptr, input : ptr, n : i64, batch
       count = batch.count + 1 }
 
 effect fn rt_prepare (state : ptr, handler : ptr) -> unit
-  = let n = load_i64(state, 16) in
-    check n >= 0 && n <= 16793600 in
-    let input = load_ptr(state, 8) in
+  = rt_prepare_from(state, handler, load_ptr(state, 8), load_i64(state, 16))
+
+; The parser borrows either the connection input or one fresh ring buffer.
+; Keep the connection allocation in the state so drop always frees the owner.
+; Only unconsumed bytes need to survive the return of a ring buffer.
+effect fn rt_prepare_from (state : ptr, handler : ptr, input : ptr, n : i64) -> unit
+  = check n >= 0 && n <= 16793600 in
     let reset = store_i64(state, 56, 0) in
     let batch = loop (b = RuntimeBatch { offset = 0, more = true, count = 0 })
       while b.more && b.offset < n && b.count < 64 && load_i64(state, 32) < 262144
       next (rt_batch_next(state, handler, input, n, b)) yield b in
     if load_i64(state, 0) < 0 || load_i64(state, 48) >= 3 then noop() else
-      let shifted = if batch.offset==0 || batch.offset==n then input else memmove(input, ptr_add(input, batch.offset), n - batch.offset) in
+      let owned = load_ptr(state, 8) in
+      let shifted = if batch.offset==n || (batch.offset==0 && owned==input) then owned else
+        memmove(owned, ptr_add(input, batch.offset), n - batch.offset) in
       let saved = store_i64(state, 16, n - batch.offset) in
       ; Bytes left after a consumed request begin the next one now.
       let started = if batch.offset > 0 && batch.offset < n then store_i64(state, 64, rt_http_now()) else noop() in
