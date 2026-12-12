@@ -15,12 +15,22 @@ fn str_starts (text: Arr u8 n, prefix: Arr u8 m) -> bool
   = m <= n && loop (i: i64{i >= 0} = 0, equal = true) while equal && i < m
       next (i + 1, text[i] == prefix[i]) yield equal
 
+private fn str_matches_word(word:i64,repeated:i64) -> i64
+  = let v=bit_xor(word,repeated) in
+    bit_and(bit_and(wrapping_sub(v,72340172838076673),bit_xor(v,-1)),-9187201950435737472)
+
 private fn str_find_byte(borrow text:Arr u8 n, needle:u8,start:i64{start>=0}) -> i64
   = let ones=72340172838076673 in let repeated=wrapping_mul(i64(needle),ones) in
-    loop (i:i64{i>=0}=start, found= -1) while found<0 && i<=n-8
-      next (i+8, let word=bit_xor(byte_read_le(text,i,8),repeated) in
+    ; Independent comparisons let the CPU scan a cache line with fewer
+    ; branches. Recheck a candidate block in order for the first hit.
+    let base=loop(i:i64{i>=0}=start) while i<=n-32 &&
+      bit_or(bit_or(str_matches_word(byte_read_le(text,i,8),repeated),str_matches_word(byte_read_le(text,i+8,8),repeated)),
+        bit_or(str_matches_word(byte_read_le(text,i+16,8),repeated),str_matches_word(byte_read_le(text,i+24,8),repeated)))==0
+        next(i+32) yield i in
+    loop (i:i64{i>=0}=base, found= -1) while found<0 && i<=n-8
+      next (i+8,
         ; The first set high bit marks the first zero byte in the XOR.
-        let zeroes=bit_and(bit_and(wrapping_sub(word,ones),bit_xor(word,-1)),-9187201950435737472) in
+        let zeroes=str_matches_word(byte_read_le(text,i,8),repeated) in
         if zeroes==0 then -1 else i+count_trailing_zeros(zeroes)/8)
       yield if found>=0 then found else
         loop (j:i64{j>=0}=i, at= -1) while at<0 && j<n
@@ -70,7 +80,13 @@ private fn str_long_find(borrow text:Arr u8 n,borrow pat:Arr u8 m) -> i64
 
 fn str_find (text: Arr u8 n, needle: Arr u8 m) -> OptionInt
   = let found = if m>n then -1 else if m==0 then 0 else
-    if m>=16 then (if bytes_match_at(text,0,needle) then 0 else str_long_find(text,needle)) else
+    if m>=16 then (
+      ; Eliminate candidates before factoring a long needle. The first
+      ; occurrence of its final byte is a lower bound on the match end.
+      if m<64 then (if bytes_match_at(text,0,needle) then 0 else str_long_find(text,needle)) else
+      let end=str_find_byte(text,needle[m-1],m-1) in
+      if end<0 then -1 else let start=end-m+1 in
+      if bytes_match_at(text,start,needle) then start else str_long_find(text,needle)) else
     if m==1 then str_find_byte(text,needle[0],0) else
     if m==4 then let word=byte_read_le(needle,0,4) in
       loop (i:i64{i>=0}=0, position= -1) while position<0 && i<=n-4
@@ -107,10 +123,41 @@ private fn int_text_tiny(value:i64) -> Arr u8 _
     let packed=if value<10 then value+48 else if value<100 then decimal_pair(value) else
       bit_or(value/100+48,shift_left(decimal_pair(value%100),8)) in
     packed_text(packed,length)
+private fn decimal_four(v:i64) -> i64
+  = bit_or(decimal_pair(v/100),shift_left(decimal_pair(v%100),16))
+private fn decimal_eight(v:i64) -> i64
+  = bit_or(decimal_four(v/10000),shift_left(decimal_four(v%10000),32))
+; Format a 15..17 digit significand with 1..7 integral digits.
+; The decimal point and integral digits fit in the first word. Write the
+; last 16 digits in place and overwrite their prefix, avoiding slices.
+fn decimal_fraction(v:i64,size:i64,whole:i64) -> Arr u8 _
+  = check size>=15 && size<=17 && whole>=1 && whole<=7 in
+    let high=v/100000000 in let word=decimal_eight(high%100000000) in
+    let front=if size==17 then bit_or(high/100000000+48,shift_left(word,8)) else if size==16 then word else shift_right(word,8) in
+    let point=whole*8 in let mask=shift_left(1,point)-1 in
+    let prefix=bit_or(bit_and(front,mask),bit_or(shift_left(46,point),shift_left(bit_and(front,bit_xor(mask,-1)),8))) in
+    let out=byte_write_le(arr(i in 0..size+1) u8(0),size-15,word,8) in
+    let filled=byte_write_le(out,size-7,decimal_eight(v%100000000),8) in
+    byte_write_le(filled,0,prefix,8)
+; The first and last eight bytes overlap for 9..15 digits. The leading
+; group is unpadded and both stores agree on the overlapping digits.
+private fn decimal_large(v:i64) -> Arr u8 _
+  = let lo=decimal_eight(v%100000000) in let high=v/100000000 in
+    if high>=100000000 then
+      (let lead=high/100000000 in let size=if lead<10 then 17 else if lead<100 then 18 else 19 in
+       let front=if size==17 then lead+48 else if size==18 then decimal_pair(lead) else
+          bit_or(48+lead/100,shift_left(decimal_pair(lead%100),8)) in
+       let out=byte_write_le(arr(i in 0..size) u8(0),0,front,8) in
+       byte_write_le(byte_write_le(out,size-16,decimal_eight(high%100000000),8),size-8,lo,8)) else
+    let size=if high>=10000 then (if high>=1000000 then (if high>=10000000 then 16 else 15) else if high>=100000 then 14 else 13)
+      else if high>=100 then (if high>=1000 then 12 else 11) else if high>=10 then 10 else 9 in
+    let hi=decimal_eight(high) in let shift=(16-size)*8 in
+    let packed=bit_or(shift_right(hi,shift),if shift==0 then 0 else shift_left(lo,64-shift)) in
+    byte_write_le(byte_write_le(arr(i in 0..size) u8(0),0,packed,8),size-8,lo,8)
 ; Pack short positive integers in two bounded four-digit groups. No decimal
 ; loop or repeated length discovery is needed before allocating the bytes.
 fn int_text(value:i64) -> Arr u8 _
-  = if value<0 || value>99999999 then int_text_general(value) else
+  = if value<0 then int_text_general(value) else if value>99999999 then decimal_large(value) else
     if value<1000 then int_text_tiny(value) else
     let high=value/10000 in let low=value%10000 in
     let low_word=bit_or(decimal_pair(low/100),shift_left(decimal_pair(low%100),16)) in

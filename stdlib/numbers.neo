@@ -47,16 +47,12 @@ fn float_parse(text:Arr u8 n) -> FloatResult
     if rounded==9218868437227405312 then float_error("floating-point overflow",n) else
       float_ok(bits_float(if negative then bit_or(rounded,shift_left(1,63)) else rounded))
 
-private fn decimal_mul(digits:Arr i64 n,factor:i64) -> Arr i64 _
-  = loop(i=0,carry=0,out=digits) while i<n
-      next(i+1,check i>=0 && i<n in (out[i]*factor+carry)/1000000000,
-        check i>=0 && i<n in set(out,i,(out[i]*factor+carry)%1000000000))
-      yield if carry==0 then out else push(out,carry)
 private fn float_zeros(count:i64) -> Arr u8 _ = if count<=0 then "" else check count>0 in arr(i in 0..count) u8(48)
 ; digits (the first one before the decimal point) x 10^exponent, written plainly.
 private fn float_plain(borrow digits:Arr u8 n,exponent:i64) -> Arr u8 _
   = if exponent>=0 && exponent<=15 then
-      (if n<=exponent+1 then concat(digits,float_zeros(exponent+1-n)) else concat(str_slice(digits,0,exponent+1),".",str_slice(digits,exponent+1,n)))
+      (if n==exponent+1 then digits else if n<exponent+1 then concat(digits,float_zeros(exponent+1-n)) else
+        concat(str_slice(digits,0,exponent+1),".",str_slice(digits,exponent+1,n)))
     else if exponent<0 && exponent>= -5 then concat("0.",float_zeros(0-exponent-1),digits)
     else concat(str_slice(digits,0,1),if n>1 then "." else "",str_slice(digits,1,n),"e",int_text(exponent))
 ; A float for people to read: the fewest digits that read back as the same
@@ -65,26 +61,27 @@ private fn float_plain(borrow digits:Arr u8 n,exponent:i64) -> Arr u8 _
 fn float_show(value:f64) -> Arr u8 _
   = if value!=value then "nan" else if value==0.0 then "0" else
     if !float_finite(value) then (if value<0.0 then "-inf" else "inf") else
-    let number=decimal_binary64(bit_and(float_bits(value),9223372036854775807),true) in
-    let digits=int_text(number.digits) in
-    concat(if value<0.0 then "-" else "",float_plain(digits,number.power+len(digits)-1))
+    ; Below 2^53 every integer is exact and already in the plain range.
+    ; Avoid shortening its long run of trailing decimal zeroes.
+    let bits=bit_and(float_bits(value),9223372036854775807) in
+    let shift=0-number_exponent(bits) in let mantissa=number_mantissa(bits) in
+    if shift>=0 && shift<=52 && bit_and(mantissa,shift_left(1,shift)-1)==0 then
+      (let integer=shift_right(mantissa,shift) in int_text(if value<0.0 then 0-integer else integer)) else
+    let number=decimal_binary64(bits,true) in
+    let v=number.digits in
+    let width=if v<100000000000000 then 0 else if v<1000000000000000 then 15 else if v<10000000000000000 then 16 else 17 in
+    let whole=width+number.power in
+    let plain=if width!=0 && whole>=1 && whole<=7 then decimal_fraction(v,width,whole)
+    else let digits=int_text(v) in float_plain(digits,number.power+len(digits)-1) in
+    if value<0.0 then concat("-",plain) else plain
 fn float_text(value:f64) -> BytesResult
   = if !float_finite(value) then bytes_error(22,"nonfinite value cannot be JSON encoded",0) else
     let raw=float_bits(value) in let negative=raw<0 in let bits=bit_and(raw,9223372036854775807) in
     if bits==0 then bytes_ok(if negative then "-0" else "0") else
-    let mantissa=number_mantissa(bits) in let exponent=number_exponent(bits) in
-    let initial=arr(i in 0..2) if i==0 then mantissa%1000000000 else mantissa/1000000000 in
-    let expanded=loop(i=0,digits=initial) while i<(if exponent<0 then 0-exponent else exponent)
-      next(i+1,decimal_mul(digits,if exponent<0 then 5 else 2)) yield digits in
-    let top=loop(i=len(expanded)) while i>1 && (check i<=len(expanded) in expanded[i-1]==0) next(i-1) yield i in
-    let digits=loop(i=top,text="") while i>0
-      next(i-1,check i>0 && i<=len(expanded) in let part=int_text(expanded[i-1]) in check len(part)<=9 in
-        concat(text,if i==top then "" else arr(j in 0..9-len(part)) '0',part)) yield text in
-    let power=len(digits)-1+(if exponent<0 then exponent else 0) in
-    let prefix=str_slice(digits,0,if len(digits)<17 then len(digits) else 17) in let parsed=int_parse(prefix) in check parsed.ok in
-    let tail=if len(digits)<=17 then 0 else i64(digits[17])-48 in
-    let rest=loop(i=18,nonzero=false) while i<len(digits) next(i+1,check i>=0 && i<len(digits) in nonzero || digits[i]!='0') yield nonzero in
-    let rounded=parsed.value+(if tail>5 || tail==5 && (rest || parsed.value%2==1) then 1 else 0) in
-    let carry=rounded>=100000000000000000 in let significant=int_text(if carry then rounded/10 else rounded) in
-    let length=len(significant) in check length>0 in
-    bytes_ok(concat(if negative then "-" else "",str_slice(significant,0,1),if length==1 then "" else concat(".",str_slice(significant,1,length)),"e",int_text(power+(if carry then 1 else 0))))
+    ; Preserve the previous spelling for the only magnitudes whose
+    ; unscaled integer expansion has fewer than 17 significant positions.
+    let number=decimal_binary64(bits,false) in
+    let short=bits>=4841369599423283200 && bits<4846369599423283200 in
+    let significant=int_text(if short then number.digits/10 else number.digits) in
+    bytes_ok(concat(if negative then "-" else "",str_slice(significant,0,1),".",
+      str_slice(significant,1,len(significant)),"e",int_text(number.power+16)))

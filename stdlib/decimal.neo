@@ -22,14 +22,17 @@ private fn decimal_point(y:i64,s:DecimalScale) -> DecimalPoint
 ; Find the coarsest power of ten with an integer still in [lo,hi].
 ; The center is stored doubled so a half-way case needs only one sticky bit.
 private fn decimal_short(center:DecimalPoint,lo:i64,hi:i64,k:i64) -> DecimalDigits
-  = loop(l=lo,h=hi,scale=1,power=k) while (l+9)/10<=h/10
+  = let two=(lo+99)/100<=hi/100 in
+    loop(l=if two then (lo+99)/100 else lo,h=if two then hi/100 else hi,
+         scale=if two then 100 else 1,power=if two then k+2 else k) while (l+9)/10<=h/10
       next((l+9)/10,h/10,scale*10,power+1)
       yield let rounded=decimal_nearest(center,scale) in
         DecimalDigits { digits=if rounded<l then l else if rounded>h then h else rounded,power=power }
 
 private fn decimal_nearest(center:DecimalPoint,scale:i64) -> i64
   = check scale>0 && scale<=1000000000000000000 in
-    let q=center.whole/(2*scale) in let r=center.whole-q*(2*scale) in
+    let q=if scale==100 then center.whole/200 else if scale==10 then center.whole/20 else
+      if scale==1 then center.whole/2 else center.whole/(2*scale) in let r=center.whole-q*(2*scale) in
     q+(if r>scale || r==scale && (!center.exact || q%2!=0) then 1 else 0)
 
 ; The magnitude bits of a finite nonzero double. Even significands own

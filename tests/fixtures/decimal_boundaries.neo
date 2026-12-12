@@ -1,0 +1,9 @@
+import "std:numbers"
+
+fn main() -> Arr u8 _
+  = let boundaries=loop(i=8,v=100000000,out="") while i<=18
+      next(i+1,if i==18 then v else v*10,
+        concat(out,int_text(v-1)," ",int_text(v)," ",int_text(v+1),"\n")) yield out in
+    concat(boundaries,int_text(9223372036854775807)," ",int_text(-9223372036854775807-1),"\n",
+      float_text(4503599627370496.0).value," ",float_text(10000000000000000.0).value,"\n",
+      float_show(0.125)," ",float_show(1.2345678901234567),"\n")
