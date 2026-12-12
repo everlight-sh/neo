@@ -165,6 +165,20 @@ effect fn hs_fragmented(port:i64) -> Arr u8 _
     nw_note("",a.ok && b && c.ok && first.complete && first.status==200 && nw_contains(first.body,"energy") &&
       second.complete && second.status==200 && nw_contains(second.body,hs_hello()) && len(second.rest)==0,concat("responses: ",hs_show(all.value)))
 
+; More than two turns of the receive buffer ring, one request at a time.
+; Alternate paths so a stale response or input cannot pass unnoticed.
+effect fn hs_keepalive_wrap(port:i64) -> Arr u8 _
+  = let d=deadline_after(10000).value in
+    using s=tcp_connect_ipv4("127.0.0.1",port,d) in
+    let passed=loop (i=0, ok=true) while ok && i<257
+      next (i+1,let hit=i%2==0 in
+        let sent=socket_write(s,hs_get(if hit then "/" else "/missing",""),d) in
+        let r=nw_read_response(s,"",d,false) in
+        sent.ok && r.response.complete && len(r.response.rest)==0 &&
+          (if hit then r.response.status==200 && tx_equal(r.response.body,hs_hello())
+           else r.response.status==404 && tx_equal(r.response.body,"Not Found"))) yield ok in
+    nw_note("",passed,"lost or stale keep-alive response after a ring wrap")
+
 ; Send one request and the first bytes of a second together. Wait for
 ; the first reply before sending the rest, forcing the server to retain
 ; the unconsumed suffix across reads.
@@ -305,6 +319,7 @@ effect fn hs_run(borrow binary:Arr u8 _, borrow protocol:Arr u8 _, workers:i64, 
       let c=hs_section(hs_burst(port),"512 simultaneous connections") in
       let e=hs_section(hs_slow_readers(port),"Slow readers do not block other clients") in
       let f=hs_section(hs_fragmented(port),"Fragmented POST, case-insensitive headers, pipelined GET and close") in
+      let wraps=hs_section(hs_keepalive_wrap(port),"257 sequential keep-alive responses alternate paths") in
       let suffix=hs_section(hs_partial_pipeline(port),"Incomplete pipelined request survives the preceding response") in
       let g=hs_section(hs_pipelined(port),"512 pipelined responses cross batch limits and preserve close/order") in
       let h=hs_section(hs_compaction(port),"Ready-batch close, slot compaction and descriptor reuse") in
@@ -314,7 +329,7 @@ effect fn hs_run(borrow binary:Arr u8 _, borrow protocol:Arr u8 _, workers:i64, 
       let p=hs_section(hs_protocol(protocol,port),"bench/http/protocol_test.neo") in
       let q=hs_section(hs_workers(server,workers,backend==0 && uring),"Worker processes and backend") in
       let signalled=nw_signal_tree(server,15) in let done=nw_finish(server,nw_child(),3000) in
-      concat(a,b,c,e,f,suffix,g,h,k,m,n,p,q)) in
+      concat(a,b,c,e,f,wraps,suffix,g,h,k,m,n,p,q)) in
     dv_expect(len(problems)==0,concat(name,":\n",problems))
 
 effect fn main() -> unit

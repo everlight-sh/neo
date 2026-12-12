@@ -150,10 +150,15 @@ effect fn rt_uring_register_buffers (d : ptr, register : ptr) -> i64
 ; in entry 0 its upper half is the published tail, which it keeps.
 effect fn rt_uring_provide (ring : ptr, d : ptr, bid : i64) -> unit
   = let tail = load_i64(d, 120) in let slot = bit_and(tail, 127) in let entry = ptr_add(ring, slot * 16) in
-    let address = store_i64(entry, 0, ptr_to_i64(ptr_add(load_ptr(d, 112), bid * 1024))) in
-    let length = store_i32(entry, 8, i32(1024)) in
-    let shown = bit_and(i64(load_i32(ring, 12)), 4294901760) in
-    let id = store_i32(entry, 12, i32(if slot == 0 then bit_or(bid, shown) else bid)) in
+    ; The ring is not incremental. Slots returned in their original
+    ; order already describe this buffer, including its fixed capacity.
+    ; The initial mapping is zero-filled, so the first pass fills each slot.
+    let target = ptr_to_i64(ptr_add(load_ptr(d, 112), bid * 1024)) in
+    let filled = if load_i64(entry, 0) == target then noop() else (
+      let address = store_i64(entry, 0, target) in
+      let length = store_i32(entry, 8, i32(1024)) in
+      let shown = bit_and(i64(load_i32(ring, 12)), 4294901760) in
+      store_i32(entry, 12, i32(if slot == 0 then bit_or(bid, shown) else bid))) in
     store_i64(d, 120, bit_and(tail + 1, 65535))
 effect fn rt_uring_publish (ring : ptr, d : ptr) -> unit
   = atomic_store_i32(ring, 12, i32(bit_or(bit_and(i64(load_i32(ring, 12)), 65535), shift_left(load_i64(d, 120), 16))))
@@ -357,6 +362,9 @@ effect fn rt_uring_sent (d : ptr, meta : ptr, state : ptr, handler : ptr, index 
       else let reset = store_i64(state, 32, 0) in let rewound = store_i64(state, 40, 0) in
         let close = load_i64(state, 48) in
         if close == 1 then rt_uring_close(d, meta, state, index)
+        ; A multishot receive stays armed across completed sends. Nothing
+        ; needs preparing or rearming until the next bytes arrive.
+        else if close == 0 && load_i64(state, 16) == 0 && bit_and(load_i64(meta, 8), 1) != 0 then noop()
         else let lingering = if close == 3 then rt_http_linger(state) else noop() in
           rt_uring_next(d, meta, state, handler, index)
 
