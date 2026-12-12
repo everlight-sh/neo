@@ -59,21 +59,21 @@ private fn float_plain(borrow digits:Arr u8 n,exponent:i64) -> Arr u8 _
 ; value, without an exponent from 0.00001 up to sixteen digits ("0.5", "42",
 ; "1.5e300"), and "nan", "inf" or "-inf".
 fn float_show(value:f64) -> Arr u8 _
-  = if value!=value then "nan" else if value==0.0 then "0" else
-    if !float_finite(value) then (if value<0.0 then "-inf" else "inf") else
+  = let raw=float_bits(value) in let bits=bit_and(raw,9223372036854775807) in
+    if bits==0 then "0" else if bits>9218868437227405312 then "nan" else
+    if bits==9218868437227405312 then (if raw<0 then "-inf" else "inf") else
     ; Below 2^53 every integer is exact and already in the plain range.
     ; Avoid shortening its long run of trailing decimal zeroes.
-    let bits=bit_and(float_bits(value),9223372036854775807) in
     let shift=0-number_exponent(bits) in let mantissa=number_mantissa(bits) in
     if shift>=0 && shift<=52 && bit_and(mantissa,shift_left(1,shift)-1)==0 then
-      (let integer=shift_right(mantissa,shift) in int_text(if value<0.0 then 0-integer else integer)) else
+      (let integer=shift_right(mantissa,shift) in int_text(if raw<0 then 0-integer else integer)) else
     let number=decimal_binary64(bits,true) in
     let v=number.digits in
     let width=if v<100000000000000 then 0 else if v<1000000000000000 then 15 else if v<10000000000000000 then 16 else 17 in
     let whole=width+number.power in
     let plain=if width!=0 && whole>=1 && whole<=7 then decimal_fraction(v,width,whole)
     else let digits=int_text(v) in float_plain(digits,number.power+len(digits)-1) in
-    if value<0.0 then concat("-",plain) else plain
+    if raw<0 then concat("-",plain) else plain
 fn float_text(value:f64) -> BytesResult
   = if !float_finite(value) then bytes_error(22,"nonfinite value cannot be JSON encoded",0) else
     let raw=float_bits(value) in let negative=raw<0 in let bits=bit_and(raw,9223372036854775807) in

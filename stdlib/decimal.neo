@@ -22,17 +22,24 @@ private fn decimal_point(y:i64,s:DecimalScale) -> DecimalPoint
 ; Find the coarsest power of ten with an integer still in [lo,hi].
 ; The center is stored doubled so a half-way case needs only one sticky bit.
 private fn decimal_short(center:DecimalPoint,lo:i64,hi:i64,k:i64) -> DecimalDigits
-  = let two=(lo+99)/100<=hi/100 in
-    loop(l=if two then (lo+99)/100 else lo,h=if two then hi/100 else hi,
-         scale=if two then 100 else 1,power=if two then k+2 else k) while (l+9)/10<=h/10
-      next((l+9)/10,h/10,scale*10,power+1)
-      yield let rounded=decimal_nearest(center,scale) in
-        DecimalDigits { digits=if rounded<l then l else if rounded>h then h else rounded,power=power }
+  = let l=(lo+99)/100 in let h=hi/100 in
+    ; Keep the common one- and two-digit reductions out of the
+    ; variable-scale loop, so their rounding divisions are constant.
+    if l>h then
+      (let low=(lo+9)/10 in let high=hi/10 in
+       if low>high then decimal_clamp(decimal_nearest(center,1),lo,hi,k)
+       else decimal_clamp(decimal_nearest(center,10),low,high,k+1))
+    else if (l+9)/10>h/10 then decimal_clamp(decimal_nearest(center,100),l,h,k+2)
+    else loop(a=(l+9)/10,b=h/10,scale=1000,power=k+3) while (a+9)/10<=b/10
+      next((a+9)/10,b/10,scale*10,power+1)
+      yield decimal_clamp(decimal_nearest(center,scale),a,b,power)
+
+private fn decimal_clamp(rounded:i64,lo:i64,hi:i64,k:i64) -> DecimalDigits
+  = DecimalDigits { digits=if rounded<lo then lo else if rounded>hi then hi else rounded,power=k }
 
 private fn decimal_nearest(center:DecimalPoint,scale:i64) -> i64
   = check scale>0 && scale<=1000000000000000000 in
-    let q=if scale==100 then center.whole/200 else if scale==10 then center.whole/20 else
-      if scale==1 then center.whole/2 else center.whole/(2*scale) in let r=center.whole-q*(2*scale) in
+    let q=center.whole/(2*scale) in let r=center.whole-q*(2*scale) in
     q+(if r>scale || r==scale && (!center.exact || q%2!=0) then 1 else 0)
 
 ; The magnitude bits of a finite nonzero double. Even significands own
