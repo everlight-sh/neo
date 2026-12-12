@@ -45,8 +45,9 @@
 ; Multishot receives. Where the kernel takes a ring of provided buffers
 ; (IORING_REGISTER_PBUF_RING) each connection keeps one receive armed
 ; (IORING_RECV_MULTISHOT) instead of queuing one per request: each arrival
-; completes into one of 128 1 KiB buffers, which is copied to the connection's
-; input and handed back before the next io_uring_enter. With a receive queued
+; completes into one of 128 1 KiB buffers. Fresh input is parsed in place.
+; Pending input and partial requests are kept in the connection's own
+; allocation before the buffer is returned. With a receive queued
 ; per request, most found nothing yet (87% on hello with the server as the
 ; bottleneck), so the kernel tried it, armed a poll, woke it and tried again;
 ; the armed receive keeps one poll for the connection's lifetime. A connection
@@ -76,23 +77,32 @@
 ; no FIN reached its client (http-smoke's compaction case on 6.8). They would
 ; save each send's socket lookup, 1.5% of the profile.
 
+; Each submission occupies its own slot in FIFO order. Kernels accepting
+; IORING_SETUP_NO_SQARRAY can use that slot directly. Older kernels reject
+; unknown flags with EINVAL, so retry with fresh parameters and the array.
+effect fn rt_uring_open (params : ptr, extra : i64) -> i64
+  = let cleared = memset(params, i32(0), 120) in
+    let sized = store_i32(params, 4, i32(2048)) in
+    let flags = store_i32(params, 8, i32(bit_or(12424, extra))) in
+    syscall6(425, 256, ptr_to_i64(params), 0, 0, 0, 0)
+
 effect fn rt_uring_setup (d : ptr) -> bool
-  = let params = stack_alloc(120) in let cleared = memset(params, i32(0), 120) in
+  = let params = stack_alloc(120) in
     ; CQSIZE | SUBMIT_ALL | SINGLE_ISSUER | DEFER_TASKRUN with 2048 completions:
     ; at most 1026 operations are ever in flight, so that queue never overflows.
     ; 256 submissions: rt_uring_push enters the ring when they are all queued,
     ; which posts no completion (DEFER_TASKRUN). Both queues are used round
     ; and round, so every page of them becomes resident: 2048 submissions and
     ; 4096 completions were 200 KiB of each worker's memory, these are 50.
-    let sized = store_i32(params, 4, i32(2048)) in
-    let flags = store_i32(params, 8, i32(12424)) in
-    let fd = rt_result(syscall6(425, 256, ptr_to_i64(params), 0, 0, 0, 0)) in
+    let direct = rt_uring_open(params, 65536) in
+    let fd = rt_result(if direct == -22 then rt_uring_open(params, 0) else direct) in
     if fd < 0 then false else
       let features = i64(load_i32(params, 20)) in
       let sq_entries = i64(load_i32(params, 0)) in
       let cq_entries = i64(load_i32(params, 4)) in
       let array = i64(load_i32(params, 64)) in
-      let sq_bytes = array + sq_entries * 4 in
+      let slots = if direct >= 0 then 0 else sq_entries in
+      let sq_bytes = array + slots * 4 in
       let cq_bytes = i64(load_i32(params, 100)) + cq_entries * 16 in
       ; One mapping for both rings (FEAT_SINGLE_MMAP) and timed waits (FEAT_EXT_ARG).
       let ring = if features % 2 == 1 && features / 256 % 2 == 1
@@ -100,7 +110,7 @@ effect fn rt_uring_setup (d : ptr) -> bool
       let sqes = if ring < 0 then -1 else rt_map_ring(fd, sq_entries * 64, 268435456) in
       if sqes < 0 then let closed = rt_close(fd) in false else
         let mapping = ptr_from_i64(ring) in
-        let identity = loop (i = 0) while i < sq_entries
+        let identity = loop (i = 0) while i < slots
           next (let slot = store_i32(mapping, array + i * 4, i32(i)) in i + 1) yield i in
         let a0 = store_i64(d, 0, fd) in
         let a1 = store_ptr(d, 8, mapping) in
@@ -169,10 +179,14 @@ effect fn rt_uring_publish (ring : ptr, d : ptr) -> unit
 effect fn rt_uring_submit (d : ptr, waiting : ptr) -> i64
   = let published = atomic_store_i32(load_ptr(d, 8), load_i64(d, 64), i32(load_i64(d, 40))) in
     let queued = load_i64(d, 48) in
-    let wait = waiting != null() in
-    ; IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG when waiting.
+    ; Submissions often post completions immediately. Run deferred work
+    ; (GETEVENTS) with them but avoid importing a timeout in that case.
+    ; If none complete, the next idle iteration uses the normal timed wait.
+    ; A queue flush outside the worker loop still only submits.
+    let poll = waiting != null() in
+    let wait = poll && queued == 0 in
     let result = rt_result(syscall6(426, load_i64(d, 0), queued, if wait then 1 else 0,
-      if wait then 9 else 0, ptr_to_i64(waiting), if wait then 24 else 0)) in
+      if wait then 9 else if poll then 1 else 0, if wait then ptr_to_i64(waiting) else 0, if wait then 24 else 0)) in
     let consumed = if result > 0 && queued > 0 then store_i64(d, 48, queued - result) else noop() in result
 
 ; Queues one submission: opcode@0, fd@4, addr@16, len@24, op flags@28, user_data@32.
