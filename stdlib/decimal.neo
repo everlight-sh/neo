@@ -1,0 +1,61 @@
+; Binary64 to decimal by scaling the exact rounding interval. No floating
+; point arithmetic, decimal parsing or intermediate string allocations.
+import "std:decimal_table"
+
+type DecimalDigits = { digits:i64, power:i64 }
+private type DecimalScale = { high:i64, low:i64, shift:i64 }
+private type DecimalPoint = { whole:i64, exact:bool }
+
+; floor(y * 2^(e-1) / 10^k), and whether the result was integral.
+; M = ceil(10^-k * 2^(127-p)), p = floor(log2(10^-k)).  y is under
+; 2^55, so rounding M up adds fewer than 2^55 units to the product.
+; The generator checks the distance to the next integer for every e.
+private fn decimal_point(y:i64,s:DecimalScale) -> DecimalPoint
+  = let a=wrapping_mul(y,s.high) in let b=mul_high(y,s.low) in
+    let mid=wrapping_add(a,b) in
+    let carry=if bit_xor(mid,shift_left(1,63))<bit_xor(a,shift_left(1,63)) then 1 else 0 in
+    let top=mul_high(y,s.high)+carry in
+    DecimalPoint {
+      whole=bit_or(shift_left(top,s.shift),shift_right(mid,64-s.shift)),
+      exact=shift_left(mid,s.shift)==0 && shift_right(wrapping_mul(y,s.low),55)==0 }
+
+; Find the coarsest power of ten with an integer still in [lo,hi].
+; The center is stored doubled so a half-way case needs only one sticky bit.
+private fn decimal_short(center:DecimalPoint,lo:i64,hi:i64,k:i64) -> DecimalDigits
+  = loop(l=lo,h=hi,scale=1,power=k) while (l+9)/10<=h/10
+      next((l+9)/10,h/10,scale*10,power+1)
+      yield let rounded=decimal_nearest(center,scale) in
+        DecimalDigits { digits=if rounded<l then l else if rounded>h then h else rounded,power=power }
+
+private fn decimal_nearest(center:DecimalPoint,scale:i64) -> i64
+  = check scale>0 && scale<=1000000000000000000 in
+    let q=center.whole/(2*scale) in let r=center.whole-q*(2*scale) in
+    q+(if r>scale || r==scale && (!center.exact || q%2!=0) then 1 else 0)
+
+; The magnitude bits of a finite nonzero double. Even significands own
+; both midpoint ties. The lower gap halves at normal powers of two except
+; the smallest normal. Subnormals retain their original spacing.
+fn decimal_binary64(bits:i64,shortest:bool) -> DecimalDigits
+  = check bits>0 && bits<9218868437227405312 in
+    let field=shift_right(bits,52) in let fraction=bit_and(bits,4503599627370495) in
+    let m=if field==0 then fraction else fraction+4503599627370496 in
+    let adjust=loop(v=m,i=0) while v<4503599627370496 next(v*2,i+1) yield i in
+    let e=(if field==0 then -1074 else field-1075)-adjust in
+    let k=arithmetic_shift_right((e+52)*78913,18)-17 in
+    let p=arithmetic_shift_right((0-k)*1741647,19) in
+    let table=decimal_powers() in let at=(k+341)*16 in
+    let s=DecimalScale { high=byte_read_le(table,at+8,8),low=byte_read_le(table,at,8),shift=e+p } in
+    let y=shift_left(m,adjust+2) in
+    let center=decimal_point(y,s) in
+    if !shortest then
+      (let scale=if center.whole<2000000000000000000 then 10 else 100 in
+       let digits=decimal_nearest(center,scale) in let power=k+(if scale==10 then 1 else 2) in
+       if digits==100000000000000000 then DecimalDigits { digits=digits/10,power=power+1 }
+       else DecimalDigits { digits=digits,power=power })
+    else
+      let left=decimal_point(y-shift_left(if fraction==0 && field>1 then 1 else 2,adjust),s) in
+      let right=decimal_point(y+shift_left(2,adjust),s) in
+      let even=bit_and(m,1)==0 in
+      let low=left.whole/2+(if even && left.exact && left.whole%2==0 then 0 else 1) in
+      let high=right.whole/2-(if !even && right.exact && right.whole%2==0 then 1 else 0) in
+      decimal_short(center,low,high,k)

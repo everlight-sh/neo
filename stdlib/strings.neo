@@ -15,9 +15,9 @@ fn str_starts (text: Arr u8 n, prefix: Arr u8 m) -> bool
   = m <= n && loop (i: i64{i >= 0} = 0, equal = true) while equal && i < m
       next (i + 1, text[i] == prefix[i]) yield equal
 
-private fn str_find_byte(borrow text:Arr u8 n, needle:u8) -> i64
+private fn str_find_byte(borrow text:Arr u8 n, needle:u8,start:i64{start>=0}) -> i64
   = let ones=72340172838076673 in let repeated=wrapping_mul(i64(needle),ones) in
-    loop (i:i64{i>=0}=0, found= -1) while found<0 && i<=n-8
+    loop (i:i64{i>=0}=start, found= -1) while found<0 && i<=n-8
       next (i+8, let word=bit_xor(byte_read_le(text,i,8),repeated) in
         ; The first set high bit marks the first zero byte in the XOR.
         let zeroes=bit_and(bit_and(wrapping_sub(word,ones),bit_xor(word,-1)),-9187201950435737472) in
@@ -26,8 +26,52 @@ private fn str_find_byte(borrow text:Arr u8 n, needle:u8) -> i64
         loop (j:i64{j>=0}=i, at= -1) while at<0 && j<n
           next (j+1, if text[j]==needle then j else -1) yield at
 
+; Two-Way string matching. Compute the critical split under both byte orders.
+; The suffix starts just after the last byte shared with the left half.
+private type StrFactor = { split:i64, period:i64 }
+private fn str_factor(borrow pat:Arr u8 m,reverse:bool) -> StrFactor
+  = loop(left=0,right=1,k=0,p=1) while right+k<m
+      next(let a=str_byte(pat,left+k) in let b=str_byte(pat,right+k) in
+           if a!=b && (a<b)!=reverse then right else left,
+           let a=str_byte(pat,left+k) in let b=str_byte(pat,right+k) in
+           if a!=b then (if (a<b)!=reverse then right+1 else right+k+1)
+           else if k+1==p then right+p else right,
+           if str_byte(pat,left+k)==str_byte(pat,right+k) && k+1<p then k+1 else 0,
+           let a=str_byte(pat,left+k) in let b=str_byte(pat,right+k) in
+           if a==b then p else if (a<b)!=reverse then 1 else right+k+1-left)
+      yield StrFactor { split=left,period=p }
+
+; Check the right half first. A mismatch skips the part just compared.
+; After a period shift the overlapping prefix need not be checked again.
+private type StrScan = { pos:i64, known:i64, found:bool }
+private fn str_search_step(borrow text:Arr u8 n,borrow pat:Arr u8 m,step:StrScan,split:i64,period:i64,overlap:i64) -> StrScan
+  = let pos=step.pos in
+    let end=loop(j=if step.known>split then step.known else split)
+      while j<m && str_byte(pat,j)==str_byte(text,pos+j) next(j+1) yield j in
+    ; At every possible match the split byte must match too. After a
+    ; mismatch at that byte, scan the remaining candidates eight at a time.
+    if end==split then
+      (let from=pos+split+1 in check from>=0 in
+       let at=str_find_byte(text,u8(str_byte(pat,split)),from) in
+       StrScan { pos=if at<0 then n else at-split,known=0,found=false }) else
+    if end<m then StrScan { pos=pos+(end-split+1),known=0,found=false } else
+    let start=loop(j=split) while j>step.known && str_byte(pat,j-1)==str_byte(text,pos+j-1) next(j-1) yield j in
+    if start<=step.known then step with { found=true }
+    else StrScan { pos=pos+period,known=overlap,found=false }
+private fn str_long_find(borrow text:Arr u8 n,borrow pat:Arr u8 m) -> i64
+  = let a=str_factor(pat,false) in let b=str_factor(pat,true) in
+    let f=if a.split>b.split then a else b in let cut=f.split in
+    let periodic=f.period<=m-cut && loop(i=0,ok=true) while ok && i<cut
+      next(i+1,str_byte(pat,i)==str_byte(pat,i+f.period)) yield ok in
+    let period=if periodic then f.period else (if cut>m-cut then cut else m-cut+1) in
+    let overlap=if periodic then m-period else 0 in
+    loop(s=StrScan { pos=0,known=0,found=false }) while !s.found && s.pos<=n-m
+      next(str_search_step(text,pat,s,cut,period,overlap)) yield if s.found then s.pos else -1
+
 fn str_find (text: Arr u8 n, needle: Arr u8 m) -> OptionInt
-  = let found = if m==1 then str_find_byte(text,needle[0]) else
+  = let found = if m>n then -1 else if m==0 then 0 else
+    if m>=16 then (if bytes_match_at(text,0,needle) then 0 else str_long_find(text,needle)) else
+    if m==1 then str_find_byte(text,needle[0],0) else
     if m==4 then let word=byte_read_le(needle,0,4) in
       loop (i:i64{i>=0}=0, position= -1) while position<0 && i<=n-4
         next (i+1,if byte_read_le(text,i,4)==word then i else -1) yield position

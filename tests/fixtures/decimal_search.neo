@@ -1,0 +1,21 @@
+import "std:numbers"
+
+fn roundtrip(bits:i64) -> bool
+  = let shown=float_show(bits_float(bits)) in let back=float_parse(shown) in
+    back.ok && float_bits(back.value)==bits
+
+fn found_at(text:Arr u8 n,pat:Arr u8 m,where:i64) -> bool
+  = let r=str_find(text,pat) in if where<0 then !r.present else r.present && r.value==where
+
+fn main() -> Arr u8 _
+  = check roundtrip(1) && roundtrip(4503599627370495) && roundtrip(4503599627370496) in
+    check roundtrip(9218868437227405311) && roundtrip(-4503599627370497) in
+    check str_equal(float_show(bits_float(5726285609681754885)),"6.743197049016208e74") in
+    check str_equal(float_show(bits_float(1)),"5e-324") in
+    check str_equal(float_show(bits_float(9218868437227405311)),"1.7976931348623157e308") in
+    let a=arr(i in 0..4096) 'a' in let b=arr(i in 0..1024) 'a' in
+    check found_at(a,concat(b,"b"),-1) && found_at(concat(a,"b"),concat(b,"b"),3072) in
+    check found_at("xababababababababab","abababababababab",1) in
+    check found_at("aba0123456789abcdef","0123456789abcdef",3) in
+    check found_at("","",0) && found_at("a","ab",-1) in
+    "decimal and search OK\n"

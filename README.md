@@ -12,12 +12,10 @@ source (.neo)  ->  content-addressed graph  ->  refinement checker  ->  LLVM IR 
 The native compiler emits LLVM IR directly from `compiler/src/llvm.neo`. The application and
 the runtime in `runtime/*.neo` compile together into one LLVM module and then
 a native executable. Allocation, memory operations, formatting, scheduling and
-HTTP handling are Neo source. OS services use direct ARM64 or x86-64 kernel syscalls,
-with no libc function imports. Linux builds a static ELF with no interpreter,
-shared libraries or CRT. Native ARM64 macOS still loads `libSystem`: Apple's
-loader requires it and rejects static executables, even though Neo imports
-none of its functions. The kernel remains a runtime requirement on both.
-Native `neoc` builds itself and compiles runtime sources by default. Clang and a
+HTTP handling are Neo source. Linux uses direct ARM64 or x86-64 kernel
+syscalls and builds a static ELF with no interpreter, shared libraries or CRT.
+On ARM64 macOS, the runtime uses libSystem for parallel dispatch and
+resolving Mach-O stack frames. Native `neoc` builds itself and compiles runtime sources by default. Clang and a
 linker supply machine code generation and linking.
 The macOS restriction comes from Apple's
 [ARM64 executable loader](https://github.com/apple/darwin-xnu/blob/main/bsd/kern/mach_loader.c).
@@ -109,13 +107,14 @@ changes and add no runtime dependencies.
   range bounds, branch conditions and `check` nodes using Fourier-Motzkin
   elimination over integer constraints. An unproven obligation is a compile
   error with a counterexample, never a silent runtime check.
-- **Parallel by default.** Every `sum(i in a..b)` and `arr(i in a..b)` at the
-  top of a function is outlined into a region function and dispatched over a
-  set of kernel workers in up to `ncpu * 8` chunks. On Linux, compiler-certified
-  allocation-free scalar/vector and record bodies share the address space with
-  separate stacks;
-  allocating bodies use fork workers with borrowed inputs and controlled shared
-  output buffers. Raw `process_fork` does not isolate preexisting ordinary heap
+- **Parallel by default.** For programs with a pure main, the compiler
+  divides eligible top-level sums and array comprehensions into up to
+  `NEO_THREADS * 8` chunks. Compiler-certified allocation-free regions
+  use a persistent Linux worker pool or synchronous Apple Dispatch on
+  ARM64 macOS. `NEO_THREADS=1` runs them on the caller. Linux can use
+  fork workers with borrowed inputs and controlled shared output buffers
+  for other eligible regions. macOS runs those regions serially.
+  Raw `process_fork` does not isolate preexisting ordinary heap
   mappings; see the language contract. Workers are joined after each
   region. Ranges below 1,024 elements run
   sequentially to avoid process startup overhead. Nested comprehensions and functions called
@@ -445,11 +444,8 @@ connected client's address, and `web_client_ip(request)` and
 `web_client_proto(request)` also read `X-Forwarded-For` and
 `X-Forwarded-Proto`, but only through proxies listed in `NEO_TRUSTED_PROXIES`
 (addresses or CIDR ranges, separated by commas or spaces). The previous
-`NEO_SERVE=threads` mode has been removed. Compute comprehensions dispatch
-with shared-address clone/wait workers for allocation-free numeric regions on
-Linux and isolated fork/wait workers elsewhere, outside request handlers. Worker
-startup is more expensive than a persistent thread pool; numerical outputs
-are regression-tested separately. Process groups should be terminated as a
+`NEO_SERVE=threads` mode has been removed. Compute regions run outside
+request handlers. Process groups should be terminated as a
 unit; HTTP children also exit after detecting that their parent has died.
 The historical `RESULTS-http.md` files describe the earlier C runtime;
 `RESULTS-http-native-2026-10-23.md` describes the intermediate single-worker
@@ -460,7 +456,7 @@ Neo runtime. The `RESULTS-http-kernel-*` reports describe this runtime.
 `export` exposes a Neo function with an unmangled symbol name. Platform
 constants and syscall wrappers live in `runtime/platform_macos.neo` and
 `runtime/platform_linux.neo`. `extern` remains an opt-in interoperability
-feature; the shipped runtime has no extern declarations. A libc-free Linux
+feature. The Darwin runtime declares `dispatch_apply_f` and `dladdr`. A libc-free Linux
 link rejects unresolved extern symbols. For example, kernel process identity
 is available without a foreign library:
 
@@ -528,7 +524,7 @@ tests/           integration manifests, drivers, fixtures and frozen vectors
 runtime/core.neo  allocator/free lists, memory operations, formatting, fork scheduling
 runtime/http.neo multicore connection assignment, HTTP framing and response batches
 runtime/http_linux.neo persistent Linux epoll registrations and ready-event dispatch
-runtime/platform_*.neo ARM64 kernel syscall numbers/wrappers; no library declarations
+runtime/platform_*.neo kernel wrappers and platform-specific worker and trace support
 examples/         mandel.neo, stencil.neo, http.neo, sieve.neo, nbody.neo, unproven.neo
 bench/            Rust, Go, Bun and React (Bun and Node) equivalents; run.neo (compute, compile, http, maps, servers)
 experiments/      agent-loop: four agents writing Neo from the README alone
@@ -554,8 +550,11 @@ boundary. Vectorisation covers scalar sums and affine scalar array bodies;
 loops with array state still dispatch each pass separately.
 
 The freestanding runtime targets ARM64 macOS/Linux and x86-64 Linux. CLI float output uses a
-17-significant-digit scientific formatter, not a complete correctly rounded
-decimal conversion implementation. The standard library includes generic records/alternatives, scoped resources,
+17-significant-digit scientific formatter. It shares binary64 conversion
+with `float_show`, which selects the shortest round-tripping decimal.
+To regenerate the cached powers used for conversion, run
+`go run scripts/decimal-table.go > stdlib/decimal_table.neo`.
+Normal builds use the checked-in table. The standard library includes generic records/alternatives, scoped resources,
 JSON, files, collections, DNS, bounded IPv4 TCP/UDP, a kernel poll reactor,
 streaming HTTP/1.1 and experimental pure-Neo TLS with RSA/P-256 authentication.
 Optional application protocols live in a separate package workspace.

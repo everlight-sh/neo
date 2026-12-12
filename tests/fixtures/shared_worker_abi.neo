@@ -1,5 +1,5 @@
-; A direct ABI probe ensures the native Linux path really starts pool workers,
-; rather than silently taking its correct-but-slower sequential fallback.
+; Check the shared dispatch ABI and all eight outputs. Linux reports the
+; started pool size, Darwin the extra callbacks requested from Dispatch.
 effect fn write_chunk(context: ptr, chunk: i64) -> unit
   = store_i64(context, chunk * 8, chunk * chunk + 17)
 

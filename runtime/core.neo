@@ -1,4 +1,5 @@
-; Freestanding Neo runtime. No extern declarations and no libc calls.
+import "std:decimal"
+; Common runtime. Platform-specific services live in platform_*.neo.
 ; Globals and syscalls are compiler primitives; policy and allocation are Neo.
 ; State: envp@0, errno@8, cpu cache@16, slab bump@24, remaining@32,
 ; parked large block shared@136/private@144; private slab@152/160, heap mode@184,
@@ -62,8 +63,9 @@ effect fn rt_trace_line (image : ptr, at : i64) -> bool
     let lead = rt_write_all(2, data("  at "), 5) in let shown = rt_puts(2, ptr_add(name, skip)) in
     let newline = rt_write_all(2, data("\n"), 1) in true
 effect fn rt_trace (frame : i64) -> unit
-  = if frame == 0 then noop() else
-    let fd = rt_open(data("/proc/self/exe\0"), 0) in if fd < 0 then noop() else
+  = if frame == 0 then noop() else rt_platform_trace(frame)
+effect fn rt_elf_trace(frame:i64) -> unit
+  = let fd = rt_open(data("/proc/self/exe\0"), 0) in if fd < 0 then noop() else
     let head = stack_alloc(64) in let got = rt_read(fd, head, 64) in
     if got != 64 || rt_trace_u32(head, 0) != 1179403647 || load_u8(head, 4) != u8(2) || rt_trace_u16(head, 16) != 2 then noop() else
     let sections = load_i64(head, 40) in let each = rt_trace_u16(head, 58) in let number = rt_trace_u16(head, 60) in
@@ -496,23 +498,14 @@ export effect fn ax_print_i64 (v : i64) -> unit
     let start = rt_format_integer(buffer, 63, v) in
     let newline = store_u8(buffer, 63, '\n') in rt_write_all(1, ptr_add(buffer, start), 64 - start)
 
-type RuntimeFloat = { value : f64, exponent : i64 }
-fn rt_normalize_float (value : f64) -> RuntimeFloat
-  = let high = loop (v = value, e = 0) while v >= 10.0 next (v / 10.0, e + 1)
-      yield RuntimeFloat { value = v, exponent = e } in
-    loop (v = high.value, e = high.exponent) while v < 1.0 next (v * 10.0, e - 1)
-      yield RuntimeFloat { value = v, exponent = e }
-
 export effect fn ax_print_f64 (v : f64) -> unit
   = if v != v then rt_write_all(1, data("nan\n"), 4)
     else let negative = float_bits(v) < 0 in
       let a = if negative then 0.0 - v else v in
       if a == 0.0 then if negative then rt_write_all(1, data("-0\n"), 3) else rt_write_all(1, data("0\n"), 2)
       else if a / 2.0 == a then if negative then rt_write_all(1, data("-inf\n"), 5) else rt_write_all(1, data("inf\n"), 4)
-      else let normalized = rt_normalize_float(a) in
-        let rounded = i64(normalized.value * 10000000000000000.0 + 0.5) in
-        let digits = if rounded >= 100000000000000000 then rounded / 10 else rounded in
-        let exponent = normalized.exponent + (if rounded >= 100000000000000000 then 1 else 0) in
+      else let number = decimal_binary64(bit_and(float_bits(v),9223372036854775807),false) in
+        let digits = number.digits in let exponent = number.power + 16 in
         let buffer = stack_alloc(128) in
         let sign = if negative then let written = store_u8(buffer, 0, '-') in 1 else 0 in
         let point = store_u8(buffer, sign + 1, '.') in
@@ -549,8 +542,8 @@ effect fn rt_listener (port : i64) -> i64
       let closed = rt_close(fd) in let failed = ax_trap(data("bind/listen failed\0")) in -1
     else fd
 
-; Allocation-free numeric regions run on a persistent pool of worker threads,
-; started on first use with separate stacks (see neoc/kernel_workers.py). The
+; On Linux, allocation-free numeric regions run on a persistent pool of
+; worker threads started on first use with separate stacks. The
 ; parent alone owns allocator state; workers only run certified regions. The
 ; parent publishes a job, claims chunks from the same counter as the workers,
 ; and returns once every worker has released the job, so the context and the
@@ -570,9 +563,9 @@ effect fn ax_pool_start(pool: ptr, wanted: i64) -> i64
       yield running in
     let saved = store_i64(runtime_state(), 1584, if started == 0 then -1 else started) in started
 export effect fn ax_par_for_shared(chunks: i64, work: ptr, context: ptr) -> unit
-  = if chunks <= 0 then noop() else
-    let pool = ptr_add(runtime_state(), 1536) in
-    let configured = rt_threads() in
+  = if chunks <= 0 then noop() else rt_dispatch(chunks,work,context,rt_threads())
+effect fn ax_linux_pool(chunks:i64,work:ptr,context:ptr,configured:i64) -> unit
+  = let pool = ptr_add(runtime_state(), 1536) in
     let known = load_i64(runtime_state(), 1584) in
     let workers = if configured == 1 || chunks == 1 then 0 else if known == 0 then ax_pool_start(pool, configured - 1) else if known < 0 then 0 else known in
     if workers == 0 then

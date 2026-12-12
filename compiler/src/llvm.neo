@@ -2549,7 +2549,7 @@ fn cg_range_at(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, 
 ; not on scheduling: chunk totals are added in chunk order.
 fn cg_par_symbol(id:i64) -> Arr u8 _ = concat("@neo_par_",int_text(id))
 fn cg_par_wanted(borrow m:Mods, borrow s:CgState, n:Node) -> bool
-  = len(s.par)>0 && str_find(s.target,"-linux").present && rg_candidate(m,n)
+  = len(s.par)>0 && rg_candidate(m,n)
 fn cg_par_captures(borrow m:Mods, borrow env:Arr CgBinding _, borrow names:Arr i64 _) -> Arr CgBinding _
   = loop (i=0, out=arr(j in 0..0) cg_bind(-1,cg_unit())) while i<len(env)
       next (i+1,let b=cg_binding(env,i) in
@@ -2676,6 +2676,10 @@ fn cg_par_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
       cg_par_region(m,fns,captured,s with { flat=true, function=s.function+4*(len(m.ast.nodes)/11) },n,context,symbol,totals) in
     let region=if flat.ok then flat else laned in let whole=whole && flat.ok in
     let shared=cg_par_safe(m,fns,s,region.code,tx_ints()) && (!whole || cg_par_safe(m,fns,s,laned.code,tx_ints())) in
+    ; Darwin may already have active dispatch workers. Keep regions that
+    ; would require a fork serial, including their transitive calls.
+    if !shared && str_find(s.target,"-apple-").present then
+      cg_range_at(m,fns,env,s with { par=tx_ints() },id,n,lo,hi) with { par=par } else
     let dispatcher=if shared then "ax_par_for_shared" else "ax_par_for" in
     let cost=if shared then walk.cost else -1 in
     let element=region.element in
@@ -4105,8 +4109,8 @@ fn cg_program_part(borrow m:Mods, borrow target:Arr u8 _, allocation_stats:bool,
     let p=if partition==1 && m.stable_symbols && len(m.fused)>0 then cg_import_bodies(m,fns,target,views,source_runtime,p) else p in
     let module=md_entry_module(m) in let id=md_find_decl(m,fns,bk_get(m.local,module,"main")) in
     ; Par clones (regions.neo) for a whole program or its part, built with
-    ; the runtime's source, for Linux: the shared dispatcher needs its threads.
-    let par=if partition==2 || !source_runtime || !str_find(target,"-linux").present then tx_ints() else rg_par_set(m,fns,id) in
+    ; the runtime's source. Darwin dispatches only thread-safe regions.
+    let par=if partition==2 || !source_runtime || len(target)==0 then tx_ints() else rg_par_set(m,fns,id) in
     let p=loop (k=0, out=p) while out.report.result.value.ty>0 && k<len(par)
       next (k+1,if tx_at(par,k)!=1 then out else
         let clone=cg_function_mode(m,fns,k,false,target,views,source_runtime,false,par,0) in

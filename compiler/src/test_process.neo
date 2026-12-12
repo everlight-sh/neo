@@ -64,7 +64,8 @@ type NtPump = { result:NtProcess, sent:i64, closed:bool }
 effect fn nt_pump(process:Process, borrow input:Arr u8 _, move state:NtPump, deadline:i64, limit:i64) -> NtPump
   = let written=if state.closed || state.sent==len(input) then int_ok(0) else process_try_write(process,input,state.sent) in
     let sent=state.sent+(if written.ok then written.value else 0) in
-    let failed=!written.ok && written.error.code!=4 && written.error.code!=rt_again() in
+    ; process_try_write normalizes a full pipe to 11, even on Darwin.
+    let failed=!written.ok && written.error.code!=4 && written.error.code!=11 in
     let closing=!state.closed && (failed || sent==len(input)) in
     let closed=if closing then process_close_input(process) else int_ok(0) in
     let result=nt_process_step(process,state.result,deadline,limit) in

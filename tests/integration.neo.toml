@@ -174,3 +174,32 @@ name = "driver-selftest"
 file = "drivers/driver_selftest.neo"
 stdout = "driver OK\n"
 timeout = 120
+
+[[test]]
+name = "decimal-roundtrip-and-long-search"
+file = "fixtures/decimal_search.neo"
+stdout = "decimal and search OK\n"
+
+[[test]]
+name = "main-largest-finite-double"
+file = "fixtures/print_bits.neo"
+args = ["9218868437227405311"]
+stdout = "1.7976931348623157e308\n"
+
+[[test]]
+name = "main-smallest-subnormal"
+file = "fixtures/print_bits.neo"
+args = ["1"]
+stdout = "4.9406564584124654e-324\n"
+
+[[test]]
+name = "main-negative-zero"
+file = "fixtures/print_bits.neo"
+args = ["-9223372036854775808"]
+stdout = "-0\n"
+
+[[test]]
+name = "process-retry-full-stdin"
+file = "fixtures/slow_stdin.neo"
+stdin-file = "vectors/deflate_language/deflate.in"
+stdout = "18332067\n"

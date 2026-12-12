@@ -1,5 +1,4 @@
-; Darwin ARM64 kernel ABI. The OS loader still requires libSystem, but this
-; runtime imports no library functions. Raw syscall ABI is platform-specific.
+; Darwin ARM64 kernel ABI. Use libSystem for dispatch and Mach-O symbols.
 effect fn rt_read (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(3, fd, ptr_to_i64(p), n, 0, 0, 0))
 effect fn rt_write (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(4, fd, ptr_to_i64(p), n, 0, 0, 0))
 effect fn rt_writev (fd : i64, iov : ptr, count : i64) -> i64 = rt_result(syscall6(121, fd, ptr_to_i64(iov), count, 0, 0, 0))
@@ -98,7 +97,7 @@ effect fn rt_socket_error (fd: i64) -> i64
     let result = rt_result(syscall6(118, fd, rt_socket_level(), 4103, ptr_to_i64(buffer), ptr_to_i64(ptr_add(buffer, 8)), 0)) in
     if result < 0 then -1 else i64(load_i32(buffer, 0))
 
-; macOS keeps the isolated fork path; no shared-address clone ABI is used.
+; Darwin uses dispatch_apply_f instead of the Linux clone and futex pool.
 effect fn rt_thread_spawn(pool: ptr, top: ptr) -> i64 = -1
 effect fn rt_futex_wait(word: ptr, expected: i64) -> i64 = -1
 effect fn rt_futex_wake(word: ptr, count: i64) -> i64 = -1
@@ -384,3 +383,33 @@ effect fn rt_fiber_watch_kernel(backend:i64,fd:i64,events:i64,token:i64,add:bool
 effect fn rt_open_directory(path:ptr) -> i64 = rt_open(path,1048576)
 effect fn rt_read_directory(fd:i64,buffer:ptr,size:i64) -> i64 = let position=stack_alloc(8) in rt_result(syscall6(344,fd,ptr_to_i64(buffer),size,ptr_to_i64(position),0,0))
 fn rt_directory_name_offset() -> i64 = 21
+
+; libdispatch joins every callback before dispatch_apply_f returns. Only
+; allocation-free regions approved by cg_par_safe use these worker threads.
+extern fn dispatch_apply_f(iterations:i64,queue:ptr,context:ptr,work:ptr) -> unit
+effect fn rt_dispatch_worker(job:ptr,index:i64) -> unit
+  = let chunks=load_i64(job,8) in let work=load_ptr(job,16) in let context=load_ptr(job,24) in
+    let done=loop(i=ax_claim_chunk(job)) while i<chunks
+      next(let ran=invoke_region(work,context,i) in ax_claim_chunk(job)) yield i in noop()
+effect fn rt_dispatch(chunks:i64,work:ptr,context:ptr,threads:i64) -> unit
+  = let workers=if chunks<threads then chunks else threads in
+    if workers<=1 then
+      let done=loop(i=0) while i<chunks next(let ran=invoke_region(work,context,i) in i+1) yield i in noop()
+    else
+      let job=stack_alloc(32) in let counter=store_i64(job,0,0) in
+      let size=store_i64(job,8,chunks) in let task=store_ptr(job,16,work) in let arg=store_ptr(job,24,context) in
+      ; Dispatch controls scheduling. Record the extra callback budget,
+      ; which can exceed the number of threads the OS actually starts.
+      let budget=store_i64(runtime_state(),1584,workers-1) in
+      dispatch_apply_f(workers,null(),job,addr(rt_dispatch_worker))
+
+; Resolve relocated Mach-O return addresses with the system loader.
+extern fn dladdr(address:ptr,info:ptr) -> i32
+effect fn rt_platform_trace(frame:i64) -> unit
+  = let info=stack_alloc(32) in
+    let walked=loop(at=frame,depth=0) while at!=0 && depth<64
+      next(let from=load_i64(ptr_from_i64(at),8) in let up=load_i64(ptr_from_i64(at),0) in
+        let hit=dladdr(ptr_from_i64(from-1),info) in
+        let name=if i64(hit)==0 then null() else load_ptr(info,16) in
+        let more=if name==null() || rt_trace_same(name,data("main\0"),4) then false else rt_trace_line(name,0) in
+        if !more || up<=at || up-at>16777216 then 0 else up,depth+1) yield depth in noop()

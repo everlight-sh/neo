@@ -1,0 +1,7 @@
+; Let the nonblocking pipe fill before reading the frozen vector.
+import "std:io"
+effect(fs,time) fn main() -> i64
+  = let waited=sleep_ms(100) in check waited.ok in
+    let input=file_read(0,1048576) in check input.ok in
+    let bytes=input.value in check len(bytes)==288361 in
+    sum(i in 0..len(bytes)) i64(bytes[i])

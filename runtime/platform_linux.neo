@@ -227,3 +227,7 @@ effect fn rt_fiber_watch_kernel(backend:i64,fd:i64,events:i64,token:i64,add:bool
 effect fn rt_open_directory(path:ptr) -> i64 = rt_open(path,16384)
 effect fn rt_read_directory(fd:i64,buffer:ptr,size:i64) -> i64 = rt_result(syscall6(61,fd,ptr_to_i64(buffer),size,0,0,0))
 fn rt_directory_name_offset() -> i64 = 19
+
+; Linux uses the native worker pool and ELF stack walker in core.neo.
+effect fn rt_dispatch(chunks:i64,work:ptr,context:ptr,threads:i64) -> unit = ax_linux_pool(chunks,work,context,threads)
+effect fn rt_platform_trace(frame:i64) -> unit = rt_elf_trace(frame)

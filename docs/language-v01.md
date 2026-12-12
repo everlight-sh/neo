@@ -15,9 +15,10 @@ shared-library dependencies. Runtime memory allocation, memory copying, process
 scheduling, HTTP, DNS and cryptography are Neo source. Some compiler primitives
 emit target instructions, including syscalls, atomic operations and vector work.
 
-ARM64 macOS requires a libSystem load command even though no library functions
-are imported. It therefore does not satisfy the Linux zero-loader-dependency
-claim. Neo requires an operating-system kernel; CPU and kernel ABI portability
+ARM64 macOS loads libSystem. Eligible allocation-free numeric regions
+use `dispatch_apply_f` with at most `NEO_THREADS` concurrent callbacks.
+A value of one runs the work inline. Other regions stay serial on Darwin.
+Stack traces use `dladdr` to resolve Mach-O symbols. Neo requires an operating-system kernel; CPU and kernel ABI portability
 must be implemented and tested per target. Build self-hosting is separate work.
 
 Configuration and application input remain data: DNS may read `resolv.conf`, and
@@ -234,6 +235,11 @@ Decimal integer formatting is linear in digit count. Integer parsing uses
 explicit wrapping arithmetic only after its existing digit/overflow guards.
 `bytes_le16/32/64` provide checked little-endian loads from byte arrays without
 raw pointers or imported memory routines.
+
+A finite nonzero `f64` returned by main is printed with 17 significant
+digits in scientific notation, rounded to nearest with ties to even.
+Zero retains its sign. The spelling of nonfinite results is `nan`, `inf`
+or `-inf`.
 
 Safe i64 arithmetic traps on overflow. Division truncates toward zero; remainder
 has the dividend's sign. Explicit wrapping operations preserve modulo-2^64 bits.
@@ -1199,10 +1205,10 @@ the same memory as the Rust enum and the Zig tagged union.
 A program built with `neo build --trace` (or `NEO_TRACE=1`) prints, after the
 message of a trap or a failed precondition, the functions that were running,
 innermost first. The trap message names the function and line as before.
-Tracing keeps function names in the executable and a frame pointer in every
-function; in the measurements here it cost no time. It reads the executable's
-own symbol table, so it works on Linux executables that are not stripped; a
-function that was inlined into its caller does not appear. Without `--trace`
+Tracing keeps function names and frame pointers. Use an unstripped
+executable. Linux reads the ELF symbol table and macOS resolves the
+relocated return addresses through the system loader. Functions inlined
+into their callers do not appear. Without `--trace`
 nothing changes.
 
 ```text
