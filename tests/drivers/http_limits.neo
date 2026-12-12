@@ -62,7 +62,7 @@ fn hl_continue() -> Arr u8 _ = "HTTP/1.1 100 Continue\r\n\r\n"
 effect fn hl_continues(port:i64) -> Arr u8 _
   = let deadline=deadline_after(10000) in let d=deadline.value in
     let first=(using s=tcp_connect_ipv4("127.0.0.1",port,d) in
-      let a=socket_write(s,"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",d) in
+      let a=socket_write(s,"POST /echo HTTP/1.1\r\nHost: x\r\nUser-Agent: proxy HTTP/1.0\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",d) in
       let interim=nw_read_until(s,"\r\n\r\n",d) in
       let b=socket_write(s,"he",d) in let paused=sleep_ms(50) in let c=socket_write(s,"llo",d) in
       let reply=nw_read_response(s,"",d,false) in
