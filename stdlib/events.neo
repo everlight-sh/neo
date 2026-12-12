@@ -13,12 +13,13 @@ fn event_name_valid(name:Arr u8 n)->bool
   = n>=1 && n<=48 && loop(i=0,ok=true) while ok && i<n next(i+1,let c=str_byte(name,i) in c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==95 || c==46 || c==58) yield ok
 effect(process) fn events_configure(channels:i64,capacity:i64,payload:i64)->IntResult
   = let code=rt_events_init(channels,capacity,payload) in if code<0 then int_error(0-code,"Invalid or already configured event bus",0) else int_ok(0)
+private effect(process) fn event_stride(root:ptr)->i64 = (load_i64(root,24)+7)/8*8
 private effect(process) fn event_address(channel:EventChannel)->ptr
   = let root=rt_events_root() in if root==null() || channel.token<1 || channel.token>load_i64(root,8) then null() else
-    let p=ptr_add(root,64+(channel.token-1)*(128+load_i64(root,16)*(80+load_i64(root,24)))) in
-    if atomic_load_i64(p,0)==0 then null() else p
+    let p=ptr_add(root,64+(channel.token-1)*(128+load_i64(root,16)*(80+event_stride(root)))) in
+    if atomic_load_i64(p,0)<=0 then null() else p
 private effect(process) fn event_find(root:ptr,name:Arr u8 n)->i64
-  = let stride=128+load_i64(root,16)*(80+load_i64(root,24)) in
+  = let stride=128+load_i64(root,16)*(80+event_stride(root)) in
     loop(i=0,found= -1) while found<0 && i<load_i64(root,8) next(i+1,
       let p=ptr_add(root,64+i*stride) in if atomic_load_i64(p,0)==n && byte_equal(view(ptr_add(p,64),n),name) then i else found) yield found
 effect(process) fn event_channel(name:Arr u8 n)->EventChannel
@@ -26,7 +27,7 @@ effect(process) fn event_channel(name:Arr u8 n)->EventChannel
     if root==null() || !event_name_valid(name) then EventChannel {token= -22} else
     let existing=event_find(root,name) in if existing>=0 then EventChannel {token=existing+1} else
     if atomic_compare_exchange_i64(root,40,0,1)!=0 then EventChannel {token= -11} else
-    let stride=128+load_i64(root,16)*(80+load_i64(root,24)) in
+    let stride=128+load_i64(root,16)*(80+event_stride(root)) in
     let found=loop(i=0,slot= -1,empty= -1) while slot<0 && i<load_i64(root,8) next(i+1,
       let p=ptr_add(root,64+i*stride) in if atomic_load_i64(p,0)==n && byte_equal(view(ptr_add(p,64),n),name) then i else slot,
       let p=ptr_add(root,64+i*stride) in if empty<0 && atomic_load_i64(p,0)==0 then i else empty) yield if slot>=0 then slot else empty in
@@ -62,7 +63,7 @@ effect(process) fn event_publish_once(channel:EventChannel,event:Arr u8 n,json:A
     let latest=load_i64(p,16) in
     let published=if key>0 && key<=load_i64(p,24) then int_ok(latest) else
       if latest>=9007199254740991 then int_error(75,"Event sequence exhausted",0) else
-      let capacity=load_i64(root,16) in check capacity>0 in let slot=ptr_add(p,128+(latest%capacity)*(80+load_i64(root,24))) in
+      let capacity=load_i64(root,16) in check capacity>0 in let slot=ptr_add(p,128+(latest%capacity)*(80+event_stride(root))) in
       let a=store_i64(slot,0,latest+1) in let b=store_i64(slot,8,stamp) in let c=store_i64(slot,16,n) in let d=store_i64(slot,24,m) in
       let e=memcpy(ptr_add(slot,32),data(event),n) in let f=memcpy(ptr_add(slot,80),data(json),m) in
       let key_saved=if key>0 then atomic_store_i64(p,24,key) else noop() in let advanced=atomic_store_i64(p,16,latest+1) in int_ok(latest+1) in
@@ -81,10 +82,99 @@ effect(process) fn event_read(channel:EventChannel,after:i64,limit:i64)->EventBa
     let reset=after<oldest-1 || after>latest in let start=if reset then (if latest==0 then 1 else latest) else after+1 in
     let count=if latest<start then 0 else if latest-start+1>limit then limit else latest-start+1 in check count>=0 in
     let list=loop(i=0,out=vec_empty::<EventMessage>()) while i<count next(i+1,
-      let sequence=start+i in let slot=ptr_add(p,128+((sequence-1)%capacity)*(80+load_i64(root,24))) in
+      let sequence=start+i in let slot=ptr_add(p,128+((sequence-1)%capacity)*(80+event_stride(root))) in
       let n=load_i64(slot,16) in let m=load_i64(slot,24) in check n>=0 && n<=48 && m>=0 && m<=8192 in
       vec_push(out,EventMessage {sequence=sequence,stamp=load_i64(slot,8),event=view(ptr_add(slot,32),n),json=view(ptr_add(slot,80),m)})) yield out in
     let messages=arr(i in 0..count) match vec_get(list,i) {None=>EventMessage {sequence=0,stamp=0,event="",json=""},Some(message)=>message} in
     let unlocked=event_unlock(p,false) in EventBatch {ok=true,epoch=load_i64(root,32),latest=latest,oldest=oldest,reset=reset,events=messages,error=no_error()}
 effect(process) fn event_latest(channel:EventChannel)->EventBatch = event_read(channel,9007199254740991,1)
 effect(process) fn event_read_count()->i64 = load_i64(runtime_state(),1920)
+
+; Configure once before forking producers. The server inherits exactly this
+; number of notification socket pairs. No worker polls the producer.
+effect(process) fn events_prepare_workers(workers:i64)->IntResult
+  = let result=rt_events_prepare(workers) in if result<0 then int_error(0-result,"Cannot prepare worker notifications",0) else
+    let selected=store_i64(runtime_state(),1712,workers) in int_ok(workers)
+
+; A queue reserves a channel slot for an ordered byte stream. Its name
+; length is -1, which cannot alias a broadcast channel. Offset 16 holds a
+; revision, 24/40 are head/tail, 48 is closed/cancelled, 56 is the lease.
+; The process family owns the mapping. Only a live lease may touch its data.
+sealed type EventQueue = {id:i64}
+fn event_queue_id(q:EventQueue)->i64 = q.id
+fn event_queue_from_id(id:i64)->EventQueue = EventQueue {id=id}
+private effect(process) fn event_queue_at(root:ptr,slot:i64)->ptr
+  = ptr_add(root,64+slot*(128+load_i64(root,16)*(80+event_stride(root))))
+private effect(process) fn event_queue_address(q:EventQueue)->ptr
+  = let root=rt_events_root() in
+    if root==null() || q.id<=0 || q.id%64>=load_i64(root,8) then null() else
+    let p=event_queue_at(root,q.id%64) in
+    if atomic_load_i64(p,0)!= -1 || atomic_load_i64(p,56)!=q.id then null() else p
+effect(process) fn event_queue_live(q:EventQueue)->bool = event_queue_address(q)!=null()
+effect(process) fn event_queue_open()->IntResult
+  = let root=rt_events_root() in if root==null() then int_error(22,"Events not configured",0) else
+    if atomic_compare_exchange_i64(root,40,0,1)!=0 then int_error(11,"Registry busy",0) else
+    let generation=load_i64(root,56)+1 in
+    let slot=loop(i=0,free= -1) while free<0 && i<load_i64(root,8)
+      next(i+1,let p=event_queue_at(root,i) in
+        if atomic_load_i64(p,0)<=0 && atomic_load_i64(p,56)==0 then i else -1) yield free in
+    let result=if slot<0 then int_error(28,"No queue slots",0) else
+      if generation>144115188075855871 then int_error(75,"Queue identifiers exhausted",0) else
+      let p=event_queue_at(root,slot) in
+      if atomic_compare_exchange_i64(p,8,0,1)!=0 then int_error(11,"Queue busy",0) else
+      let id=generation*64+slot in let next_id=store_i64(root,56,generation) in
+      let reserved=atomic_store_i64(p,0,-1) in let head=store_i64(p,24,0) in let tail=store_i64(p,40,0) in
+      let flags=store_i64(p,48,0) in let owner=atomic_store_i64(p,64,id) in let lease=atomic_store_i64(p,56,id) in
+      let released=event_unlock(p,false) in int_ok(id) in
+    let unlocked=atomic_store_i64(root,40,0) in result
+; Explicit release for unbound queues. A bound response retires its own
+; lease on finish, disconnect or deadline, even when output is blocked.
+effect(process) fn event_queue_release(q:EventQueue)->bool
+  = let p=event_queue_address(q) in p!=null() && atomic_compare_exchange_i64(p,56,q.id,0)==q.id
+effect(process) fn event_queue_bind(q:EventQueue)->bool
+  = let p=event_queue_address(q) in let job=rt_async_current_job() in
+    if p==null() || job==null() || load_ptr(job,160)!=null() then false else
+    if atomic_compare_exchange_i64(p,64,q.id,0)!=q.id then false else
+    let address=store_ptr(job,160,ptr_add(p,56)) in let id=store_i64(job,168,q.id) in
+    ; Check for a message that arrived before admission on the first tick.
+    rt_async_watch(ptr_add(p,16),-1,true)
+
+private effect(process) fn event_queue_change(q:EventQueue,bytes:Arr u8 n,action:i64)->IntResult
+  = let p=event_queue_address(q) in let root=rt_events_root() in
+    if p==null() then int_error(9,"Expired queue",0) else
+    if n>load_i64(root,24) then int_error(90,"Message too large",0) else
+    if atomic_compare_exchange_i64(p,8,0,1)!=0 then int_error(11,"Queue busy",0) else
+    let head=load_i64(p,24) in let capacity=load_i64(root,16) in check capacity>0 in
+    let result=if atomic_load_i64(p,56)!=q.id then int_error(9,"Expired queue",0) else
+      if load_i64(p,48)==2 then int_error(125,"Cancelled",0) else
+      if action==2 then let stopped=store_i64(p,48,2) in int_ok(0) else
+      if load_i64(p,48)!=0 then int_error(32,"Closed",0) else
+      if action==1 then let closed=store_i64(p,48,1) in int_ok(0) else
+      if head-load_i64(p,40)>=capacity then int_error(11,"Queue full",0) else
+      if head==9223372036854775807 then int_error(75,"Queue exhausted",0) else
+      let slot=ptr_add(p,128+(head%capacity)*(80+event_stride(root))) in
+      let size=store_i64(slot,0,n) in let copied=memcpy(ptr_add(slot,8),data(bytes),n) in
+      let advanced=store_i64(p,24,head+1) in int_ok(n) in
+    let changed=if result.ok then atomic_store_i64(p,16,wrapping_add(atomic_load_i64(p,16),1)) else noop() in
+    let unlocked=event_unlock(p,result.ok) in result
+effect(process) fn event_queue_try_send(q:EventQueue,bytes:Arr u8 n)->IntResult = event_queue_change(q,bytes,0)
+effect(process) fn event_queue_close(q:EventQueue)->IntResult = event_queue_change(q,"",1)
+effect(process) fn event_queue_cancel(q:EventQueue)->IntResult = event_queue_change(q,"",2)
+
+; An async consumer arms before unlocking. A remaining message or a pending
+; close schedules a prompt callback once previous output drains. No sleep.
+effect(process) fn event_queue_try_receive(q:EventQueue)->BytesResult
+  = let p=event_queue_address(q) in let root=rt_events_root() in
+    if p==null() then bytes_error(9,"Expired queue",0) else
+    if !event_read_lock(p) then let watch=rt_async_watch(ptr_add(p,16),-1,false) in bytes_error(11,"Queue busy",0) else
+    let tail=load_i64(p,40) in let head=load_i64(p,24) in let flags=load_i64(p,48) in
+    let result=if atomic_load_i64(p,56)!=q.id then bytes_error(9,"Expired queue",0) else
+      if flags==2 then bytes_error(125,"Cancelled",0) else
+      if head==tail then (if flags==1 then bytes_error(32,"Closed",0) else bytes_error(11,"Queue empty",0)) else
+      let capacity=load_i64(root,16) in check capacity>0 in
+      let slot=ptr_add(p,128+(tail%capacity)*(80+event_stride(root))) in
+      let size=load_i64(slot,0) in check size>=0 && size<=8192 in
+      let message=bytes_ok(view(ptr_add(slot,8),size)) in let consumed=store_i64(p,40,tail+1) in message in
+    let more=result.ok && (head>tail+1 || flags!=0) in
+    let watch=rt_async_watch(ptr_add(p,16),if more then -1 else atomic_load_i64(p,16),true) in
+    let unlocked=event_unlock(p,false) in result

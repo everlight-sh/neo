@@ -981,3 +981,8 @@ effect(net) fn tls_peer_certificate(session:TlsSession) -> Arr u8 _
 effect(net) fn tls_server_name(session:TlsSession) -> Arr u8 _
   = let address=rt_handle_fd(session.token,8) in if address<0 || session.failure.code!=0 then "" else
     let ctx=ptr_from_i64(address) in if load_i64(ctx,296)!=1 then "" else tls_bytes(ctx,115600,bit_and(load_i64(ctx,115336),255))
+
+; Offer the same ALPN protocols as tls_connect_h2 while carrying the
+; caller's cancellation through the handshake and subsequent I/O.
+effect(net,time,process) fn tls_connect_h2_cancel(socket:Socket,hostname:Arr u8 n,roots:Arr Certificate m,deadline:i64,ticket:TlsTicket,cancellation:Cancellation) -> TlsSession
+  = tls_connect_key(socket,hostname,roots,deadline,cancellation_identity(cancellation),ticket,true)

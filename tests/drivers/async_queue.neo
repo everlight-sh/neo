@@ -1,0 +1,38 @@
+import "std:io"
+import "std:process"
+import "std:socket"
+import "std:time"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/text.neo"
+
+effect fn queue_cancel(port:i64,borrow id:Arr u8 _)->bool
+  = let result=nw_exchange(port,concat("POST /cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ",int_text(len(id)),"\r\n\r\n",id),2000) in
+    result.ok && str_starts(result.value,"HTTP/1.1 202 ")
+effect fn queue_check(port:i64)->bool
+  = let d=deadline_after(5000).value in
+    using a=tcp_connect_ipv4("127.0.0.1",port,d) in
+    let get="GET /idle HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+    let x=socket_write(a,get,d) in let first=nw_read_until(a,"ready\n",d) in
+    using b=tcp_connect_ipv4("127.0.0.1",port,d) in
+    let y=socket_write(b,get,d) in let second=nw_read_until(b,"ready\n",d) in
+    let available=nw_get_is(port,"/health",200,"healthy") && nw_get_is(port,"/idle",503,"full") in
+    let id=nw_header(nw_lower(first),"x-queue") in let stopped=queue_cancel(port,id) in
+    let end=nw_drain(a,d) in
+    let stream=nw_exchange(port,"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",2000) in
+    let closed=queue_cancel(port,nw_header(nw_lower(second),"x-queue")) in let rest=nw_drain(b,d) in
+    x.ok && y.ok && available && stopped && closed && nw_contains(end,"cancelled\n") && nw_contains(rest,"cancelled\n") &&
+      stream.ok && nw_contains(stream.value,"one\n\r\n4\r\ntwo\n") && nw_ends(stream.value,"0\r\n\r\n") && !queue_cancel(port,id)
+effect fn main()->unit
+  = let tools=dv_tools() in let dir=dv_temp("async-queue") in let binary=pt_join(dir,"queue-server") in
+    let built=dv_build(tools,pt_join(tools.here,"../fixtures/queue_server.neo"),binary,md_words()) in
+    let port=nw_port() in
+    let passed=(using server=process_start(binary,push(md_words(),int_text(port)),dv_environment(md_words())) in
+      let up=nw_await(server,nw_child(),"neo: serving",5000) in
+      let result=nw_contains(up.errors,"neo: serving") && queue_check(port) in
+      let stop=nw_signal_tree(server,15) in let done=nw_finish(server,up,4000) in result) in
+    let cleaned=dv_clean(dir) in
+    let verified=dv_expect(passed,"queue wake, capacity, cancellation or order") in
+    let printed=print_out("PASS async queue\n") in noop()

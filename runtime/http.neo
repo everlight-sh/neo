@@ -525,6 +525,18 @@ effect fn rt_http_supervise(listener:i64, handler:ptr, control:ptr, workers:i64{
       yield 0 in
     let restored=if signal>=0 then rt_signal_monitor_close(signal,load_i64(control,48)) else noop() in 0
 
+effect fn rt_http_pairs(control:ptr,workers:i64)->i64
+  = let descriptors=stack_alloc(8) in
+    let made=loop(i=0,ok=true) while i<workers && ok next(i+1,
+      let pair=rt_socketpair(descriptors) in if pair<0 then false else
+      let reader=i64(load_i32(descriptors,0)) in let writer=i64(load_i32(descriptors,4)) in
+      let r=store_i64(control,256+i*16,reader) in let w=store_i64(control,264+i*16,writer) in
+      if rt_nonblock(reader)>=0 && rt_nonblock(writer)>=0 then true else
+        let a=rt_close(reader) in let b=rt_close(writer) in false) yield if ok then i else i-1 in
+    if made==workers then 0 else
+      let cleared=loop(i=0) while i<made next(let r=rt_close(load_i64(control,256+i*16)) in
+        let w=rt_close(load_i64(control,264+i*16)) in i+1) yield i in -24
+
 ; ax_serve for std:http_context, whose workers all read one context made
 ; before they were forked. The compiler sees this name in a program and makes
 ; its reference counts atomic on shared pages (llvm.neo, forks).
@@ -535,20 +547,16 @@ export effect fn ax_serve (port : i64, handler : ptr) -> i64
     let chosen = load_i64(runtime_state(), 1712) in
     let workers = if chosen >= 1 && chosen <= 256 then chosen else rt_threads() in
     let parent = rt_getpid() in
-    let control = rt_map(65536) in
+    let prepared=rt_events_prepared() in
+    let matched=if prepared!=null() && load_i64(prepared,40)!=workers then ax_trap(data("prepared HTTP worker count mismatch\0")) else noop() in
+    let control=if prepared==null() then rt_map(65536) else prepared in
     let flags=store_i64(control,16,load_i64(runtime_state(),1680)) in let grace=store_i64(control,24,load_i64(runtime_state(),1688)) in let count=store_i64(control,40,workers) in
     let configured=rt_http_configure(control) in
     let mask=stack_alloc(8) in let set=store_i64(mask,0,16386) in let old=ptr_add(control,48) in
     let blocked=if load_i64(control,16)>0 then rt_signal_mask(rt_signal_block_mode(),mask,old) else 0 in
     let checked=if blocked<0 then ax_trap(data("HTTP signal mask failed\0")) else noop() in
-    let descriptors = stack_alloc(8) in
-    let initialized = loop (i = 0) while i < workers
-      next (let pair = rt_socketpair(descriptors) in
-            let checked = if pair < 0 then ax_trap(data("worker notification socketpair failed\0")) else noop() in
-            let reader = i64(load_i32(descriptors, 0)) in let writer = i64(load_i32(descriptors, 4)) in
-            let r = store_i64(control, 256 + i * 16, reader) in let w = store_i64(control, 264 + i * 16, writer) in
-            let rn = rt_nonblock(reader) in let wn = rt_nonblock(writer) in i + 1)
-      yield i in
+    let initialized=if prepared==null() then rt_http_pairs(control,workers) else 0 in
+    let required=if initialized<0 then ax_trap(data("worker notification socketpair failed\0")) else noop() in
     let event_wakeups=rt_events_bind(control) in
     let prefix = rt_write_all(2, data("neo: serving, workers="), 22) in
     let buffer = stack_alloc(64) in let start = rt_format_integer(buffer, 63, workers) in

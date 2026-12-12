@@ -636,3 +636,9 @@ PASS client against openssl s_server: same SRTP keys, the peer's fingerprint, da
 PASS server against openssl s_client: same SRTP keys, the peer's fingerprint, data both ways
 """
 timeout = 300
+
+[[test]]
+name = "async-queue"
+file = "drivers/async_queue.neo"
+stdout = "PASS async queue\n"
+timeout = 120

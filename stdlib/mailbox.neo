@@ -62,7 +62,9 @@ private effect(process) fn mailbox_offer(p:ptr,message:Arr u8 n) -> IntResult
     check capacity>=1 && capacity<=1024 && head>=0 in
     if head==9223372036854775807 then int_error(75,"mailbox sequence exhausted",0) else
     let slot=ptr_add(p,64+(head%capacity)*size) in let turn=atomic_load_i64(slot,0) in
-    if turn<head then int_error(11,"mailbox is full",0) else
+    ; At capacity one the previous published turn equals the next free
+    ; turn. Check the consumer cursor too, before claiming the only slot.
+    if turn<head || (capacity==1 && atomic_load_i64(p,16)<head) then int_error(11,"mailbox is full",0) else
     if turn>head || atomic_compare_exchange_i64(p,8,head,head+1)!=head then int_error(4,"mailbox place taken",0) else
       let length=store_i64(slot,8,n) in let copied=memcpy(ptr_add(slot,16),data(message),n) in
       let published=atomic_store_i64(slot,0,head+1) in
@@ -92,7 +94,7 @@ private effect(process,time) fn mailbox_pause(token:i64,sending:bool,deadline:i6
     let size=mailbox_slot(p) in let capacity=(load_i64(p,0)-64)/size in check capacity>=1 && capacity<=1024 in
     let place=atomic_load_i64(p,if sending then 8 else 16) in check place>=0 in
     let turn=atomic_load_i64(ptr_add(p,64+(place%capacity)*size),0) in
-    let blocked=atomic_load_i64(p,48)==0 && (if sending then turn<place else turn!=place+1) in
+    let blocked=atomic_load_i64(p,48)==0 && (if sending then turn<place || (capacity==1 && expected<place) else turn!=place+1) in
     if !blocked || deadline_remaining(deadline)==0 then noop() else let waited=rt_word_wait(ptr_add(p,word),expected,1) in noop()
 private effect(process,time) fn mailbox_put_wait(token:i64,message:Arr u8 n,deadline:i64,cancellation:Cancellation) -> IntResult
   = loop(result=int_error(11,"mailbox is full",0)) while !result.ok && result.error.code==11

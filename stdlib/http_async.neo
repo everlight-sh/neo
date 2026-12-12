@@ -168,3 +168,27 @@ effect(net,time,process) fn http_async_send_bytes(bytes:Arr u8 n,wake:i64)->Arr 
 type HttpAsyncFrameStats = {hits:i64,misses:i64,entries:i64}
 effect(process) fn http_async_frame_stats()->HttpAsyncFrameStats
   = HttpAsyncFrameStats {hits=load_i64(runtime_state(),1936),misses=load_i64(runtime_state(),1944),entries=load_i64(runtime_state(),1952)}
+
+import "std:events"
+
+; One opaque byte queue per response. No poll interval or heartbeat is needed.
+; The callback only runs with room for output. A producer closes to drain or
+; cancels to discard queued data and send the supplied terminal bytes.
+private effect(fs,net,env,time,process) fn http_queue_step(capture:Arr u8 n)->Arr u8 _
+  = let job=rt_async_current_job() in
+    if job==null() then http_async_close("") else
+    let q=event_queue_from_id(load_i64(job,168)) in
+    if http_async_stopping() then http_async_close(capture) else
+    let part=event_queue_try_receive(q) in
+    if part.ok || part.error.code==11 then http_async_send_bytes(if part.ok then part.value else "",load_i64(job,40)) else
+    http_async_close(if part.error.code==32 then "" else capture)
+
+effect(net,time,process) fn http_async_queue(response:WebResponse,q:EventQueue,cancelled:Arr u8 n,deadline:i64)->BytesResult
+  = if !event_queue_live(q) || n>16384 || !http_async_headers_valid(response.headers) then bytes_error(22,"Invalid async queue response",0) else
+    let admitted=http_async_response(response,cancelled,function(http_queue_step),deadline,deadline) in
+    if !admitted.ok then admitted else
+    let bound=event_queue_bind(q) in if bound then admitted else
+    let job=rt_async_current_job() in
+    let undone=if job==null() then noop() else
+      let restored=store_i64(load_ptr(job,48),48,0) in rt_async_remove(job) in
+    bytes_error(16,"Queue already owned or expired",0)

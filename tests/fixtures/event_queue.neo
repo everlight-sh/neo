@@ -1,0 +1,37 @@
+import "std:events"
+import "std:mailbox"
+import "std:io"
+import "std:json"
+effect fn main()->unit
+  = using box=new_mailbox(1) in
+    let first=mailbox_try_send(box,"one") in let second=mailbox_try_send(box,"two") in
+    check first.ok && !second.ok && second.error.code==11 in
+    let one=mailbox_try_receive(box) in check one.ok && str_equal(one.value,"one") in
+    let retry=mailbox_try_send(box,"two") in let two=mailbox_try_receive(box) in check retry.ok && str_equal(two.value,"two") in
+    let a=json_parse(" [1, {\"x\":\"[ ]\"} ] ") in let b=json_parse(" [ true , null ] ") in
+    let both=json_array_concat(a.value,b.value) in check both.ok && json_array_len(both.value)==4 in
+    let more=json_array_append(both.value,json_value_int(7)) in
+    check more.ok && json_parse(json_encode(more.value)).ok && json_array_len(more.value)==5 in
+    check json_int(json_array_get(more.value,4).value).value==7 && json_array_len(a.value)==2 in
+    check !json_array_concat(json_value_int(1),a.value).ok && !json_array_append(json_value_null(),b.value).ok in
+    let empty=json_parse("[  ]").value in check str_equal(json_encode(json_array_concat(empty,b.value).value),json_encode(b.value)) in
+    let init=events_configure(2,1,65) in check init.ok in
+    let channel=event_channel("test") in let sent=event_publish(channel,"name","{}",1) in check sent.ok in
+    let opened=event_queue_open() in check opened.ok in let q=event_queue_from_id(opened.value) in
+    let full=event_queue_open() in check !full.ok in
+    let child=process_fork() in check child.ok in
+    if child.value==0 then (
+      let write=event_queue_try_send(q,"test\0bytes") in
+      let again=event_queue_try_send(q,"blocked") in check write.ok && !again.ok && again.error.code==11 in
+      let ended=event_queue_close(q) in check ended.ok in process_exit(0)) else (
+      let joined=process_wait(child.value) in check joined.ok && joined.value==0 in
+      let message=event_queue_try_receive(q) in check message.ok && str_equal(message.value,"test\0bytes") in
+      let eof=event_queue_try_receive(q) in check eof.error.code==32 in
+      let released=event_queue_release(q) in check released in
+      let next_id=event_queue_open() in check next_id.ok && next_id.value!=opened.value in
+      let fresh=event_queue_from_id(next_id.value) in let stale=event_queue_try_send(q,"late") in check stale.error.code==9 in
+      let too_big=event_queue_try_send(fresh,arr(i in 0..66) u8(1)) in check too_big.error.code==90 in
+      let queued=event_queue_try_send(fresh,"pending") in let stop=event_queue_cancel(fresh) in
+      let aborted=event_queue_try_receive(fresh) in check queued.ok && stop.ok && aborted.error.code==125 in
+      let closed=event_queue_release(fresh) in check closed in
+      let printed=print_out("queue OK\n") in check printed.ok in noop())

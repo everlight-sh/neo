@@ -681,6 +681,24 @@ fn json_value_array(borrow values:Arr Json n) -> JsonResult
     if !valid then JsonResult { ok=false,value=json_none().value,error=Error { code=22,message="missing or over-nested JSON value",position=0 } } else
     let text=loop(i=0,out="[") while i<n next(i+1,check i>=0 && i<n in concat(out,if i==0 then "" else ",",values[i].raw)) yield concat(out,"]") in
     JsonResult { ok=true,value=Json { kind=5,raw=text,count=n,offsets=arr(i in 0..0) 0 },error=no_error() }
+; Concatenate already validated arrays at the same nesting depth. Avoid
+; decoding their children, rebuilding indexes and rechecking the prefix.
+fn json_array_concat(borrow left:Json,borrow right:Json) -> JsonResult
+  = if left.kind!=5 || right.kind!=5 then
+      JsonResult {ok=false,value=json_none().value,error=Error {code=22,message="expected JSON arrays",position=0}} else
+    if left.count==0 then JsonResult {ok=true,value=right,error=no_error()} else
+    if right.count==0 then JsonResult {ok=true,value=left,error=no_error()} else
+    let a=left.raw in let b=right.raw in
+    let raw=concat(str_slice(a,0,len(a)-1),",",str_slice(b,1,len(b))) in
+    JsonResult {ok=true,value=Json {kind=5,raw=raw,count=left.count+right.count,offsets=arr(i in 0..0) 0},error=no_error()}
+
+; Append one validated value without visiting earlier children.
+fn json_array_append(borrow input:Json,borrow value:Json) -> JsonResult
+  = if input.kind!=5 || value.kind==0 || json_constructor_depth(value)>127 then
+      JsonResult {ok=false,value=json_none().value,error=Error {code=22,message="invalid JSON array append",position=0}} else
+    let raw=concat(str_slice(input.raw,0,len(input.raw)-1),if input.count==0 then "" else ",",value.raw,"]") in
+    JsonResult {ok=true,value=Json {kind=5,raw=raw,count=input.count+1,offsets=arr(i in 0..0) 0},error=no_error()}
+
 ; Streaming construction retains only the encoded output, not every child Json
 ; and its object-offset table. Snapshots of a builder retain immutable buffers.
 sealed type JsonArrayBuilder = {raw:Arr u8 _,count:i64,ok:bool}

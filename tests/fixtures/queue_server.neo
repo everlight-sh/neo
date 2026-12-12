@@ -1,0 +1,35 @@
+import "std:http_async"
+import "std:events"
+import "std:io"
+import "std:process"
+import "std:mailbox"
+import "std:http_context"
+private effect(fs,net,env,time,process) fn handle(sender:MailboxSender,raw:Arr u8 n)->Arr u8 _
+  = let request=web_request(raw,0) in
+    if str_equal(request.path,"/cancel") then (
+      let id=int_parse(request.body) in let stopped=event_queue_cancel(event_queue_from_id(id.value)) in
+      web_encode(web_reply(if stopped.ok then 202 else 404,"cancel","text/plain"),false)) else
+    if str_equal(request.path,"/stream") || str_equal(request.path,"/idle") then (
+      let open=event_queue_open() in if !open.ok then web_encode(web_reply(503,"full","text/plain"),false) else
+      let q=event_queue_from_id(open.value) in
+      let posted=if str_equal(request.path,"/stream") then mailbox_post(sender,int_text(open.value)) else int_ok(0) in
+      let response=web_with_header(web_reply(200,"ready\n","text/plain"),"X-Queue",int_text(open.value)) in
+      let now=monotonic_ms() in let out=http_async_queue(response,q,"cancelled\n",now.value+7000) in
+      if out.ok then out.value else let freed=event_queue_release(q) in web_encode(web_reply(500,out.error.message,"text/plain"),false)) else
+    web_encode(web_reply(200,"healthy","text/plain"),false)
+private effect(process) fn deliver(q:EventQueue,bytes:Arr u8 n)->IntResult
+  = loop(i=0,result=int_error(11,"pending",0)) while i<10000 && !result.ok && result.error.code==11
+      next(i+1,if n==0 then event_queue_close(q) else event_queue_try_send(q,bytes)) yield result
+effect fn main(port:i64)->i64
+  = let options=http_server_options(250,true) in check options.ok in
+    let config=events_configure(2,2,127) in check config.ok in
+    let ready=events_prepare_workers(2) in check ready.ok in
+    using inbox=new_mailbox(1) in let proc=process_fork() in check proc.ok in
+    if proc.value==0 then (
+      using stop=new_cancellation() in
+      let command=mailbox_receive(inbox,deadline_after(15000).value,stop) in check command.ok in
+      let q=event_queue_from_id(int_parse(command.value).value) in
+      let paused=sleep_ms(120) in let a=deliver(q,"one\n") in
+      let b=deliver(q,"two\n") in let end=deliver(q,"") in
+      let exit=process_exit(if a.ok && b.ok && end.ok then 0 else 1) in 0) else
+    serve_with(port,mailbox_sender(inbox),function(handle))

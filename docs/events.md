@@ -142,3 +142,47 @@ isolation, eviction/generation checks and fork ownership (case
 direct writes, a callback whose next wake passes during its own work, four
 backpressured 4 MiB responses across eviction, responsive fast requests and
 disconnect/shutdown cleanup with one and two workers.
+
+## Bounded byte queues and HTTP
+
+Use a queue for one ordered consumer when dropping an old message would
+be incorrect. Each queue reserves a channel slot from `events_configure`.
+That slot stays dedicated to queues and can be reused after release. The
+configured byte limit applies to each message, including binary data.
+Broadcast channels retain their existing replay behaviour.
+
+1. Call `events_configure` once. For producers forked before the HTTP
+   server, call `events_prepare_workers(count)` before that fork. This
+   selects the worker count and creates the notification sockets they will
+   inherit. Keep that count unchanged and enable asynchronous callbacks
+   with `http_server_options(grace_ms,true)`.
+2. Check the result of `event_queue_open()`. Pass its positive value only
+   to trusted processes in this family. `event_queue_from_id(value)`
+   reconstructs the handle. IDs are generation checked and predictable.
+   Applications must separately authorize access to streams.
+3. `event_queue_try_send` accepts a complete message or returns an error.
+   Retry code 11 later with the same bytes. This means the queue is full
+   or busy. Never wait in a request handler. Code 90 means oversize.
+   `event_queue_close` drains buffered data. `event_queue_cancel` discards it.
+   Both operations can also return 11 during contention.
+4. Return the bytes from a successful
+   `http_async_queue(response,queue,cancelled,deadline)`. Use a 200
+   WebResponse and a monotonic deadline within 120 seconds. Admission
+   transfers the queue to the response. On failure release the unbound
+   queue. A successful stream sends raw payloads as HTTP chunks. Supply
+   any application framing, such as newlines, in the payload. Zero-length
+   messages produce no bytes. Cancellation or graceful shutdown sends
+   the supplied terminal bytes (at most 16 KiB). Deadlines and broken
+   connections can end the stream without a terminal record.
+5. The worker watches publications and drains one message per callback
+   when writable. It retires the lease on completion, disconnect or timeout.
+   A stale send fails with code 9. To consume outside HTTP, use
+   `event_queue_try_receive` (11 empty or busy, 32 drained, 125 cancelled)
+   and then `event_queue_release`. Use a single consumer. This volatile
+   queue provides no durable delivery or automatic recovery from a process
+   killed while holding its lock.
+
+[The two-worker fixture](../tests/fixtures/queue_server.neo) demonstrates
+waking a stream from a producer forked before startup. The
+[driver](../tests/drivers/async_queue.neo) keeps two streams open while
+checking backpressure, a separate control request and cancellation.
