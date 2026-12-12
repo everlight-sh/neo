@@ -2,7 +2,7 @@
 ; Each worker owns its connections (Linux io_uring or epoll, macOS kqueue, or poll on
 ; request). No C HTTP implementation.
 ; Each connection has a 128-byte state (laid out above rt_drop) and an
-; initially 64 KiB input buffer, growing on demand to a bounded 16 MiB body
+; initially 2 KiB input buffer, growing on demand to a bounded 16 MiB body
 ; plus 16 KiB headers.
 
 fn rt_lower (c : u8) -> u8
@@ -305,8 +305,10 @@ effect fn rt_accept_at (listener : i64, states : ptr, slot : i64, blocking : boo
           let cleared = memset(state, i32(0), 128) in
           let one = stack_alloc(8) in let value = store_i32(one, 0, i32(1)) in
           let nodelay = rt_setsockopt(fd, 6, 1, one, 4) in
-          let input = store_ptr(state, 8, ax_alloc(65536)) in
-          let output = store_ptr(state, 24, ax_alloc(4096)) in
+          ; Keep fresh input and output in the worker's small-block pool.
+          ; Larger headers and bodies grow on demand in rt_http_input_room.
+          let input = store_ptr(state, 8, ax_alloc(2048)) in
+          let output = store_ptr(state, 24, ax_alloc(1024)) in
           let peer = rt_http_peer_save(state, address) in
           let active = store_i64(state, 72, rt_http_now()) in
           let descriptor = store_i64(state, 0, fd) in
@@ -553,13 +555,13 @@ export effect fn ax_serve (port : i64, handler : ptr) -> i64
       let restored=if signal>=0 then rt_signal_monitor_close(signal,load_i64(control,48)) else noop() in served in
     let unbound=rt_events_bind(null()) in result
 
-; Input storage grows only for requests that fill the initial 64 KiB buffer.
+; Input storage grows only for requests that fill the initial 2 KiB buffer.
 ; Header and body bounds are independent; ordinary GETs retain their allocation.
 effect fn rt_http_input_room(state:ptr) -> i64
   = let have=load_i64(state,16) in let input=load_ptr(state,8) in let cap=ax_allocation_capacity(input) in
     let limit=16793600 in
     if have>=limit then 0 else if have<cap then (if cap<limit then cap else limit)-have else
-      let target=if cap*2<limit then cap*2 else limit in let grown=ax_alloc(target) in
+      let target=if cap<16384 then 16384 else if cap*2<limit then cap*2 else limit in let grown=ax_alloc(target) in
       let copied=memcpy(grown,input,have) in let saved=store_ptr(state,8,grown) in let released=ax_release(input) in target-have
 
 ; Returns the exact wire end for one chunked request, -2 for incomplete input,

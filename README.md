@@ -400,7 +400,7 @@ The implementation starts one worker process per configured CPU, with
 process only supervises: a worker that exits while the server is not shutting
 down is replaced (a second later if it lived less than one). Each worker owns a
 dense vector of up to 1,024 connections (`NEO_HTTP_CONNECTIONS=N` changes the
-limit; a full worker answers 503), with an input buffer that starts at 64 KiB.
+limit; a full worker answers 503), with an input buffer that starts at 2 KiB and grows on demand.
 A shared accept turn and inherited notification socketpairs assign connections
 round-robin; the turn skips a worker that is being replaced.
 Idle and slow connections are closed: headers must be complete 10 s after a
