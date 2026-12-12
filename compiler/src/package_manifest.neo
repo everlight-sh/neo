@@ -49,7 +49,7 @@ fn pk_field(borrow fields:Arr TmPackageField _, i:i64) -> TmPackageField
   = if i>=0 && i<len(fields) then fields[i] else TmPackageField { path=tm_words(),value="",kind=0 }
 fn pk_path_prefix(borrow left:Arr Arr u8 _ _, borrow right:Arr Arr u8 _ _) -> bool
   = len(left)<=len(right) && loop (i=0, ok=true) while ok && i<len(left)
-    next (i+1,tx_equal(tx_word(left,i),tx_word(right,i))) yield ok
+    next (i+1,check i>=0 && i<len(left) && i<len(right) in tx_equal(left[i],right[i])) yield ok
 
 fn pk_dep_error(borrow alias:Arr u8 _) -> Arr u8 _
   = concat("dependency ",alias," requires a path, tagged git source or registry and a version")
@@ -64,12 +64,16 @@ fn pk_git(borrow address:Arr u8 _) -> bool
   = len(address)>=1 && len(address)<=2048 && tx_byte(address,0)!=45 && loop (i=0, ok=true) while ok && i<len(address)
       next (i+1,let c=tx_byte(address,i) in c>32 && c<127) yield ok
 fn pk_git_path(borrow alias:Arr u8 _, borrow tag:Arr u8 _) -> Arr u8 _ = concat(".neo/git/",alias,"-",tag)
+fn pk_alias_field(borrow keys:Arr Arr u8 _ _,borrow alias:Arr u8 _) -> bool
+  = len(keys)>=2 && tx_equal(keys[1],alias) && tx_equal(keys[0],"dependencies")
+
 fn pk_read_spec(borrow fields:Arr TmPackageField _, borrow alias:Arr u8 _, strict:bool) -> PkSpecRead
   = loop (i=0, spec=PkSpecRead { registry="",member="",path="",version="",has_path=false,has_version=false,error="",git="",tag="" })
       while i<len(fields) && len(spec.error)==0
-      next (i+1, let field=pk_field(fields,i) in let keys=field.path in
-        if len(keys)<2 || !tx_equal(tx_word(keys,0),"dependencies") || !tx_equal(tx_word(keys,1),alias) then spec
-        else if len(keys)==2 then
+      next (i+1, check i>=0 && i<len(fields) in
+        if !pk_alias_field(fields[i].path,alias) then spec else
+        let field=pk_field(fields,i) in let keys=field.path in
+        if len(keys)==2 then
           if field.kind==2 || field.kind==4 then spec else spec with { error=pk_dep_error(alias) }
         else let key=tx_word(keys,2) in
         if !tx_equal(key,"path") && !tx_equal(key,"version") && !tx_equal(key,"git") && !tx_equal(key,"tag") && !tx_equal(key,"registry") && !tx_equal(key,"package") then
@@ -85,12 +89,18 @@ fn pk_read_spec(borrow fields:Arr TmPackageField _, borrow alias:Arr u8 _, stric
         else spec with { version=field.value, has_version=true }) yield spec
 
 type PkMetaRead = { name:Arr u8 _, version:Arr u8 _, entry:Arr u8 _, has_entry:bool, aliases:Arr Arr u8 _ _, error:Arr u8 _ }
+; Two unrelated dependency aliases cannot conflict. Compare their names
+; before inspecting the shared table prefix, borrowing the original paths.
+fn pk_conflict(borrow prior:TmPackageField,borrow field:TmPackageField) -> bool
+  = let a=prior.path in let b=field.path in
+    if len(a)>1 && len(b)>1 && !tx_equal(a[1],b[1]) then false else
+    (pk_path_prefix(a,b) && (len(a)==len(b) || prior.kind<=3)) ||
+    (field.kind!=2 && field.kind!=4 && pk_path_prefix(b,a))
+
 fn pk_metadata_field(move meta:PkMetaRead, borrow fields:Arr TmPackageField _, i:i64, borrow root:Arr u8 _) -> PkMetaRead
   = let field=pk_field(fields,i) in let keys=field.path in
     let repeated=loop (j=0, conflict=false) while j<i && !conflict
-      next (j+1,let prior=pk_field(fields,j) in
-        (pk_path_prefix(prior.path,keys) && (len(keys)==len(prior.path) || prior.kind<=3)) ||
-        (field.kind!=2 && field.kind!=4 && pk_path_prefix(keys,prior.path))) yield conflict in
+      next (j+1,check j>=0 && j<len(fields) in pk_conflict(fields[j],field)) yield conflict in
     let package=tx_equal(tx_word(keys,0),"package") in
     let key=tx_word(keys,1) in
     if repeated then meta with { error=concat("invalid package manifest at ",root,": duplicate TOML key") }

@@ -13,7 +13,13 @@ while [ -h "$self" ]; do
     *) self=${self%/*}/$link ;;
   esac
 done
-launcher_root=$(CDPATH= cd -- "${self%/*}" && pwd -P)
+# The resolved absolute launcher path already locates its siblings. A
+# relative path or a parent step needs the physical directory first.
+case $self in
+  */../*|*/./*|//*|/*//*) launcher_root=$(CDPATH= cd -- "${self%/*}" && pwd -P) ;;
+  /*) launcher_root=${self%/*}; launcher_root=${launcher_root:-/} ;;
+  *) launcher_root=$(CDPATH= cd -- "${self%/*}" && pwd -P) ;;
+esac
 export NEO_ROOT=${NEO_ROOT:-$launcher_root}
 
 # Large source files can exhaust the platform's default soft stack limit.
