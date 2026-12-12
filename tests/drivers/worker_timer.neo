@@ -5,6 +5,7 @@
 import "std:io"
 import "std:process"
 import "std:socket"
+import "std:arena"
 import "std:time"
 import "../support/driver.neo"
 import "../support/network.neo"
@@ -22,10 +23,21 @@ effect fn wt_log(borrow path:Arr u8 _) -> WtLog
     let strays=loop (i=0, n=0) while i<len(lines) next (i+1,if nw_int(md_word(lines,i))==owner then n else n+1) yield n in
     WtLog { ticks=len(lines), owner=owner, strays=strays }
 
-; /stop on fresh connections until the worker running the interval answers.
-effect(net,time) fn wt_stop(port:i64, attempts:i64) -> Arr u8 _
-  = loop (i=0, answer=tx_empty()) while i<attempts && !tx_equal(answer,"stopped") && !tx_equal(answer,"kept")
-      next (i+1,let r=nw_get(port,"/stop","") in if r.complete && r.status==200 then r.body else concat("status ",int_text(r.status))) yield answer
+; A single serial client can repeatedly hit the same acceptor. Send a
+; burst before reading any reply, keeping the check on worker zero's token.
+effect fn wt_burst(port:i64) -> Arr u8 _
+  = using arena=new_arena(16) in let deadline=deadline_after(3000) in
+    let first=nw_open(arena,port,deadline.value) in
+    let sockets=loop(i=0,out=arr(j in 0..0) first) while i<16 next(i+1,
+      let socket=if i==0 then first else nw_open(arena,port,deadline.value) in
+      let write=socket_write(borrow_ref(socket),"GET /stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",deadline.value) in
+      let pause=nw_sleep(2) in push(out,socket)) yield out in
+    loop(i=0,answer="elsewhere") while i<len(sockets) next(i+1,check i>=0 && i<len(sockets) in
+      let r=nw_read_response(borrow_ref(sockets[i]),"",deadline.value,false).response in
+      if !r.complete || r.status!=200 then "bad response" else if tx_equal(r.body,"elsewhere") then answer else r.body) yield answer
+effect fn wt_stop(port:i64, attempts:i64) -> Arr u8 _
+  = loop (i=0, answer="elsewhere") while i<attempts && tx_equal(answer,"elsewhere")
+      next (i+1,wt_burst(port)) yield answer
 
 ; stop: stop the interval through /stop before shutting down; otherwise it is
 ; still running when SIGTERM arrives.
@@ -42,7 +54,7 @@ effect fn wt_run(borrow binary:Arr u8 _, borrow dir:Arr u8 _, workers:i64, stop:
     let p=nw_note(p,if workers==1 then seen.owner==pid else seen.owner>0 && seen.owner!=pid,
       concat(label,"ticks from process ",int_text(seen.owner),", server ",int_text(pid))) in
     let p=if !stop then p else
-      let answer=wt_stop(port,40) in let p=nw_note(p,tx_equal(answer,"stopped"),concat(label,"/stop answered ",tx_repr(answer,true))) in
+      let answer=wt_stop(port,5) in let p=nw_note(p,tx_equal(answer,"stopped"),concat(label,"/stop answered ",tx_repr(answer,true))) in
       let before=wt_log(log) in let paused=nw_sleep(300) in let after=wt_log(log) in
       nw_note(p,after.ticks==before.ticks,concat(label,int_text(after.ticks-before.ticks)," ticks after /stop")) in
     let signalled=nw_signal_tree(server,15) in let done=nw_finish(server,up,4000) in

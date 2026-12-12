@@ -263,9 +263,6 @@ effect fn hs_protocol(borrow protocol:Arr u8 _, port:i64) -> Arr u8 _
 
 ; ---- Worker processes and the backend ------------------------------------
 
-effect fn hs_children(pid:i64) -> Arr Arr u8 _ _
-  = let listed=fs_read(concat("/proc/",int_text(pid),"/task/",int_text(pid),"/children")) in
-    if !listed.ok || len(str_trim(listed.value))==0 then md_words() else nw_split(str_trim(listed.value),32)
 ; Whether a process has an io_uring ring open.
 effect fn hs_ring(pid:i64) -> bool
   = loop (fd=0, found=false) while !found && fd<4096
@@ -273,7 +270,7 @@ effect fn hs_ring(pid:i64) -> bool
 ; Every worker has served by now, so a ring exists exactly when io_uring is in
 ; use; with several workers the parent only supervises them.
 effect fn hs_workers(server:Process, workers:i64, uring:bool) -> Arr u8 _
-  = let state=process_status(server) in let pid=nw_process_pid(server) in let children=hs_children(pid) in
+  = let state=process_status(server) in let pid=nw_process_pid(server) in let children=nw_children(pid) in
     let ring=hs_ring(pid) || loop (i=0, hit=false) while i<len(children) next (i+1,hit || hs_ring(nw_int(md_word(children,i)))) yield hit in
     nw_note(nw_note(nw_note("",state.ok && state.running,"the server exited\n"),
       len(children)==(if workers==1 then 0 else workers),concat(int_text(len(children))," worker processes for ",int_text(workers)," workers\n")),

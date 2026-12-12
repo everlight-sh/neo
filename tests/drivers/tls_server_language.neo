@@ -124,10 +124,16 @@ effect fn main() -> unit
     ; curl, HTTP/1.1 over each suite (it offers h2 first; the server speaks only http/1.1).
     let curl=bd_find_tool("curl") in let found=dv_expect(len(curl)>0,"curl is required on PATH") in
     let web="-sS|--cacert|@ec-ca.pem|--resolve|localhost:PORT:127.0.0.1|-w|%{http_version} %{http_code} %{ssl_verify_result}\n|https://localhost:PORT/hello" in
-    let h=ts_expect(t,"curl, AES-128-GCM",concat(leaf,"|http|http/1.1"),8000,curl,concat("--tls13-ciphers|TLS_AES_128_GCM_SHA256|",web),"hello from Neo over http/1.1\n1.1 200 0\n","accepted suite=4865 alpn=http/1.1 sni=localhost\nreceived GET /hello HTTP/1.1\nclosed\n") in
-    let i=ts_expect(t,"curl, ChaCha20-Poly1305",concat(leaf,"|http|http/1.1"),8000,curl,concat("--tls13-ciphers|TLS_CHACHA20_POLY1305_SHA256|",web),
+    ; Apple curl accepts --tls13-ciphers but leaves suite choice to the server.
+    ; The OpenSSL checks above still force both suites on every platform.
+    let version=dv_output(curl,push(md_words(),"--version"),md_words(),"") in
+    let apple=nw_contains(version,"SecureTransport") in
+    let h=if apple then ts_expect(t,"curl, negotiated suite",concat(leaf,"|http|http/1.1"),8000,curl,web,
+      "hello from Neo over http/1.1\n1.1 200 0\n",concat("accepted suite=",both," alpn=http/1.1 sni=localhost\nreceived GET /hello HTTP/1.1\nclosed\n")) else
+      ts_expect(t,"curl, AES-128-GCM",concat(leaf,"|http|http/1.1"),8000,curl,concat("--tls13-ciphers|TLS_AES_128_GCM_SHA256|",web),"hello from Neo over http/1.1\n1.1 200 0\n","accepted suite=4865 alpn=http/1.1 sni=localhost\nreceived GET /hello HTTP/1.1\nclosed\n") in
+    let i=if apple then noop() else ts_expect(t,"curl, ChaCha20-Poly1305",concat(leaf,"|http|http/1.1"),8000,curl,concat("--tls13-ciphers|TLS_CHACHA20_POLY1305_SHA256|",web),
       "hello from Neo over http/1.1\n1.1 200 0\n","accepted suite=4867 alpn=http/1.1 sni=localhost\nreceived GET /hello HTTP/1.1\nclosed\n") in
-    let shown=print_out("PASS curl: HTTPS GET over HTTP/1.1 with AES-128-GCM and with ChaCha20-Poly1305\n") in
+    let shown=print_out("PASS curl: HTTPS GET over HTTP/1.1, verified certificate and negotiated suite\n") in
 
     ; Go crypto/tls.
     let go="-mode|client|-port|PORT|-ca|@ec-ca.pem" in

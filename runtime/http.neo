@@ -467,11 +467,11 @@ effect fn rt_http_respawn(listener:i64, handler:ptr, control:ptr, workers:i64{wo
   = let now=rt_clock_ns()/1000000 in
     loop(i=0,pending=false) while i<workers next(i+1,
       let due=load_i64(control,18496+i*8) in
-      if due==0 || load_i64(control,8192+i*8)!=0 then pending else
+      if load_i64(control,8192+i*8)!=0 then true else if due==0 then pending else
       if now<due then true else
       let cleared=store_i64(control,18496+i*8,0) in
       let spawned=rt_http_spawn(listener,handler,control,i,workers,parent) in
-      if spawned>0 then pending else
+      if spawned>0 then true else
       let noted=rt_write_all(2,data("neo: cannot start an HTTP worker\n"),33) in let retry=store_i64(control,18496+i*8,now+1000) in true)
       yield pending
 effect fn rt_http_supervise(listener:i64, handler:ptr, control:ptr, workers:i64{workers>=1}, parent:i64) -> i64
@@ -490,6 +490,7 @@ effect fn rt_http_supervise(listener:i64, handler:ptr, control:ptr, workers:i64{
         let paused=rt_wait_ready(-1,0,10) in true
       else
         let turned=rt_http_turn_check(control,workers) in
+        ; A wait that reported no children predates any replacements spawned here.
         let pending=rt_http_respawn(listener,handler,control,workers,parent) in
         if pid<0 && i64(load_i32(rt_errno(),0))!=4 && !pending then false else
         let woke=if signal<0 then rt_wait_ready(-1,0,100) else rt_wait_ready(signal,1,100) in

@@ -99,11 +99,17 @@ effect fn nt_run_suite(borrow root:Arr u8 _, borrow project:Arr u8 _, borrow req
     let run=NtRun { root=pt_abspath(root), project=project, compiler=executable, target=config.target,
       source=pt_join(stage,"case.neo"), binary=pt_join(stage,"case"),
       runner=runner, runner_args=nt_extend(md_words(),prefix.words,1), environment=bd_environment() } in
-    let failed=loop (i=0, failures=0) while i<len(cases)
-      next (i+1,failures+nt_case_result(run,nt_case_at(cases,i),i)) yield failures in
+    ; Gate on the compilation target, including when a cross-runner is in use.
+    let os=if str_find(config.target,"-linux").present then "linux" else "macos" in
+    let selected=loop(i=0,items=nt_cases()) while i<len(cases) next(i+1,
+      let c=nt_case_at(cases,i) in
+      if len(c.target_os)==0 || tx_equal(c.target_os,os) then push(items,c) else
+      let shown=print_out(concat("SKIP ",c.name," (requires ",c.target_os,")\n")) in items) yield items in
+    let failed=loop (i=0, failures=0) while i<len(selected)
+      next (i+1,failures+nt_case_result(run,nt_case_at(selected,i),i)) yield failures in
     let removed_source=fs_remove(run.source) in let removed_binary=fs_remove(run.binary) in
     let removed_stage=fs_rmdir(stage) in
-    if !removed_stage.ok then bd_error(removed_stage.error.message) else nt_summary(len(cases),failed)
+    if !removed_stage.ok then bd_error(removed_stage.error.message) else nt_summary(len(selected),failed)
 
 fn nt_integration_manifest(borrow path:Arr u8 _) -> bool
   = len(path)>=5 && tx_equal(pt_slice(path,len(path)-5,len(path)),".toml")

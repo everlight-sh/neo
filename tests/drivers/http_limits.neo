@@ -159,15 +159,11 @@ effect fn hl_trusted(port:i64) -> Arr u8 _
     let h=hl_peer(port,"X-Forwarded-For: 203.0.113.9, garbage, 10.0.0.2\r\nX-Forwarded-Proto: https\r\n","127.0.0.1 10.0.0.2 https") in
     concat(a,b,c,d,e,f,g,h)
 
-; A process's children (/proc/PID/task/PID/children).
-effect fn hl_children(pid:i64) -> Arr Arr u8 _ _
-  = let listed=fs_read(concat("/proc/",int_text(pid),"/task/",int_text(pid),"/children")) in
-    if !listed.ok || len(str_trim(listed.value))==0 then md_words() else nw_split(str_trim(listed.value),32)
 ; The listener opens before the workers fork, so wait for them.
 effect fn hl_settled(pid:i64, count:i64) -> Arr Arr u8 _ _
   = let deadline=deadline_after(3000) in
-    loop (found=hl_children(pid)) while len(found)!=count && deadline_remaining(deadline.value)>0
-      next (let paused=sleep_ms(20) in hl_children(pid)) yield found
+    loop (found=nw_children(pid)) while len(found)!=count && deadline_remaining(deadline.value)>0
+      next (let paused=sleep_ms(20) in nw_children(pid)) yield found
 fn hl_has(borrow words:Arr Arr u8 _ _, borrow word:Arr u8 _) -> bool
   = loop (i=0, hit=false) while i<len(words) && !hit next (i+1,tx_equal(md_word(words,i),word)) yield hit
 fn hl_occurrences(borrow text:Arr u8 _, borrow needle:Arr u8 _) -> i64

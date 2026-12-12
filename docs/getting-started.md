@@ -267,6 +267,10 @@ input bytes) and a `timeout` in seconds. It then checks:
   output within `stdout-tolerance`;
 - `stderr` exactly, with the program's own path written as `<program>`.
 
+An optional `target-os = "linux"` or `target-os = "macos"` runs a case only
+on the selected compilation target, including under a cross-runner. The test
+driver lists skipped cases separately and excludes them from the run count.
+
 `build-env.NAME` sets variables for the compiler. A case with `check = true`
 only runs the checker, which must accept the file. One with `reject = true`
 expects the checker to refuse it, optionally with `exit` (1 for an error,

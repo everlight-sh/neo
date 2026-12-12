@@ -9,7 +9,7 @@ import "toml.neo"
 ; stdout-file), relative to the manifest. accept (the check key): the checker
 ; must accept the source and nothing runs. has_exit: the manifest pinned the
 ; exit code, which for a rejection must then equal the checker's.
-type NtCase = { name:Arr u8 _, file:Arr u8 _, args:Arr Arr u8 _ _, environment:Arr Arr u8 _ _, build_environment:Arr Arr u8 _ _,
+type NtCase = { target_os:Arr u8 _, name:Arr u8 _, file:Arr u8 _, args:Arr Arr u8 _ _, environment:Arr Arr u8 _ _, build_environment:Arr Arr u8 _ _,
                 input:Arr u8 _, expected:Arr u8 _, has_stdout:bool, binary_stdout:bool, tolerance:f64, exit_code:i64, timeout:i64,
                 reject:bool, diagnostic:Arr u8 _, generated:bool, code:Arr u8 _, valid:bool,
                 input_file:Arr u8 _, expected_file:Arr u8 _, errors:Arr u8 _, has_stderr:bool, accept:bool, has_exit:bool }
@@ -17,7 +17,7 @@ type NtPlan = { cases:Arr NtCase _, docs:Arr Arr u8 _ _, units:Arr Arr u8 _ _,
                 integrations:Arr Arr u8 _ _, valid:bool }
 
 fn nt_empty_case() -> NtCase
-  = NtCase { name=tx_empty(), file=tx_empty(), args=md_words(), environment=md_words(), build_environment=md_words(), expected=tx_empty(),
+  = NtCase { target_os=tx_empty(), name=tx_empty(), file=tx_empty(), args=md_words(), environment=md_words(), build_environment=md_words(), expected=tx_empty(),
       input="",has_stdout=false,binary_stdout=false,tolerance=0.0,exit_code=0,timeout=30000,reject=false,diagnostic=tx_empty(),
       generated=false, code=tx_empty(), valid=true,
       input_file=tx_empty(), expected_file=tx_empty(), errors=tx_empty(), has_stderr=false, accept=false, has_exit=false }
@@ -64,6 +64,9 @@ fn nt_case_field(move c:NtCase, borrow field:TmField) -> NtCase
         if tx_equal(key,"env") then c with { environment=push(c.environment,entry) }
         else c with { build_environment=push(c.build_environment,entry) }
     else if len(field.path)!=2 then c
+    else if tx_equal(key,"target-os") then
+      let os=nt_string(raw) in
+      c with { target_os=os.word, valid=c.valid && os.ok && (tx_equal(os.word,"linux") || tx_equal(os.word,"macos")) }
     else if tx_equal(key,"args") then
       let list=nt_values(raw,true) in c with { args=list.values, valid=c.valid && list.parser.ok }
     else if tx_equal(key,"exit") then

@@ -363,6 +363,14 @@ effect fn nw_hold(arena:Arena, port:i64, count:i64, borrow request:Arr u8 _, bor
 ; The operating-system process id of a started child (0 once it was reaped).
 effect(process,unsafe) fn nw_process_pid(process:Process) -> i64
   = let address=rt_handle_fd(process_identity(process),10) in if address<0 then 0 else load_i64(ptr_from_i64(address),8)
+; Darwin has no procfs. Query only direct children of the test server.
+effect fn nw_children(pid:i64) -> Arr Arr u8 _ _
+  = if pid<=0 then md_words() else if rt_platform()==2 then
+      let run=dv_run("/usr/bin/pgrep",push(push(md_words(),"-P"),int_text(pid)),md_words(),"",3000,65536) in
+      let valid=dv_expect(run.ok && (run.code==0 || run.code==1),"pgrep -P failed") in
+      if len(str_trim(run.output))==0 then md_words() else nw_split(str_trim(run.output),10)
+    else let listed=fs_read(concat("/proc/",int_text(pid),"/task/",int_text(pid),"/children")) in
+      if !listed.ok || len(str_trim(listed.value))==0 then md_words() else nw_split(str_trim(listed.value),32)
 ; Signals a child and, on Linux, its direct children (a multi-worker server's
 ; workers) together, like killpg on a session of its own.
 effect fn nw_signal_tree(process:Process, signal:i64) -> unit

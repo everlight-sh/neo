@@ -11,7 +11,9 @@ import "std:timer"
 private effect(fs,net,env,time,process) fn tick(capture:Arr u8 n)->Arr u8 _
   = let appended=fs_append(capture,concat(int_text(process_id()),"\n")) in ""
 private effect fn stop(borrow log:Arr u8 n)->Arr u8 _
-  = if timer_interval_count()==0 then "elsewhere" else
+  = ; Give another acceptor a chance during the stop burst. Some kernels
+  ; consistently wake just the most recently active listener.
+  if timer_interval_count()==0 then (let pause=sleep_ms(15) in "elsewhere") else
     let saved=fs_read(concat(log,".token")) in let token=if saved.ok then int_parse(str_trim(saved.value)) else int_error(2,"no token",0) in
     let stopped=if token.ok then timer_interval_stop(token.value) else noop() in
     if timer_interval_count()==0 then "stopped" else "kept"

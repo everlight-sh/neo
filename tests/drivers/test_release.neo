@@ -36,7 +36,9 @@ fn rs_listing(borrow text:Arr u8 _) -> RsListing
         let problem=if len(fields)<6 then concat("unreadable listing line ",md_word(lines,i))
           else if ru_contains(concat("/",name,"/"),"/../") then concat(name," escapes the archive")
           else if !str_starts(mode,"-") && !str_starts(mode,"d") then concat(name," is not a regular file or directory")
-          else if !str_starts(md_word(fields,1),"0/") then concat(name," is not owned by root")
+          ; GNU tar prints UID/GID. BSD tar prints links, UID and GID separately.
+          else if !tx_equal(md_word(fields,1),"0/0") &&
+            !(len(fields)>=9 && tx_equal(md_word(fields,2),"0") && tx_equal(md_word(fields,3),"0")) then concat(name," is not owned by root")
           else if str_starts(inner,"examples/") then concat(name," is an example")
           else if str_ends_with(name,".py") then concat(name," is a Python source")
           else if (tx_equal(inner,"neo") || tx_equal(inner,"bin/neoc")) && !tx_equal(mode,"-rwxr-xr-x") then concat(name," has mode ",mode)

@@ -39,7 +39,7 @@ effect fn au_store(borrow binary:Arr u8 _, borrow dir:Arr u8 _, borrow payload:A
     let out=dv_output(binary,push(push(md_words(),"6"),destination),md_words(),payload) in
     let a=dv_expect(tx_equal(out,"stored"),concat("atomic replacement printed ",tx_repr(out,true))) in
     let b=dv_expect(tx_equal(dv_read(destination),payload),"atomic replacement stored different contents") in
-    let mode=ru_tool_output("stat",push(push(push(md_words(),"-c"),"%a"),destination)) in
+    let mode=ru_tool_output("stat",push(push(push(md_words(),if rt_platform()==2 then "-f" else "-c"),if rt_platform()==2 then "%Lp" else "%a"),destination)) in
     let c=dv_expect(tx_equal(str_trim(mode),"600"),concat("the replaced file has mode ",str_trim(mode))) in
     let names=ru_names(dir) in
     dv_expect(len(names)==1 && tx_equal(md_word(names,0),"state.json"),concat("files left beside the state: ",ru_joined(names)))
