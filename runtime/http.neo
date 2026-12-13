@@ -193,11 +193,12 @@ effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset :
             let closing = rt_connection_token(headers,framing.connection_field,"close") ||
               (framing.old_http && !rt_connection_token(headers,framing.connection_field,"keep-alive")) in
             let length = load_i64(state, 32) in
-            ; A large keep-alive response with nothing queued ahead of it goes straight
-            ; to the socket without waiting. Only what the kernel does not take now is
-            ; copied into the connection's buffer, which then stays small: one response
-            ; at a time is held, not one per connection.
-            let early = if !closing && length == 0 && len(response) >= 16384
+            ; Try a nonblocking send for a standalone keep-alive reply.
+            ; Small pipelined replies stay batched and an async owner keeps
+            ; its usual write path. Large replies can already bypass the
+            ; buffer. A short write queues only the unsent suffix.
+            let early = if !closing && length == 0 &&
+              (len(response) >= 16384 || (offset + total == n && load_i64(state,48) == 0))
               then rt_send_now(load_i64(state, 0), data(response), len(response)) else 0 in
             let skip = if early > 0 then early else 0 in
             let rest = len(response) - skip in
