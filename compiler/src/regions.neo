@@ -46,8 +46,21 @@ fn rg_fill(borrow m:Mods, id:i64) -> bool
     if n.kind==n_cast() then rg_fill(m,n.b)
     else if n.kind==n_un() && n.a!=29 then rg_fill(m,n.b)
     else n.kind==n_num() || n.kind==n_flt() || n.kind==n_bool() || n.kind==n_byte()
+; A byte fill with a single possible exception needs no worker dispatch.
+; Only literal arms and an invariant scalar are safe to lift out of the loop.
+fn rg_byte_fill(borrow m:Mods, n:Node) -> bool
+  = if n.kind!=n_arrc() then false else
+    let body=md_node(m,n.d) in
+    if body.kind!=n_if() || md_node(m,body.b).kind!=n_byte() || md_node(m,body.c).kind!=n_byte() then false else
+    let test=md_node(m,body.a) in
+    if test.kind!=n_bin() || (test.a!=6 && test.a!=7) then false else
+    let key=md_node(m,test.c) in
+    if !((key.kind==n_num() && key.b==0) || (key.kind==n_var() && !rg_is(m,test.c,n.a))) then false else
+    let lhs=md_node(m,test.b) in
+    rg_is(m,test.b,n.a) || (lhs.kind==n_bin() && lhs.a==24 && rg_is(m,lhs.b,n.a) &&
+      md_node(m,lhs.c).kind==n_num() && md_node(m,lhs.c).b==0 && md_node(m,lhs.c).a==1)
 fn rg_candidate(borrow m:Mods, n:Node) -> bool
-  = (n.kind==n_sum() || (n.kind==n_arrc() && !rg_fill(m,n.d))) && !rg_short(m,n)
+  = (n.kind==n_sum() || (n.kind==n_arrc() && !rg_fill(m,n.d) && !rg_byte_fill(m,n))) && !rg_short(m,n)
 
 fn rg_list(borrow m:Mods, borrow fns:Arr i64 _, move w:RgWalk, list:i64, field:i64) -> RgWalk
   = loop (i=0, out=w) while i<ast_list_len(m.ast,list)

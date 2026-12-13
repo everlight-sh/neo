@@ -2504,6 +2504,29 @@ fn cg_arr_lanes(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let s=cg_store_element(s,array,s.value.operand,body.value) in
     cg_sticky_close(cg_counted_tail(s,range) with { line=n.line },sticky) with { value=array }
 
+; Lower a constant byte fill with one exceptional index to memset and
+; at most one store. The half-open range guarantees that i+1 cannot
+; overflow. Subtracting one from INT64_MIN here wraps to INT64_MAX,
+; which cannot belong to any such range. An unsigned offset check
+; covers keys on both sides of the range, including the empty case.
+fn cg_byte_fill(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, n:Node,
+                borrow lo:Arr u8 _, borrow hi:Arr u8 _) -> CgState
+  = let body=md_node(m,n.d) in let test=md_node(m,body.a) in
+    let normal=md_node(m,if test.a==6 then body.c else body.b).a in
+    let special=md_node(m,if test.a==6 then body.b else body.c).a in
+    let s=cg_expr(m,fns,env,s,test.c) in if s.error>=0 then s else
+    let s=if md_node(m,test.b).kind==n_var() then s else cg_ins(s,n_t_i64(),concat("sub i64 ",s.value.operand,", 1")) in
+    let s=cg_ins(s,n_t_i64(),concat("sub i64 ",s.value.operand,", ",lo)) in let offset=s.value.operand in
+    let s=cg_integer_arithmetic(s with { line=n.line },"sub",hi,lo) in let count=s.value.operand in
+    let s=cg_array_allocate(s,cg_value(n_t_u8(),""),count) in let array=s.value in
+    let s=cg_extract(s,array,0,n_t_ptr()) in
+    let s=cg_write(s,concat("  call void @llvm.memset.p0.i64(ptr ",s.value.operand,", i8 ",int_text(normal),", i64 ",count,", i1 false)\n")) in
+    let s=cg_ins(s,n_t_bool(),concat("icmp ult i64 ",offset,", ",count)) in
+    let hit=s.serial in let done=hit+1 in
+    let s=cg_block(cg_branch(s with { serial=done+1 },s.value.operand,hit,done),hit) in
+    let s=cg_store_element(s,array,offset,cg_value(n_t_u8(),int_text(special))) in
+    cg_block(cg_jump(s,done),done) with { value=array }
+
 fn cg_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, id:i64, n:Node) -> CgState
   = let s=cg_expr(m,fns,env,s,n.b) in if s.error>=0 then s else let lo=s.value.operand in
     let s=cg_expr(m,fns,env,s,n.c) in if s.error>=0 then s else let hi=s.value.operand in
@@ -2512,7 +2535,8 @@ fn cg_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, mov
 ; n.c are then only looked at for what kind of expression they are).
 fn cg_range_at(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, id:i64, n:Node,
                borrow lo:Arr u8 _, borrow hi:Arr u8 _) -> CgState
-  = if cg_par_wanted(m,s,n) then cg_par_range(m,fns,env,s,id,n,lo,hi) else
+  = if !s.runtime && rg_byte_fill(m,n) && !cg_range_empty(m,n) then cg_byte_fill(m,fns,env,s,n,lo,hi) else
+    if cg_par_wanted(m,s,n) then cg_par_range(m,fns,env,s,id,n,lo,hi) else
     let quick=cg_arr_lanes(m,fns,env,s,n,lo,hi) in if quick.error<0 then quick else
     let blocks=cg_lane_try(m,fns,env,s,n,lo,hi) in let lanes=blocks.state.error<0 && cg_lane_pays(s,blocks.state.text) in
     let s=if lanes then cg_lane_after(s,blocks) else s in let lo=if lanes then blocks.rest else lo in
@@ -2927,8 +2951,78 @@ fn cg_loop_phi(move s:CgState, borrow value:CgValue, borrow initial:CgValue, ini
   = cg_write(s,concat("  ",value.operand," = phi ",cg_type_of(value)," [ ",initial.operand,", %",cg_label(initial_block),
       " ], [ ",updated.operand,", %",cg_label(back)," ]\n"))
 
+; Skip whole blocks in a byte search. Match only a single unannotated
+; counter, two bounds checks on that counter and an invariant u8. Leave
+; the original loop in place for the first matching block and the tail.
+fn cg_scan_start(borrow m:Mods, borrow env:Arr CgBinding _, move a:CgArgs, n:Node) -> CgArgs
+  = if a.state.runtime || len(a.values)!=1 || cg_arg(a.values,0).ty!=n_t_i64() then a else
+    let state=md_node(m,ast_list_at(m.ast,n.a,0)) in let i=state.a in
+    let step=md_node(m,ast_list_at(m.ast,n.c,0)) in let test=md_node(m,n.b) in
+    if state.b>=0 || step.kind!=n_bin() || step.a!=24 || !rg_is(m,step.b,i) || test.kind!=n_bin() || test.a!=10 then a else
+    let one=md_node(m,step.c) in let bounds=md_node(m,test.b) in let mismatch=md_node(m,test.c) in
+    if one.kind!=n_num() || one.a!=1 || one.b!=0 || bounds.kind!=n_bin() || bounds.a!=10 ||
+      mismatch.kind!=n_bin() || mismatch.a!=7 then a else
+    let lo=md_node(m,bounds.b) in let hi=md_node(m,bounds.c) in
+    if lo.kind!=n_bin() || lo.a!=9 || !rg_is(m,lo.b,i) || hi.kind!=n_bin() || hi.a!=22 || !rg_is(m,hi.b,i) then a else
+    let zero=md_node(m,lo.c) in let size=md_node(m,hi.c) in
+    let load=md_node(m,mismatch.b) in let key=md_node(m,mismatch.c) in
+    if zero.kind!=n_num() || zero.a!=0 || zero.b!=0 || size.kind!=n_len() ||
+      load.kind!=n_index() || !rg_is(m,load.b,i) || key.kind!=n_var() || rg_is(m,mismatch.c,i) then a else
+    let source=md_node(m,load.a) in
+    if source.kind!=n_var() || !rg_is(m,size.a,source.a) || rg_is(m,load.a,i) then a else
+    let bytes=cg_lookup(m,env,source.a) in let byte=cg_lookup(m,env,key.a) in
+    if bytes.ty!=n_t_arr() || cg_element(bytes).ty!=n_t_u8() || byte.ty!=n_t_u8() then a else
+    let s=cg_extract(a.state,bytes,0,n_t_ptr()) in let data=s.value.operand in
+    let s=cg_extract(s,bytes,1,n_t_i64()) in
+    let s=cg_ins(s,n_t_i64(),concat("call i64 @neo_bytes_scan(ptr ",data,", i64 ",s.value.operand,
+      ", ",cg_typed(cg_arg(a.values,0)),", ",cg_typed(byte),")")) in
+    CgArgs { state=s, values=push(arr(j in 0..0) cg_unit(),s.value) }
+
+; An unaligned load is safe only when a full block remains. A negative
+; initial counter or one past the input must reach the yield unchanged.
+fn cg_scan_runtime() -> Arr u8 _
+  = "declare i1 @llvm.vector.reduce.or.v64i1(<64 x i1>)
+define internal i64 @neo_bytes_scan(ptr %data, i64 %n, i64 %start, i8 %byte) alwaysinline {
+entry:
+  %lane = insertelement <64 x i8> poison, i8 %byte, i32 0
+  %key = shufflevector <64 x i8> %lane, <64 x i8> poison, <64 x i32> zeroinitializer
+  %negative = icmp slt i64 %start, 0
+  br i1 %negative, label %done, label %loop
+loop:
+  %i = phi i64 [ %start, %entry ], [ %next, %scan ]
+  %remaining = sub i64 %n, %i
+  %full = icmp sge i64 %remaining, 64
+  br i1 %full, label %scan, label %tail
+scan:
+  %p = getelementptr i8, ptr %data, i64 %i
+  %block = load <64 x i8>, ptr %p, align 1
+  %hits = icmp eq <64 x i8> %block, %key
+  %any = call i1 @llvm.vector.reduce.or.v64i1(<64 x i1> %hits)
+  %next = add i64 %i, 64
+  br i1 %any, label %tail, label %loop
+tail:
+  %j = phi i64 [ %i, %loop ], [ %i, %scan ], [ %after, %small ]
+  %left = sub i64 %n, %j
+  %enough = icmp sge i64 %left, 16
+  br i1 %enough, label %small, label %done
+small:
+  %q = getelementptr i8, ptr %data, i64 %j
+  %part = load <16 x i8>, ptr %q, align 1
+  %short = shufflevector <64 x i8> %lane, <64 x i8> poison, <16 x i32> zeroinitializer
+  %matches = icmp eq <16 x i8> %part, %short
+  %hit = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %matches)
+  %after = add i64 %j, 16
+  br i1 %hit, label %done, label %tail
+done:
+  %result = phi i64 [ %start, %entry ], [ %j, %tail ], [ %j, %small ]
+  ret i64 %result
+}
+
+"
+
 fn cg_loop(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, n:Node) -> CgState
   = let initial=cg_loop_initial(m,fns,env,s,n.a) in if initial.state.error>=0 then initial.state else
+    let initial=cg_scan_start(m,env,initial,n) in
     let initial=cg_loop_fold(m,fns,env,initial,n) in
     let s=initial.state in let count=len(initial.values) in
     ; Whether each stable array state is uniquely referenced as the loop is
@@ -4084,6 +4178,7 @@ fn cg_program_part(borrow m:Mods, borrow target:Arr u8 _, allocation_stats:bool,
         " constant i1 ",if allocation_stats then "true\n" else "false\n"),
       cg_failure_runtime(len(target)>0,source_runtime,m.traced),
       "declare i64 @llvm.bswap.i64(i64)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare double @llvm.sqrt.f64(double)\n",
+      "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)\n",
       "declare void @llvm.assume(i1)\ndeclare i64 @llvm.smax.i64(i64, i64)\ndeclare i64 @llvm.smin.i64(i64, i64)\n",
       "declare i1 @llvm.vector.reduce.or.v8i1(<8 x i1>)\ndeclare double @llvm.vector.reduce.fadd.v8f64(double, <8 x double>)\n",
       "declare i128 @llvm.vector.reduce.add.v8i128(<8 x i128>)\ndeclare i128 @llvm.vector.reduce.add.v16i128(<16 x i128>)\n",
@@ -4127,6 +4222,7 @@ fn cg_program_part(borrow m:Mods, borrow target:Arr u8 _, allocation_stats:bool,
     if entry.report.result.value.ty<=0 then CgProgram { text="",report=entry.report } else
     let prune=(partition==0 || (partition==1 && len(m.shared)>0)) && source_runtime && len(target)>0 && !m.stable_symbols in
     let text=str_concat_parts(if prune then cg_kept(entry,startup,source_runtime) else entry.pieces) in
+    let text=if str_find(text,"@neo_bytes_scan(").present then concat(text,cg_scan_runtime()) else text in
     let text=if str_find(text,"@neo_sort_small(").present then concat(text,sk_module(str_starts(target,"x86_64-"))) else text in
     let text=if str_find(text,"@neo_esc_put(").present then concat(text,cg_escape_runtime()) else text in
     let text=concat(text,na_runtime(target,text,partition),na_crypto(target,text),cg_wide_runtime(text,wide),

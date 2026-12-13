@@ -18,4 +18,24 @@ fn main() -> Arr u8 _
     check found_at("xababababababababab","abababababababab",1) in
     check found_at("aba0123456789abcdef","0123456789abcdef",3) in
     check found_at("","",0) && found_at("a","ab",-1) in
+    check scan_boundaries() in
+    check str_equal(sparse_fill(-3,2,-2),"xaaaa") && str_equal(sparse_fill(-3,2,2),"aaaax") in
+    check str_equal(sparse_fill(-3,2,3),"aaaaa") && str_equal(sparse_fill(2,2,2),"") in
+    check str_equal(sparse_fill(0,3,-9223372036854775808),"aaa") in
+    check str_equal(sparse_fill(9223372036854775805,9223372036854775807,9223372036854775807),"ax") in
     "decimal and search OK\n"
+
+; Check every lane around block boundaries and both tails of an
+; unaligned search. The second hit must never win over the first.
+fn scan_from(borrow bytes:Arr u8 _, key:u8, start:i64)->i64
+  = loop(i=start) while i>=0 && i<len(bytes) && bytes[i]!=key next(i+1) yield i
+fn scan_boundaries()->bool
+  = let block=arr(i in 0..193) if i==128 then 'x' else 'a' in
+    scan_from(block,'x',-1)== -1 && scan_from(block,'a',194)==194 &&
+    scan_from(block,'x',1)==128 && scan_from(block,'x',129)==193 &&
+    loop(j=0,ok=true) while j<=192
+      next(j+1,let text=arr(i in 0..193) if i!=j then 'a' else 'x' in
+        found_at(concat(text,"x"),"x",j) && scan_from(text,'x',0)==j) yield ok
+
+fn sparse_fill(lo:i64,hi:i64{hi>=lo},key:i64)->Arr u8 _
+  = arr(i in lo..hi) if i+1==key then 'x' else 'a'

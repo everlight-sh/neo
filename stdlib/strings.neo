@@ -15,26 +15,9 @@ fn str_starts (text: Arr u8 n, prefix: Arr u8 m) -> bool
   = m <= n && loop (i: i64{i >= 0} = 0, equal = true) while equal && i < m
       next (i + 1, text[i] == prefix[i]) yield equal
 
-private fn str_matches_word(word:i64,repeated:i64) -> i64
-  = let v=bit_xor(word,repeated) in
-    bit_and(bit_and(wrapping_sub(v,72340172838076673),bit_xor(v,-1)),-9187201950435737472)
-
 private fn str_find_byte(borrow text:Arr u8 n, needle:u8,start:i64{start>=0}) -> i64
-  = let ones=72340172838076673 in let repeated=wrapping_mul(i64(needle),ones) in
-    ; Independent comparisons let the CPU scan a cache line with fewer
-    ; branches. Recheck a candidate block in order for the first hit.
-    let base=loop(i:i64{i>=0}=start) while i<=n-32 &&
-      bit_or(bit_or(str_matches_word(byte_read_le(text,i,8),repeated),str_matches_word(byte_read_le(text,i+8,8),repeated)),
-        bit_or(str_matches_word(byte_read_le(text,i+16,8),repeated),str_matches_word(byte_read_le(text,i+24,8),repeated)))==0
-        next(i+32) yield i in
-    loop (i:i64{i>=0}=base, found= -1) while found<0 && i<=n-8
-      next (i+8,
-        ; The first set high bit marks the first zero byte in the XOR.
-        let zeroes=str_matches_word(byte_read_le(text,i,8),repeated) in
-        if zeroes==0 then -1 else i+count_trailing_zeros(zeroes)/8)
-      yield if found>=0 then found else
-        loop (j:i64{j>=0}=i, at= -1) while at<0 && j<n
-          next (j+1, if text[j]==needle then j else -1) yield at
+  = loop(i=start) while i>=0 && i<len(text) && text[i]!=needle
+      next(i+1) yield if i<n then i else -1
 
 ; Two-Way string matching. Compute the critical split under both byte orders.
 ; The suffix starts just after the last byte shared with the left half.
@@ -59,7 +42,7 @@ private fn str_search_step(borrow text:Arr u8 n,borrow pat:Arr u8 m,step:StrScan
     let end=loop(j=if step.known>split then step.known else split)
       while j<m && str_byte(pat,j)==str_byte(text,pos+j) next(j+1) yield j in
     ; At every possible match the split byte must match too. After a
-    ; mismatch at that byte, scan the remaining candidates eight at a time.
+    ; mismatch at that byte, scan for the next candidate with the same split byte.
     if end==split then
       (let from=pos+split+1 in check from>=0 in
        let at=str_find_byte(text,u8(str_byte(pat,split)),from) in
