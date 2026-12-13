@@ -8,8 +8,21 @@ effect fn rt_mmap (n : i64) -> i64 = syscall6(197, 0, n, 3, 4097, -1, 0)
 effect fn rt_private_map(n:i64) -> i64 = syscall6(197,0,n,3,4098,-1,0)
 effect fn rt_random(p:ptr,n:i64) -> i64
   = let result=rt_result(syscall6(500,ptr_to_i64(p),n,0,0,0,0)) in if result<0 then -1 else n
-effect fn rt_word_wake(p:ptr) -> i64 = 0
-effect fn rt_word_wait(p:ptr,expected:i64,milliseconds:i64) -> i64 = rt_wait_ready(-1,0,milliseconds)
+; Darwin ulock_wait compares the aligned 64-bit shared word atomically
+; with enrollment. Operation 6 is UL_COMPARE_AND_WAIT64_SHARED. Wake
+; everyone (ULF_WAKE_ALL) because close and cancellation can affect many
+; senders. A successful wake with no waiter is unnecessary (ENOENT).
+effect fn rt_word_wake(p:ptr) -> i64
+  = loop(r= -4) while r== -4 next(syscall6(516,262,ptr_to_i64(p),0,0,0,0)) yield r
+effect fn rt_word_wait(p:ptr,expected:i64,milliseconds:i64) -> i64
+  = if milliseconds<=0 then 0 else
+    ; A synchronous ulock must never park the scheduler's entire thread.
+    if rt_fiber_current()!=null() then rt_wait_ready(-1,0,1) else
+    let us=if milliseconds>4294967 then 4294967000 else milliseconds*1000 in
+    let result=syscall6(515,6,ptr_to_i64(p),expected,us,0,0) in
+    ; EINTR and ETIMEDOUT both require rechecking the caller's predicate.
+    ; Avoid a tight retry loop if shared ulocks are unavailable.
+    if result>=0 || result== -4 || result== -60 then result else rt_wait_ready_kernel(-1,0,1)
 effect fn rt_munmap (p : ptr, n : i64) -> i64 = syscall6(73, ptr_to_i64(p), n, 0, 0, 0, 0)
 ; madvise(MADV_DONTNEED): the pages may be reclaimed and the mapping stays.
 effect fn rt_advise_unused (p : ptr, n : i64) -> i64 = syscall6(75, ptr_to_i64(p), n, 4, 0, 0, 0)

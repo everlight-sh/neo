@@ -360,10 +360,11 @@ Capacity is 1..1,024 messages, each 0..4,096 bytes. A producer and consumer proc
 are claimed atomically; second processes receive an error. Acquire/release
 publication makes complete messages visible in order. Try operations return
 full/empty; blocking operations accept a monotonic deadline and Cancellation.
-Linux uses direct futex wait/wake; macOS uses bounded sleeps. Polling intervals
-are at most 1 ms, subject to OS scheduling. Sender close drains queued messages
-before EOF. Crash detection relies on deadlines. A channel is SPSC; for many
-senders use `std:mailbox` (see "Mailbox"). Channels
+Linux uses futex wait/wake and macOS uses shared ulocks. Channel waits
+recheck cancellation at intervals of at most 1 ms, subject to OS scheduling.
+Sender close drains queued messages before EOF. Crash detection relies on
+deadlines. A channel has one sender and one receiver. For many senders use
+`std:mailbox` (see "Mailbox"). Channels
 copy message bytes instead of exposing arbitrary heap values to peers. Raw fork
 still has the inherited shared-mapping limitation described above.
 
@@ -1115,6 +1116,16 @@ compare-and-exchange, so senders never block each other. A sender that dies
 between claiming a place and publishing it stops the queue at that place;
 receivers find out through their deadline, as with `std:channel`. Messages are
 bytes, copied; heap values are not shared between processes.
+
+On macOS, synchronous mailbox operations sleep on a shared kernel wait
+until publication, slot release, close, cancellation or the monotonic
+deadline. The process family shares a small notification table allocated
+before fork. No extra threads or file descriptors are needed. A notification
+can wake unrelated waiters that share a table entry. Every waiter rechecks
+its own mailbox and cancellation state. A scheduled fiber yields to its
+scheduler for up to 1 ms so other tasks on that thread can run. If the
+mapping or shared wait is unavailable, the runtime also falls back to
+bounded waits. Linux retains its futex waits and 1 ms cancellation checks.
 
 `mailbox_sender(mailbox)` gives a `MailboxSender`: a plain value that names
 the mailbox, for the places its owner cannot go (a record field, the context

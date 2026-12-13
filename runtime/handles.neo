@@ -30,6 +30,62 @@ effect fn rt_context_unmap(address:i64) -> i64
       let kept = store_i64(runtime_state(),1304 + count * 8,address) in
       let counted = store_i64(runtime_state(),1296,count + 1) in 0
 
+; Darwin can wait on one shared word at a time. Use one process-family
+; mapping of notification epochs so a cancellation can signal an operation
+; even if the cancelling process never inherited the mailbox (or vice
+; versa). Runtime state @200 survives fork. Allocate before either object
+; can be inherited. A failed allocation selects bounded waits for the
+; entire family so forks never create divergent tables for the same object.
+effect fn rt_mailbox_epoch_init()->unit
+  = if rt_platform()!=2 || load_i64(runtime_state(),200)!=0 then noop() else
+    let address=rt_mmap(4096) in store_i64(runtime_state(),200,if address>0 then address else -1)
+
+; Hash shared mapping addresses, never dereference a peer's pointer.
+; Separate buckets for readers and writers. Collisions only cause
+; spurious wakes, since every caller rechecks its own queue and token.
+effect fn rt_mailbox_epoch(p:ptr,word:i64)->ptr
+  = if rt_platform()!=2 then null() else
+    let address=load_i64(runtime_state(),200) in if address<=0 then null() else
+    let bucket=ptr_to_i64(p)/16384%128 in ptr_add(ptr_from_i64(address),bucket*16+word-16)
+
+; An odd epoch means a waiter has armed this bucket. Advance even
+; idle epochs with an acquire/release CAS so an arriving waiter either
+; observes this publication or cannot sleep on its old epoch. If an arm
+; raced the even CAS, try the matching odd epoch. Any later generation
+; has already been covered by another notification.
+effect fn rt_mailbox_signal(cell:ptr)->unit
+  = let epoch=atomic_load_i64(cell,0) in let odd=bit_or(epoch,1) in let next_epoch=wrapping_add(odd,1) in
+    let observed=if epoch==odd then epoch else atomic_compare_exchange_i64(cell,0,epoch,next_epoch) in
+    if observed!=odd || atomic_compare_exchange_i64(cell,0,odd,next_epoch)!=odd then noop() else
+    let woke=rt_word_wake(cell) in noop()
+effect fn rt_mailbox_notify(p:ptr,word:i64)->unit
+  = let cell=rt_mailbox_epoch(p,word) in if cell!=null() then rt_mailbox_signal(cell) else
+    let woke=rt_word_wake(ptr_add(p,word)) in noop()
+
+; Each cancellation mapping is zero-filled. Cache the bucket indices it
+; has watched (one flag per bucket). Flags are monotonic: they need no
+; teardown after interruption, timeout, or death of a waiting process.
+effect fn rt_mailbox_wait(p:ptr,word:i64,expected:i64,remaining:i64,token:i64)->i64
+  = let cell=rt_mailbox_epoch(p,word) in
+    if cell==null() then rt_word_wait(ptr_add(p,word),expected,1) else
+    let address=rt_handle_fd(token,5) in if address<0 then 0 else
+    let stop=ptr_from_i64(address) in let offset=ptr_to_i64(cell)-load_i64(runtime_state(),200) in
+    let marked=atomic_store_i64(stop,24+offset,1) in let active=atomic_store_i64(stop,16,1) in
+    let epoch=atomic_load_i64(cell,0) in let armed=bit_or(epoch,1) in
+    let install=if epoch==armed then epoch else atomic_compare_exchange_i64(cell,0,epoch,armed) in
+    ; A no-change CAS orders registration against the cancelling CAS.
+    ; Recheck the sequence sampled before testing the queue. An earlier
+    ; publication changes that sequence, a later one changes the epoch.
+    if atomic_compare_exchange_i64(stop,8,0,0)!=0 || atomic_load_i64(p,word)!=expected then 0 else
+    if atomic_load_i64(p,48)!=0 && (word==16 || atomic_load_i64(p,8)==atomic_load_i64(p,16)) then 0 else
+    rt_word_wait(cell,armed,remaining)
+effect fn rt_mailbox_cancel(stop:ptr)->unit
+  = if rt_platform()!=2 then atomic_store_i64(stop,8,1) else
+    if atomic_compare_exchange_i64(stop,8,0,1)!=0 || atomic_load_i64(stop,16)==0 then noop() else
+    let table=load_ptr(runtime_state(),200) in
+    let signalled=loop(offset=0) while offset<2048 next(
+      let wake=if atomic_load_i64(stop,24+offset)==0 then noop() else rt_mailbox_signal(ptr_add(table,offset)) in offset+8) yield offset in noop()
+
 effect fn rt_handle_new(fd:i64,kind:i64) -> i64
   = if fd < 0 then 0 - i64(load_i32(rt_errno(),0)) else
     let prepared = if kind<4 || kind==21 then rt_cloexec(fd) else fd in

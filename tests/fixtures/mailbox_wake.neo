@@ -1,0 +1,75 @@
+import "std:mailbox"
+import "std:io"
+import "std:strings"
+
+private effect(process) fn joined(pid:i64)->bool
+  = let result=process_wait(pid) in result.ok && result.value==0
+private effect(time,process) fn pause()->unit
+  = let paused=sleep_ms(30) in check paused.ok in noop()
+
+; Exercise a wake arriving immediately before or after entering wait.
+; Both mailboxes have a single slot, so a freed slot must be visible too.
+private effect(process,time) fn exchange()->unit
+  = using a=new_mailbox(1) in using b=new_mailbox(1) in using stop=new_cancellation() in
+    let child=process_fork() in check child.ok in
+    let end=deadline_after(15000).value in
+    if child.value==0 then (
+      let done=loop(i=0) while i<3000 next(
+        let msg=mailbox_receive(a,end,stop) in check msg.ok in
+        let sent=mailbox_send(b,msg.value,end,stop) in check sent.ok in i+1) yield i in process_exit(0)) else
+    let done=loop(i=0) while i<3000 next(
+      let msg=int_text(i) in let sent=mailbox_send(a,msg,end,stop) in check sent.ok in
+      let got=mailbox_receive(b,end,stop) in check got.ok && str_equal(msg,got.value) in i+1) yield i in
+    let ok=joined(child.value) in check ok in noop()
+
+; Waking one of several blocked senders is insufficient on close/cancel.
+private effect(process,time) fn fork_sender(borrow box:Mailbox,borrow stop:Cancellation,code:i64)->i64
+  = let child=process_fork() in check child.ok in if child.value!=0 then child.value else
+    let end=deadline_after(3000).value in
+    let result=mailbox_post_wait(mailbox_sender(box),"second",end,stop) in let left=deadline_remaining(end) in check left>0 in
+    let exited=process_exit(if result.ok then (if code==0 then 0 else 1) else if result.error.code==code then 0 else 2) in 0
+private effect(process,time) fn blocked_senders(code:i64)->unit
+  = using box=new_mailbox(1) in using stop=new_cancellation() in
+    let first=mailbox_try_send(box,"first") in check first.ok in
+    let count=if code==0 then 1 else 4 in
+    let pids=loop(i=0,ids=arr(j in 0..0) 0) while i<count next(i+1,push(ids,fork_sender(box,stop,code))) yield ids in
+    let slept=pause() in
+    let action=if code==125 then cancel(stop) else if code==32 then mailbox_close(box) else (
+      let item=mailbox_try_receive(box) in check item.ok && str_equal(item.value,"first") in noop()) in
+    let done=loop(i=0) while i<len(pids) next(check i>=0 in let ok=joined(pids[i]) in check ok in i+1) yield i in
+    let got=mailbox_try_receive(box) in check got.ok && str_equal(got.value,if code==0 then "second" else "first") in noop()
+
+; The cancelling process did not inherit the mailbox. The parent must
+; never need a pointer into the child's address space to wake it.
+private effect(process,time) fn late_box()->unit
+  = using stop=new_cancellation() in let child=process_fork() in check child.ok in
+    if child.value==0 then (
+      using box=new_mailbox(1) in let end=deadline_after(3000).value in let read=mailbox_receive(box,end,stop) in let left=deadline_remaining(end) in check left>0 in
+      process_exit(if !read.ok && read.error.code==125 then 0 else 1)) else
+    let slept=pause() in let cancelled=cancel(stop) in let again=cancel(stop) in let ok=joined(child.value) in check ok in noop()
+private effect(process,time) fn close_reader()->unit
+  = using box=new_mailbox(1) in let child=process_fork() in check child.ok in
+    if child.value==0 then (
+      using stop=new_cancellation() in let end=deadline_after(3000).value in let got=mailbox_receive(box,end,stop) in let left=deadline_remaining(end) in check left>0 in
+      process_exit(if !got.ok && got.error.code==32 then 0 else 1)) else
+    let slept=pause() in let closed=mailbox_close(box) in let ok=joined(child.value) in check ok in noop()
+private effect(process,time) fn release_receiver()->i64
+  = using box=new_mailbox(1) in using stop=new_cancellation() in
+    let empty=mailbox_try_receive(box) in check empty.error.code==11 in
+    let queued=mailbox_try_send(box,"one") in check queued.ok in
+    let pid=fork_sender(box,stop,32) in let slept=pause() in pid
+private effect(process,time) fn timeouts()->unit
+  = using box=new_mailbox(1) in using stop=new_cancellation() in
+    let start=monotonic_ms().value in
+    let empty=mailbox_receive(box,start+25,stop) in
+    let at=monotonic_ms().value in check !empty.ok && empty.error.code==110 && at>=start+25 in
+    let first=mailbox_try_send(box,"one") in check first.ok in
+    let full=mailbox_send(box,"two",at+25,stop) in let end=monotonic_ms().value in
+    check !full.ok && full.error.code==110 && end>=at+25 in
+    let got=mailbox_try_receive(box) in check got.ok && str_equal(got.value,"one") in noop()
+effect(fs,process,time) fn main()->unit
+  = let a=late_box() in let b=close_reader() in
+    let c=blocked_senders(125) in let d=blocked_senders(32) in let e=blocked_senders(0) in
+    let pid=release_receiver() in let ok=joined(pid) in check ok in
+    let f=timeouts() in let g=exchange() in
+    let printed=print_out("mailbox wake OK\n") in check printed.ok in noop()
