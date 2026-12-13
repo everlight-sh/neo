@@ -182,6 +182,28 @@ Broadcast channels retain their existing replay behaviour.
    queue provides no durable delivery or automatic recovery from a process
    killed while holding its lock.
 
+### Reusing HTTP/1.1 connections after queue responses
+
+To opt in, call `http_server_queue_keep_alive(grace_ms)` from
+`std:http_async` in place of `http_server_options(grace_ms,true)` before
+serving. Check its result. Continue to return the successful
+`http_async_queue` response bytes unchanged. The original options retain
+close-after-stream behavior. Other asynchronous response helpers are
+unaffected.
+
+After the producer closes and the queue drains, the worker sends the
+terminal chunk, retires the lease and accepts the next request. It buffers
+early pipelined input up to the normal request buffer limit and dispatches
+it in order. The client must consume the complete chunked response before
+reusing the connection. A cancellation or shutdown can close a stream
+even if its initial header advertised keep-alive. A deadline or disconnect
+can truncate it. Never reuse a connection with an incomplete response.
+
+HTTP/1.0, HEAD, CONNECT and requests with a close or upgrade connection
+token are excluded from queue reuse. On Linux, workers using this option
+use one receive at a time with io_uring. This avoids losing pipelined input
+when transferring a socket to the asynchronous readiness loop.
+
 [The two-worker fixture](../tests/fixtures/queue_server.neo) demonstrates
 waking a stream from a producer forked before startup. The
 [driver](../tests/drivers/async_queue.neo) keeps two streams open while

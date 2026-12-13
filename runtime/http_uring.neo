@@ -586,6 +586,11 @@ effect fn rt_http_uring_worker (d : ptr, listener : i64, handler : ptr, control 
 effect fn rt_serve_uring (listener : i64, handler : ptr, control : ptr, worker : i64,
                         workers : i64{workers >= 1}, parent : i64, requested : bool) -> i64
   = let d = stack_alloc(192) in let blank = memset(d, i32(0), 192) in
-    if rt_uring_setup(d) then let buffered = rt_uring_buffers(d) in rt_http_uring_worker(d, listener, handler, control, worker, workers, parent)
+    ; A multishot receive may already have consumed later pipelined bytes
+    ; when handoff retires its generation. Servers opting into queue reuse
+    ; use one receive at a time, so no outstanding read crosses handoff.
+    if rt_uring_setup(d) then
+      let buffered = if bit_and(load_i64(control,16),4)!=0 then noop() else rt_uring_buffers(d) in
+      rt_http_uring_worker(d, listener, handler, control, worker, workers, parent)
     else let noted = if requested && worker == 0 then rt_write_all(2, data("neo: io_uring unavailable, serving with epoll\n"), 46) else noop() in
       rt_http_epoll_worker(listener, handler, control, worker, workers, parent)

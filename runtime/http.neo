@@ -96,12 +96,24 @@ fn rt_connection_token (headers : Arr u8 n, field:i64, token : Arr u8 m) -> bool
           i + m < n && (headers[i + m] == '\r' || headers[i + m] == ' ' || headers[i + m] == ',' || headers[i + m] == '\t'))
         yield found
 
+; Chunked queue reuse requires a regular HTTP/1.1 response with a body.
+; Check every Connection field, including repeated fields and token lists.
+private fn rt_queue_request(borrow headers:Arr u8 n)->bool
+  = let first=rt_next_line(headers,0) in
+    first>=11 && rt_match(headers,first-11," HTTP/1.1\r\n") &&
+    !rt_match(headers,0,"HEAD ") && !rt_match(headers,0,"CONNECT ") &&
+    loop(i:i64{i>=0}=first,ok=true) while ok && i<n
+      next(rt_next_line(headers,i),!rt_match_ci(headers,i,"connection:") ||
+        (!rt_connection_token(headers,i+11,"close") && !rt_connection_token(headers,i+11,"upgrade"))) yield ok
+
 ; Dense per-worker connection vector. Each state is 128 bytes:
 ; fd@0, input@8, have@16, output@24, length@32, sent@40, close@48,
 ; buffered-complete-work@56, request start ms@64, last progress ms@72,
 ; peer family (4, 6 or 0)@80, peer address@88 (16 bytes, IPv4 in the first 4),
 ; peer port@104, flags@112 (1: 100 Continue sent, 2: reading the body,
-; 4: timed out), bytes discarded while lingering@120.
+; 4: timed out, 8: queue reuse allowed, 16: reusable queue owns the socket).
+; @120 counts discarded bytes while lingering. For a reusable queue only,
+; it holds the stable job pointer while flushing the final chunk.
 ; close: 0 keep-alive, 1 close after the output, 2 async owner, 3 linger after
 ; the output (a refused request), 4 lingering: reading and discarding.
 ; Input and output buffers persist across requests. Times come from the
@@ -170,7 +182,8 @@ effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset :
       if body_bytes < 0 then rt_http_refuse(state, 400) else if body_bytes > 16777216 then rt_http_refuse(state, 413)
       else let total = header_bytes + body_bytes in
         if total > n - offset then rt_http_body_wait(state, headers, framing) else
-          let fresh = store_i64(state, 112, 0) in
+          let reuse = bit_and(load_i64(runtime_state(),1680),4)!=0 && rt_queue_request(headers) in
+          let fresh = store_i64(state, 112, if reuse then 8 else 0) in
           let context = store_ptr(runtime_state(), 1616, state) in
           let generation = store_i64(runtime_state(), 1624, wrapping_add(load_i64(runtime_state(), 1624), 1)) in
           let response = handler_call(handler, ptr_add(input, offset), total) in
@@ -253,7 +266,16 @@ effect fn rt_flush (state : ptr) -> unit
 effect fn rt_http_sent (state : ptr) -> unit
   = let reset = store_i64(state, 32, 0) in let rewound = store_i64(state, 40, 0) in
     let close = load_i64(state, 48) in
-    if close == 1 then rt_drop(state) else if close == 3 then rt_http_linger(state) else noop()
+    if close == 1 then rt_drop(state) else if close == 3 then rt_http_linger(state) else
+    if close!=2 || load_i64(state,112)!=16 || load_ptr(state,120)==null() then noop() else
+      let job=load_ptr(state,120) in
+      if load_i64(runtime_state(),1704)!=0 || rt_http_now()>=load_i64(job,40) then rt_drop(state) else
+      let released=rt_async_remove(job) in let cleared=store_ptr(state,120,null()) in
+      let reset_flags=store_i64(state,112,0) in let available=store_i64(state,48,0) in
+      ; The final write can complete in a timer tick with no new read
+      ; edge. Schedule any saved input through the existing batch path.
+      let restart=store_i64(state,64,rt_http_now()) in
+      store_i64(state,56,if load_i64(state,16)>0 then 1 else 0)
 
 ; A synchronous handler may explicitly take over its response transport. Drain
 ; earlier pipelined replies first, then mark this connection close-after-handler.
@@ -274,15 +296,22 @@ effect fn rt_http_stream_current(fd:i64,generation:i64) -> bool
 
 effect fn rt_http_generation() -> i64 = load_i64(runtime_state(),1624)
 
-cold effect fn rt_http_discard_async(state:ptr)->unit
-  = let scratch=stack_alloc(4096) in let received=rt_read(load_i64(state,0),scratch,4096) in
+; Keep pipelined input in order without dispatching the next handler
+; before the stream is complete. Enforce the ordinary request buffer limit.
+cold effect fn rt_http_read_async(state:ptr)->unit
+  = if load_i64(state,112)==16 then (
+      let have=load_i64(state,16) in let room=rt_http_input_room(state) in
+      let received=if room>0 then rt_read(load_i64(state,0),ptr_add(load_ptr(state,8),have),room) else 0 in
+      if received>0 then store_i64(state,16,have+received) else
+      if received<0 && rt_retry() then noop() else rt_drop(state))
+    else let scratch=stack_alloc(4096) in let received=rt_read(load_i64(state,0),scratch,4096) in
     if received==0 then rt_drop(state) else if received<0 && !rt_retry() then rt_drop(state) else noop()
 
 effect fn rt_step (state : ptr, events : i64, handler : ptr) -> unit
   = if events / 8 % 2 == 1 || events / 32 % 2 == 1 || load_i64(state,48)==2 && (events / 16 % 2==1 || bit_and(events,8192)!=0) then rt_drop(state) else
     if load_i64(state,48)==4 then (if events % 2 == 1 || events / 16 % 2 == 1 then rt_http_discard(state) else noop()) else
-    let discarded=if load_i64(state,48)!=2 || events%2!=1 then noop() else
-      rt_http_discard_async(state) in
+    let buffered=if load_i64(state,48)!=2 || events%2!=1 then noop() else
+      rt_http_read_async(state) in
     let flushed = if load_i64(state,0)>=0 && load_i64(state, 32) > 0 && events / 4 % 2 == 1 then rt_flush(state) else noop() in
     if load_i64(state, 0) < 0 then noop() else
       let prepared = if load_i64(state, 48)<2 && load_i64(state, 32) == 0 && load_i64(state, 16) > 0 then rt_prepare(state, handler) else noop() in

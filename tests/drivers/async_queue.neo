@@ -11,6 +11,40 @@ import "../../compiler/src/text.neo"
 effect fn queue_cancel(port:i64,borrow id:Arr u8 _)->bool
   = let result=nw_exchange(port,concat("POST /cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ",int_text(len(id)),"\r\n\r\n",id),2000) in
     result.ok && str_starts(result.value,"HTTP/1.1 202 ")
+fn queue_last()->Arr u8 _ = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+fn queue_ok(borrow r:NwResponse)->bool
+  = r.complete && r.status==200 && tx_equal(r.body,"ready\n") &&
+    tx_equal(nw_header(r.head,"connection"),"keep-alive")
+effect fn queue_reuse(port:i64)->bool
+  = let d=deadline_after(15000).value in using client=tcp_connect_ipv4("127.0.0.1",port,d) in
+    let get="GET /done HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+    ; A leaked lease would exhaust the two slots on the third request.
+    let serial=loop(i=0,ok=true) while ok && i<512 next(i+1,
+      let sent=socket_write(client,get,d) in let r=nw_read_response(client,"",d,false) in
+      sent.ok && !r.error && !r.closed && queue_ok(r.response) && len(r.response.rest)==0) yield ok in
+    let sent=socket_write(client,concat(get,get,queue_last()),d) in
+    let wire=nw_until_closed(client,d) in let a=nw_response(wire.value,false) in
+    let b=nw_response(a.rest,false) in let c=nw_response(b.rest,false) in
+    serial && sent.ok && wire.ok && queue_ok(a) && queue_ok(b) &&
+      c.complete && c.status==200 && tx_equal(c.body,"healthy") && len(c.rest)==0
+effect fn queue_no_reuse(port:i64,borrow fields:Arr u8 _)->bool
+  = let reply=nw_exchange(port,concat("GET /done HTTP/",fields,"\r\n",queue_last()),2000) in
+    let r=nw_response(reply.value,false) in
+    reply.ok && r.complete && r.status==200 && tx_equal(nw_header(r.head,"connection"),"close") &&
+      tx_equal(r.body,"ready\n") && len(r.rest)==0
+effect fn queue_timeout(port:i64)->bool
+  = let reply=nw_exchange(port,concat("GET /expire HTTP/1.1\r\nHost: localhost\r\n\r\n",queue_last()),2000) in
+    reply.ok && nw_ends(reply.value,"6\r\nready\n\r\n") && !nw_contains(reply.value,"healthy") &&
+      !queue_cancel(port,nw_header(nw_lower(reply.value),"x-queue"))
+; The next request arrives after the stream header but before its producer wakes.
+effect fn queue_follow(port:i64)->bool
+  = let d=deadline_after(4000).value in using s=tcp_connect_ipv4("127.0.0.1",port,d) in
+    let start=socket_write(s,"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",d) in
+    let first=nw_read_until(s,"ready\n",d) in let sent=socket_write(s,queue_last(),d) in
+    let tail=nw_until_closed(s,d) in let a=nw_response(concat(first,tail.value),false) in
+    let b=nw_response(a.rest,false) in
+    start.ok && sent.ok && tail.ok && a.complete && tx_equal(a.body,"ready\none\ntwo\n") &&
+      b.complete && b.status==200 && tx_equal(b.body,"healthy") && len(b.rest)==0
 effect fn queue_check(port:i64)->bool
   = let d=deadline_after(5000).value in
     using a=tcp_connect_ipv4("127.0.0.1",port,d) in
@@ -21,10 +55,12 @@ effect fn queue_check(port:i64)->bool
     let available=nw_get_is(port,"/health",200,"healthy") && nw_get_is(port,"/idle",503,"full") in
     let id=nw_header(nw_lower(first),"x-queue") in let stopped=queue_cancel(port,id) in
     let end=nw_drain(a,d) in
-    let stream=nw_exchange(port,"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",2000) in
+    let stream=queue_follow(port) in
     let closed=queue_cancel(port,nw_header(nw_lower(second),"x-queue")) in let rest=nw_drain(b,d) in
     x.ok && y.ok && available && stopped && closed && nw_contains(end,"cancelled\n") && nw_contains(rest,"cancelled\n") &&
-      stream.ok && nw_contains(stream.value,"one\n\r\n4\r\ntwo\n") && nw_ends(stream.value,"0\r\n\r\n") && !queue_cancel(port,id)
+      stream && !queue_cancel(port,id) && queue_reuse(port) &&
+      queue_no_reuse(port,"1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nConnection: x, ClOsE\r\n") &&
+      queue_no_reuse(port,"1.0\r\nConnection: keep-alive\r\n") && queue_timeout(port)
 effect fn main()->unit
   = let tools=dv_tools() in let dir=dv_temp("async-queue") in let binary=pt_join(dir,"queue-server") in
     let built=dv_build(tools,pt_join(tools.here,"../fixtures/queue_server.neo"),binary,md_words()) in
