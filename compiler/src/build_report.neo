@@ -81,7 +81,7 @@ effect(fs,time) fn br_print(borrow m:Mods, borrow stages:BrStages, borrow linked
       ",\"llvm_passes\":",json_encode(br_remarks(linked.remarks)),"},\"allow_unproven\":",if allow_unproven then "true" else "false",
       ",\"sources\":",br_sources(m),",\"parallel_regions\":",regions,",\"build_stages\":{\"parse_seconds\":",br_phase(stages.started,stages.parsed),
       ",\"elaborate_seconds\":",br_phase(stages.parsed,stages.elaborated),",\"check_seconds\":",br_phase(stages.staged,stages.checked),
-      ",\"lower_seconds\":",br_phase(stages.checked-(stages.staged-stages.elaborated),stages.lowered),"},\"build\":{\"cache\":\"disabled\",\"compile_seconds\":",
+      ",\"lower_seconds\":",br_phase(stages.checked-(stages.staged-stages.elaborated),stages.lowered),"},\"build\":{\"cache\":",json_quote(linked.cache),",\"compile_seconds\":",
       br_seconds(linked.compile_ns),",\"link_seconds\":",br_seconds(linked.link_ns),",\"llvm_seconds\":",
       br_seconds(linked.compile_ns+linked.link_ns),",\"total_seconds\":",br_phase(stages.started,now),"}",
       if len(library)==0 then "" else concat(",\"native_libraries\":",library),"}\n"))

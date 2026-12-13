@@ -245,11 +245,11 @@ effect fn cli_build(borrow root:Arr u8 _, borrow path:Arr u8 _, borrow opts:CliO
       let tmp=env_get("TMPDIR") in
       let output=pt_abspath(pt_join(if tmp.present && len(tmp.value)>0 then tmp.value else "/tmp",
         concat("neo-run-",tx_hex_bytes(tx_empty(),random.value)))) in
-      let linked=bd_link_profile(config,ir,prepared.bytes,output,false) in
+      let linked=bd_link_cached(config,ir,prepared.bytes,output,false,if caching then opts.cache_dir else "",opts.no_cache) in
       let status=cli_launch(output,opts.args) in let removed=fs_remove(output) in process_exit(status)
     else let output=if len(opts.output)>0 then opts.output else cli_output(path) in
     if !io_path_valid(output) || tx_equal(pt_realpath(output),pt_realpath(path)) then bd_error("invalid output path") else
-    let output=pt_abspath(output) in let linked=bd_link_profile(config,ir,prepared.bytes,output,opts.report) in
+    let output=pt_abspath(output) in let linked=bd_link_cached(config,ir,prepared.bytes,output,opts.report,if caching then opts.cache_dir else "",opts.no_cache) in
     if !opts.report then noop() else
     let stages=BrStages { started=started,parsed=parsed,elaborated=elaborated,staged=staged,checked=checked,lowered=lowered } in
     let shown=br_print(m,stages,linked,config,output,opts.dev,opts.allow_unproven,if caching then lc_report(prepared) else "",ir,rg_report(ir)) in noop()

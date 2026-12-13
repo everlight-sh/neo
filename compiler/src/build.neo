@@ -145,7 +145,7 @@ fn md_words_append(move args:Arr Arr u8 _ _, borrow extra:Arr Arr u8 _ _) -> Arr
 
 ; undefined: what `nm -u` printed for the executable, when scanned (a
 ; profiled build whose nm ran), as the reference compiler reports it.
-type BdLink = { compile_ns:i64, link_ns:i64, remarks:Arr u8 _, digest:Arr u8 _, undefined:Arr u8 _, scanned:bool }
+type BdLink = { cache:Arr u8 _, compile_ns:i64, link_ns:i64, remarks:Arr u8 _, digest:Arr u8 _, undefined:Arr u8 _, scanned:bool }
 
 effect(time) fn bd_clock() -> i64 = monotonic_ns().value
 fn bd_elapsed(start:i64, finish:i64) -> i64 = if finish<start then 0 else finish-start
@@ -159,8 +159,44 @@ effect(fs) fn bd_file_digest(borrow path:Arr u8 _) -> BytesResult
     let closed=file_close(opened.value) in
     if !closed.ok && result.ok then bytes_error(closed.error.code,closed.error.message,0) else result
 
+effect(fs) fn bd_read_object(borrow path:Arr u8 _) -> BytesResult
+  = let opened=file_open(path,0) in
+    if !opened.ok then bytes_error(opened.error.code,opened.error.message,0) else
+    let chunks=loop (part=file_read_chunk(opened.value,65536), pieces=md_words())
+      while part.ok && len(part.value)>0 next (file_read_chunk(opened.value,65536),push(pieces,part.value))
+      yield if part.ok then bytes_ok(str_concat_parts(pieces)) else part in
+    let closed=file_close(opened.value) in
+    if !closed.ok && chunks.ok then bytes_error(closed.error.code,closed.error.message,0) else chunks
+
+; A prepared build can reuse the application object only for identical IR.
+; Keep a single atomic snapshot of its bytes and optimization remarks. Always
+; relink against the currently checked dependency object and rescan the result.
+type BdSnapshot = { object:Arr u8 _, remarks:Arr u8 _ }
+effect(fs,unsafe) fn bd_application_cache(borrow config:BdConfig, borrow ir:Arr u8 _, borrow cache:Arr u8 _, profile:bool) -> Arr u8 _
+  = if len(cache)==0 || tx_equal(config.cpu,"native") then "" else
+    let tool=bd_tool_identity(config.clang) in if len(tool)==0 then "" else
+    let identity=concat("neo-application-v1\0",tool,"\0",config.target,"\0",bd_profile(config),
+      if profile then "\0report\0" else "\0plain\0",sha256(ir)) in
+    pt_join(pt_realpath(cache),concat("app-",tx_hex_bytes("",sha256(identity))))
+
+effect(fs) fn bd_restore(borrow path:Arr u8 _) -> BdSnapshot
+  = let empty=BdSnapshot {object="",remarks=""} in
+    if len(path)==0 then empty else let record=bd_read_object(path) in
+    if !record.ok || len(record.value)<=40 then empty else
+    let bytes=record.value in let n=len(bytes) in let size=byte_read_le(bytes,32,8) in
+    if size<=0 || size>n-40 || !tx_equal(pt_slice(bytes,0,32),sha256(concat(pt_tail(path),pt_slice(bytes,32,n)))) then empty else
+    BdSnapshot {object=pt_slice(bytes,40,40+size),remarks=pt_slice(bytes,40+size,n)}
+
+effect(fs,process) fn bd_store(borrow path:Arr u8 _, borrow object:Arr u8 _, borrow remarks:Arr u8 _) -> unit
+  = let read=bd_read_object(object) in if !read.ok || len(read.value)==0 then noop() else
+    let body=concat(byte_write_le("00000000",0,len(read.value),8),read.value,remarks) in
+    let saved=fs_atomic_replace(path,concat(sha256(concat(pt_tail(path),body)),body)) in noop()
+
 effect(process,fs,env,time,unsafe) fn bd_link_profile(borrow config:BdConfig, borrow ir:Arr u8 _, borrow library:Arr u8 _, borrow output:Arr u8 _, profile:bool) -> BdLink
-  = let empty=BdLink { compile_ns=0,link_ns=0,remarks="",digest="",undefined="",scanned=false } in
+  = bd_link_cached(config,ir,library,output,profile,"",false)
+
+effect(process,fs,env,time,unsafe) fn bd_link_cached(borrow config:BdConfig, borrow ir:Arr u8 _, borrow library:Arr u8 _, borrow output:Arr u8 _, profile:bool, borrow cache:Arr u8 _, force:bool) -> BdLink
+  = let empty=BdLink { cache="disabled",compile_ns=0,link_ns=0,remarks="",digest="",undefined="",scanned=false } in
     let entropy=random_bytes(16) in if !entropy.ok then let failed=bd_error(entropy.error.message) in empty else
     let parent=pt_head(output) in let stage=pt_join(parent,concat(".neo-link-",tx_hex_bytes(tx_empty(),entropy.value))) in
     let created=fs_mkdir(stage) in if !created.ok then let failed=bd_error(concat("cannot create build directory: ",created.error.message)) in empty else
@@ -170,19 +206,23 @@ effect(process,fs,env,time,unsafe) fn bd_link_profile(borrow config:BdConfig, bo
     let dependency=pt_join(stage,if tx_equal(name,"dependency.o") then "library.o" else "dependency.o") in
     let remark_file=pt_join(stage,if tx_equal(name,"optimization.yaml") then "remarks.yaml" else "optimization.yaml") in
     let binary=pt_join(stage,name) in
-    let saved=fs_write(source,ir) in
+    let cached=bd_application_cache(config,ir,cache,profile) in
+    let snapshot=bd_restore(if force then "" else cached) in
+    let hit=len(snapshot.object)>0 in
+    let saved=if hit then fs_write(object,snapshot.object) else fs_write(source,ir) in
     let prepared=if len(library)==0 then int_ok(0) else fs_write(dependency,library) in
     let libraries=if len(library)==0 then md_words() else push(md_words(),dependency) in
     let started=bd_clock() in
-    ; A profiled build times the two steps apart. Any other build tries one
+    ; Profiled and cached builds separate the steps. Other builds try one
     ; run first, and repeats it as two to say which step failed.
-    let direct=if profile || !saved.ok || !prepared.ok then 1
+    let direct=if len(cached)>0 || profile || !saved.ok || !prepared.ok then 1
       else bd_exit_code(bd_run(config.clang,bd_build_arguments(config,source,libraries,binary),false,true).status) in
-    let compiled=if direct==0 then 0 else if saved.ok && prepared.ok then bd_exit_code(bd_execute(config.clang,bd_compile_arguments(config,source,object,if profile then remark_file else ""),false).status) else 1 in
+    let compiled=if direct==0 || hit then 0 else if saved.ok && prepared.ok then bd_exit_code(bd_execute(config.clang,bd_compile_arguments(config,source,object,if profile then remark_file else ""),false).status) else 1 in
     let after_compile=bd_clock() in
-    let linked=if direct==0 then 0 else if compiled==0 then bd_exit_code(bd_execute(config.clang,bd_link_arguments(config,object,libraries,binary),false).status) else 1 in
+    let linked=if !saved.ok || !prepared.ok then 1 else if direct==0 then 0 else if compiled==0 then bd_exit_code(bd_execute(config.clang,bd_link_arguments(config,object,libraries,binary),false).status) else 1 in
     let finished=bd_clock() in
-    let remarks=if profile && compiled==0 then fs_read(remark_file).value else "" in
+    let remarks=if hit then snapshot.remarks else if profile && compiled==0 then fs_read(remark_file).value else "" in
+    let stored=if linked==0 && !hit && len(cached)>0 then bd_store(cached,object,remarks) else noop() in
     let digest=if profile && linked==0 then bd_file_digest(binary).value else "" in
     let symbols=if profile && linked==0 then bd_undefined_symbols(config,binary) else BdScan { ok=false, output="" } in
     let published=if linked==0 then fs_rename(binary,output) else int_error(5,if compiled!=0 then "Clang could not compile the LLVM IR" else "Clang could not link the executable",0) in
@@ -195,7 +235,8 @@ effect(process,fs,env,time,unsafe) fn bd_link_profile(borrow config:BdConfig, bo
     else if !prepared.ok then bd_error(concat("cannot stage the dependency object: ",prepared.error.message))
     else if !published.ok then bd_error(published.error.message)
     else if !removed_stage.ok then bd_error(concat("could not remove build directory: ",removed_stage.error.message)) else noop() in
-    BdLink { compile_ns=bd_elapsed(started,after_compile),link_ns=bd_elapsed(after_compile,finished),remarks=remarks,digest=digest,
+    BdLink { cache=if hit then "hit" else if len(cached)>0 then "miss" else "disabled",
+      compile_ns=if hit then 0 else bd_elapsed(started,after_compile),link_ns=bd_elapsed(after_compile,finished),remarks=remarks,digest=digest,
       undefined=symbols.output,scanned=symbols.ok }
 
 ; What `nm -u` prints for a linked executable, run quietly: nm on the PATH,

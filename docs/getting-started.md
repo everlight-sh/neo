@@ -310,7 +310,12 @@ native object for the dependency closure. `--library-root` can be repeated.
 The object cache keys include dependency sources, generated IR and ABI, the
 target, Clang, and optimization level. The compiler verifies artifact hashes
 before linking and checks the source program on every build. `--no-cache`
-rebuilds the prepared object. Prepared libraries require fully checked code.
+rebuilds both objects. Prepared builds also keep a separate application object
+when the generated LLVM IR, target, optimization settings, tool identity and
+report mode match. A build still relinks against the current dependencies.
+The report shows application reuse in `build.cache` and dependency reuse in
+`native_libraries.cache`. Application reuse is disabled for `--cpu native`.
+Use a private cache directory. Prepared libraries require fully checked code.
 The short pure functions of the object that a program calls are also lowered
 into the program, where LLVM expands them in place, so a helper such as
 `int_text` is as fast as when the library is built with the program.

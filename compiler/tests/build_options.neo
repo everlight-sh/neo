@@ -10,10 +10,11 @@
 ;                 effect and ownership errors still fail with --allow-unproven;
 ;   prepared      --library-cache/--library-root: a cold build misses, a warm
 ;                 one hits with an identical binary, another application reuses
-;                 the object, the cached objects hold no application code, a
+;                 the object, the library holds no application code, a
 ;                 corrupt object is rebuilt under the same key, and a changed
 ;                 dependency gets a new key.
 import "std:fs"
+import "std:strings"
 import "std:io"
 import "std:json"
 import "../../tests/support/driver.neo"
@@ -82,13 +83,13 @@ effect fn bo_experimental(borrow t:BoTools, borrow dir:Arr u8 _) -> unit
     bo_rejected(t,dir,concat("resource type Item={count:i64} drop dispose\neffect fn dispose(move item:Item)->unit=noop()\n",
       "effect fn main()->i64=using item=Item {count=1} in let done=dispose(item) in item.count"))
 
-type BoCached = { libraries:Json, digest:Arr u8 _ }
+type BoCached = { application:Arr u8 _, libraries:Json, digest:Arr u8 _ }
 effect fn bo_cached(borrow t:BoTools, borrow base:Arr u8 _, borrow source:Arr u8 _, borrow expected:Arr u8 _) -> BoCached
   = let binary=concat(pt_slice(source,0,len(source)-4),".out") in
     let flags=push(push(push(push(push(md_words(),"--report"),"--library-cache"),pt_join(base,"objects")),"--library-root"),pt_join(base,"dep.neo")) in
     let report=bo_json(bo_built(t,source,binary,flags)) in
     let a=dv_expect(tx_equal(bo_execute(binary,"41"),expected),concat(source," printed the wrong value")) in
-    BoCached { libraries=bo_at(report,"native_libraries"), digest=bo_text(bo_at(report,"binary_sha256")) }
+    BoCached { application=bo_text(bo_at(bo_at(report,"build"),"cache")), libraries=bo_at(report,"native_libraries"), digest=bo_text(bo_at(report,"binary_sha256")) }
 fn bo_cache(borrow c:BoCached) -> Arr u8 _ = bo_text(bo_at(c.libraries,"cache"))
 fn bo_key(borrow c:BoCached) -> Arr u8 _ = bo_text(bo_at(c.libraries,"key"))
 
@@ -99,6 +100,8 @@ effect fn bo_prepared(borrow t:BoTools, borrow base:Arr u8 _) -> unit
     let c=ru_write(two,concat("import \"dep.neo\"\nfn main(n:i64)->i64=inc(n)+delta()\n",
       "fn delta()->i64=10\nfn marker()->Arr u8 _=\"APPLICATION_SENTINEL\"\n")) in
     let first=bo_cached(t,base,one,"42\n") in let again=bo_cached(t,base,one,"42\n") in let across=bo_cached(t,base,two,"52\n") in
+    let checked=dv_expect(tx_equal(first.application,"miss") && tx_equal(again.application,"hit") &&
+      tx_equal(across.application,"miss"),"application cache must distinguish different program IR") in
     let d=dv_expect(tx_equal(first.digest,again.digest),"a warm prepared build produced a different binary") in
     let e=dv_expect(tx_equal(bo_cache(first),"miss") && tx_equal(bo_cache(again),"hit") && tx_equal(bo_cache(across),"hit"),
       concat("prepared caches: ",bo_cache(first),", ",bo_cache(again),", ",bo_cache(across))) in
@@ -106,6 +109,14 @@ effect fn bo_prepared(borrow t:BoTools, borrow base:Arr u8 _) -> unit
     let artifacts=bo_text(bo_at(first.libraries,"directory")) in
     let g=dv_expect(!ru_contains(dv_read(pt_join(artifacts,"library.ll")),"APPLICATION_SENTINEL") &&
       !ru_contains(dv_read(pt_join(artifacts,"library.o")),"APPLICATION_SENTINEL"),"the prepared library holds application code") in
+    let folder=pt_join(base,"objects") in let entries=fs_list(folder).entries in
+    let broken=loop(i=0,total=0) while i<len(entries) next(i+1,
+      check i>=0 && i<len(entries) in let name=entries[i].name in
+      if !str_starts(name,"app-") then total else
+        let wrote=ru_write(pt_join(folder,name),"corrupt") in total+1) yield total in
+    let rebuilt=bo_cached(t,base,one,"42\n") in
+    let repair=dv_expect(broken==2 && tx_equal(rebuilt.application,"miss") && tx_equal(rebuilt.digest,first.digest),
+      "a corrupt application snapshot was not rebuilt") in
     let h=ru_write(pt_join(artifacts,"library.o"),"corrupt") in
     let repaired=bo_cached(t,base,two,"52\n") in
     let i=dv_expect(tx_equal(bo_cache(repaired),"miss") && tx_equal(bo_key(repaired),bo_key(first)),"a corrupt prepared object was not rebuilt under its key") in

@@ -85,22 +85,13 @@ fn lc_sources(borrow m:Mods, borrow selected:Arr i64 _) -> Arr u8 _
         sha256_stream_add(hash,concat(md_path(m,i),"\0",lc_digest(md_word(m.sources,i)),"\n"))) yield hash in
     tx_hex_bytes(tx_empty(),sha256_stream_finish(state))
 
-effect(fs) fn lc_object(borrow path:Arr u8 _) -> BytesResult
-  = let opened=file_open(path,0) in
-    if !opened.ok then bytes_error(opened.error.code,opened.error.message,0) else
-    let chunks=loop (part=file_read_chunk(opened.value,65536), pieces=md_words())
-      while part.ok && len(part.value)>0 next (file_read_chunk(opened.value,65536),push(pieces,part.value))
-      yield if part.ok then bytes_ok(str_concat_parts(pieces)) else part in
-    let closed=file_close(opened.value) in
-    if !closed.ok && chunks.ok then bytes_error(closed.error.code,closed.error.message,0) else chunks
-
 effect(fs) fn lc_read(borrow directory:Arr u8 _, borrow identity:Arr u8 _) -> Arr u8 _
   = let manifest=fs_read(pt_join(directory,"manifest.json")) in
     if !manifest.ok then "" else let parsed=json_parse(manifest.value) in
     if !parsed.ok || !tx_equal(pk_text(parsed.value,"identity"),identity) then "" else
     let ir=bd_file_digest(pt_join(directory,"library.ll")) in
     if !ir.ok || !tx_equal(ir.value,pk_text(parsed.value,"ir_sha256")) then "" else
-    let binary=lc_object(pt_join(directory,"library.o")) in
+    let binary=bd_read_object(pt_join(directory,"library.o")) in
     if !binary.ok || !tx_equal(lc_digest(binary.value),pk_text(parsed.value,"object_sha256")) then "" else binary.value
 
 effect fn lc_compile(borrow config:BdConfig, borrow cache:Arr u8 _, borrow ir:Arr u8 _) -> BytesResult
@@ -111,7 +102,7 @@ effect fn lc_compile(borrow config:BdConfig, borrow cache:Arr u8 _, borrow ir:Ar
     let written=fs_write(source,ir) in
     let status=if written.ok then bd_exit_code(bd_execute(config.clang,bd_compile_arguments(config,source,object,""),false).status) else 1 in
     let artifact=if !written.ok then bytes_error(written.error.code,written.error.message,0)
-      else if status==0 then lc_object(object) else bytes_error(5,"Clang could not prepare the dependency object",0) in
+      else if status==0 then bd_read_object(object) else bytes_error(5,"Clang could not prepare the dependency object",0) in
     let clean_source=fs_remove(source) in let clean_object=fs_remove(object) in let removed=fs_rmdir(stage) in
     if artifact.ok && !removed.ok then bytes_error(removed.error.code,removed.error.message,0) else artifact
 
@@ -159,7 +150,7 @@ effect fn lc_recall(borrow path:Arr u8 _, borrow note:Arr u8 _) -> LcArtifact
     let directory=pt_join(pt_realpath(path),key) in
     let manifest=fs_read(pt_join(directory,"manifest.json")) in if !manifest.ok then none else
     let parsed=json_parse(manifest.value) in if !parsed.ok then none else
-    let binary=lc_object(pt_join(directory,"library.o")) in
+    let binary=bd_read_object(pt_join(directory,"library.o")) in
     if !binary.ok || len(binary.value)==0 || !tx_equal(lc_digest(binary.value),pk_text(parsed.value,"object_sha256")) then none
     else LcArtifact { bytes=binary.value,key=key,directory=directory,hit=true,compile_ns=0,threads=pk_text(parsed.value,"threads") }
 effect fn lc_remember(borrow note:Arr u8 _, borrow key:Arr u8 _) -> unit
