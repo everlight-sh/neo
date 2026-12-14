@@ -24,7 +24,9 @@ type CgValue = { ty:i64, elem:i64, depth:i64, record:i64, operand:Arr u8 _ }
 ; i - c cannot overflow (cg_index_step), so they need no check.
 ; lazy, depth: a let that is read where it is needed (cg_deferred_let): the
 ; expression it names (else -1) and how many bindings were in scope there.
-type CgBinding = { name:i64, value:CgValue, live:Arr u8 _, moves:Arr i64 _, parts:Arr i64 _, unique:Arr u8 _, ranged:bool, floor:i64,
+; address is the immutable incoming slot of an indirect parameter. Only
+; bindings from this function's parameter list can refer to these slots.
+type CgBinding = { name:i64, value:CgValue, address:Arr u8 _, live:Arr u8 _, moves:Arr i64 _, parts:Arr i64 _, unique:Arr u8 _, ranged:bool, floor:i64,
                    lazy:i64, depth:i64 }
 type CgState = { text:Arr u8 _, globals:Arr u8 _, allocas:Arr u8 _, serial:i64, block:i64, value:CgValue, error:i64,
                  function:i64, name:Arr u8 _, line:i64, target:Arr u8 _, views:bool, runtime:bool,
@@ -192,7 +194,7 @@ fn cg_copy_array(move s:CgState, borrow array:CgValue, borrow target:CgValue, bo
     if !cg_managed(element) then s else cg_write(s,concat("  call void @neo.visit.elements(ptr ",destination,", ptr ",
       cg_slot_symbol(element,true),", i64 ",cg_stride(element),", i64 ",length,")\n"))
 
-fn cg_bind(name:i64, borrow value:CgValue) -> CgBinding = CgBinding { name=name, value=value, live=tx_empty(), moves=tx_ints(), parts=tx_ints(), unique=tx_empty(), ranged=false, floor= -1, lazy= -1, depth=0 }
+fn cg_bind(name:i64, borrow value:CgValue) -> CgBinding = CgBinding { name=name, value=value, address=tx_empty(), live=tx_empty(), moves=tx_ints(), parts=tx_ints(), unique=tx_empty(), ranged=false, floor= -1, lazy= -1, depth=0 }
 fn cg_bind_index(borrow m:Mods, n:Node, borrow iterator:Arr u8 _) -> CgBinding
   = let low=md_node(m,n.b) in
     cg_bind(n.a,cg_value(n_t_i64(),iterator)) with { ranged=true, floor=if low.kind==n_num() && low.b==0 && low.a>=0 then low.a else -1 }
@@ -256,10 +258,35 @@ fn cg_counted(borrow m:Mods, borrow value:CgValue) -> bool
     let fields=md_node(m,value.record).b in
     loop (i=0, found=false) while !found && i<ast_list_len(m.ast,fields)
       next (i+1,cg_counted(m,cg_field_type(m,fields,i))) yield found
+
+; Natural layouts of the unpacked LLVM types on Neo's 64-bit targets.
+; Arrays are descriptors. Do not follow the element type (it may recur).
+; Only the threshold decision is needed. Stop once the prefix reaches it.
+fn cg_indirect_threshold() -> i64 = 128
+type CgFootprint = { bytes:i64, alignment:i64 }
+fn cg_round_size(size:i64, alignment:i64) -> i64
+  = check alignment>=1 && alignment<=8 in (size+alignment-1)/alignment*alignment
+fn cg_footprint(borrow m:Mods, borrow v:CgValue) -> CgFootprint
+  = if v.ty!=n_t_rec() || v.record<0 then
+      let size=if v.ty==n_t_bool() || v.ty==n_t_unit() || v.ty==n_t_u8() then 1 else if v.ty==n_t_u16() then 2
+        else if v.ty==n_t_i32() || v.ty==n_t_u32() then 4 else if v.ty==n_t_ref() then 16 else if v.ty==n_t_arr() then 32 else 8 in
+      CgFootprint { bytes=size, alignment=if size>8 then 8 else size }
+    else let fields=md_node(m,v.record).b in
+      loop (i=0, layout=CgFootprint { bytes=0,alignment=1 }) while i<ast_list_len(m.ast,fields) && layout.bytes<cg_indirect_threshold()
+        next (i+1,let part=cg_footprint(m,cg_field_type(m,fields,i)) in
+          CgFootprint { bytes=cg_round_size(layout.bytes,part.alignment)+part.bytes,
+            alignment=if part.alignment>layout.alignment then part.alignment else layout.alignment })
+        yield layout with { bytes=cg_round_size(layout.bytes,layout.alignment) }
+fn cg_large_record(borrow m:Mods, borrow v:CgValue) -> bool
+  = v.ty==n_t_rec() && v.record>=0 && cg_footprint(m,v).bytes>=cg_indirect_threshold()
 ; A parameter written without `move` or `borrow` that its function hands on is
 ; owned as if it were `move` (m.handed, cg_handed).
 fn cg_parameter_lent(borrow m:Mods, id:i64) -> bool
-  = let p=md_node(m,id) in p.f!=1 && cg_counted(m,cg_declaration(m,p.b)) && tx_byte(m.handed,id)!=1
+  = let p=md_node(m,id) in p.f!=1 && tx_byte(m.handed,id)!=1 &&
+    (let v=cg_declaration(m,p.b) in cg_counted(m,v) || (p.f==2 && cg_large_record(m,v)))
+fn cg_indirect_parameter(borrow m:Mods, id:i64) -> bool
+  = let p=md_node(m,id) in md_node(m,p.b).kind==n_t_rec() && cg_parameter_lent(m,id) &&
+    md_resource_type(m,p.b)<0 && cg_large_record(m,cg_declaration(m,p.b))
 ; Handed parameters. When every path through a function hands a parameter on
 ; (its plan takes it: a result, a loop's initial value, a push or set operand,
 ; an argument for an owning parameter), lending it would make the callee
@@ -296,15 +323,43 @@ fn cg_lends(borrow m:Mods, f:Node) -> bool
 fn cg_lent_symbol(borrow m:Mods, id:i64) -> Arr u8 _
   = let symbol=cg_symbol(m,id) in let size=len(symbol) in
     if size>1 && tx_byte(symbol,size-1)==34 then concat(pt_slice(symbol,0,size-1),".lent\"") else concat(symbol,".lent")
-fn cg_lent_arguments(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, f:Node, list:i64) -> CgReads
-  = loop (i=0, a=CgReads { state=s, values=arr(j in 0..0) cg_unit(), owned=tx_ints() })
+; Forward the caller's slot, including projections into a nested record.
+; A field taken out of an owner or a temporary still uses the normal read
+; and release plan. Its address can never escape this synchronous call.
+fn cg_projection(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, id:i64) -> CgState
+  = let n=md_node(m,id) in
+    if n.kind==n_var() then
+      let b=cg_binding(env,cg_binding_index(m,env,n.a)) in s with { value=b.value with { operand=b.address } }
+    else if n.kind!=n_field() then s with { value=cg_unit() with { operand=tx_empty() } }
+    else let base=cg_projection(m,env,s,n.a) in if len(base.value.operand)==0 then base else
+      let fields=md_node(m,base.value.record).b in let index=cg_field_index(m,fields,n.b) in
+      cg_ins_value(base,cg_field_type(m,fields,index),concat("getelementptr ",cg_type_of(base.value),", ptr ",base.value.operand,", i32 0, i32 ",int_text(index)))
+
+; Allocate once in the entry block, even when the call occurs in a loop.
+; The store belongs at the call site and is distinct for each argument.
+fn cg_slot_store(borrow slot:Arr u8 _, borrow v:CgValue) -> Arr u8 _
+  = concat("  store ",cg_typed(v),", ptr ",slot,"\n")
+fn cg_address(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, id:i64, borrowed:bool) -> CgState
+  = let v=s.value in
+    let path=if borrowed then cg_projection(m,env,s,id) else s with { value=cg_value(n_t_ptr(),"") } in
+    if len(path.value.operand)>0 then path with { value=cg_value(n_t_ptr(),path.value.operand) } else
+    let slot=cg_reg(path.serial) in
+    cg_write(path with { serial=path.serial+1, value=cg_value(n_t_ptr(),slot),
+      allocas=concat(path.allocas,"  ",slot," = alloca ",cg_type_of(v),"\n") },cg_slot_store(slot,v))
+
+; Keep owned temporaries as aggregates for cleanup, independently of
+; whether the call operand is an SSA value or the address of a slot.
+type CgCallArgs = { state:CgState, values:Arr CgValue _, release:Arr CgValue _ }
+fn cg_lent_arguments(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, f:Node, list:i64) -> CgCallArgs
+  = loop (i=0, a=CgCallArgs { state=s, values=arr(j in 0..0) cg_unit(), release=arr(j in 0..0) cg_unit() })
       while a.state.error<0 && i<ast_list_len(m.ast,list)
-      next (i+1,let id=ast_list_at(m.ast,list,i) in
-        if i<ast_list_len(m.ast,f.b) && cg_parameter_lent(m,ast_list_at(m.ast,f.b,i)) then
-          let read=cg_read(m,fns,env,a.state,id) in
-          CgReads { state=read.state, values=push(a.values,read.state.value), owned=push(a.owned,if read.borrowed then 0 else 1) }
+      next (i+1,let id=ast_list_at(m.ast,list,i) in let param=ast_list_at(m.ast,f.b,i) in
+        if cg_parameter_lent(m,param) then
+          let read=cg_read(m,fns,env,a.state,id) in let value=read.state.value in
+          let arg=if read.state.error<0 && cg_indirect_parameter(m,param) then cg_address(m,env,read.state,id,read.borrowed) else read.state in
+          CgCallArgs { state=arg, values=push(a.values,arg.value), release=if read.borrowed then a.release else push(a.release,value) }
         else let lowered=cg_expr(m,fns,env,a.state,id) in
-          CgReads { state=lowered, values=push(a.values,lowered.value), owned=push(a.owned,0) }) yield a
+          CgCallArgs { state=lowered, values=push(a.values,lowered.value), release=a.release }) yield a
 
 ; Ownership plans. An owned binding (a computed let value, a parameter the
 ; callee owns, a loop state) is retained at each use and released when its
@@ -1433,7 +1488,7 @@ fn cg_direct(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, mo
     if callee<0 || !cg_supported(result) then s with { error=id } else
     let f=md_node(m,callee) in let lends=cg_lends(m,f) in
     let args=if lends then cg_lent_arguments(m,fns,env,s,f,n.b) else
-      let owned=cg_arguments(m,fns,env,s,n.b,false) in CgReads { state=owned.state, values=owned.values, owned=tx_ints() } in
+      let owned=cg_arguments(m,fns,env,s,n.b,false) in CgCallArgs { state=owned.state, values=owned.values, release=arr(j in 0..0) cg_unit() } in
     if args.state.error>=0 then args.state else
     let signature=if ast_flag(f,fl_variadic()) then concat(" (",cg_abi_types(m,f),")") else "" in
     let s=loop (i=0, out=args.state) while i<ast_list_len(m.ast,f.b)
@@ -1445,7 +1500,7 @@ fn cg_direct(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, mo
     let call=concat("call ",cg_return(result),signature," ",target,"(",first,cg_arg_text(args.values),")") in
     let called=if result.ty==n_t_unit() then cg_write(s with { value=cg_unit() },concat("  ",call,"\n")) else
       cg_ins_value(s,result,call) in
-    cg_release_owned(called,args.values,args.owned)
+    loop (i=0, out=called) while i<len(args.release) next (i+1,cg_release(out,cg_arg(args.release,i))) yield out
 
 ; Text built in place (fuse.neo). A concat with a part that is the word
 ; pattern, or a call of a function with a word or an appending copy, is
@@ -3421,21 +3476,31 @@ fn cg_preconditions(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBindin
         loop (j=0, checked=code) while checked.error<0 && j<ast_list_len(m.ast,param.c)
           next (j+1,let predicate=ast_list_at(m.ast,param.c,j) in
             cg_assertion(m,fns,env,checked,predicate,cg_show(m,predicate),true)) yield checked) yield code
-; The owning entry of a lending function: it forwards its arguments, then
-; releases those the lowered body only borrowed.
 ; Whether text has at most limit lines.
 fn cg_short(borrow text:Arr u8 _, limit:i64) -> bool
   = loop (i=0, lines=0) while i<len(text) && lines<=limit
       next (i+1,lines+(if tx_byte(text,i)==10 then 1 else 0)) yield lines<=limit
 
+; The public/owning signature retains its ordinary aggregate parameters.
+; Use the same parameter spelling for hidden definitions and imports.
+fn cg_input(i:i64) -> Arr u8 _ = concat("%in.",int_text(i))
+fn cg_body_parameter(borrow address:Arr u8 _, borrow normal:Arr u8 _) -> Arr u8 _
+  = if len(address)>0 then concat("ptr nocapture readonly ",address) else normal
+type CgForward = { setup:Arr u8 _, args:Arr u8 _ }
+; The owning entry of a lending function: it forwards its arguments, then
+; releases those the lowered body only borrowed.
 fn cg_owning_wrapper(borrow m:Mods, f:Node, borrow linkage:Arr u8 _, borrow result:CgValue, borrow symbol:Arr u8 _,
                      borrow lent:Arr u8 _, borrow p:CgParams) -> Arr u8 _
-  = let call=concat("call ",cg_return(result)," ",lent,"(",p.text,")\n") in
+  = let forward=loop (i=0, out=CgForward { setup=tx_empty(), args=tx_empty() }) while i<len(p.env)
+      next (i+1,let b=cg_binding(p.env,i) in let v=b.value in let slot=b.address in
+        CgForward { setup=if len(slot)==0 then out.setup else concat(out.setup,"  ",slot," = alloca ",cg_type_of(v),"\n",cg_slot_store(slot,v)),
+          args=concat(out.args,if i==0 then "" else ", ",if len(slot)==0 then cg_typed(v) else concat("ptr ",slot)) }) yield out in
+    let call=concat("call ",cg_return(result)," ",lent,"(",forward.args,")\n") in
     let releases=loop (i=0, out=tx_empty()) while i<len(p.env)
       next (i+1,if cg_parameter_lent(m,ast_list_at(m.ast,f.b,i)) then
         concat(out,cg_ref_call(cg_binding(p.env,i).value,false)) else out) yield out in
     concat("define ",linkage,cg_return(result)," ",symbol,"(",p.text,")",if m.traced then " \"frame-pointer\"=\"all\"" else ""," {\nentry:\n",
-      if result.ty==n_t_unit() then concat("  ",call,releases,"  ret void\n}\n\n")
+      forward.setup,if result.ty==n_t_unit() then concat("  ",call,releases,"  ret void\n}\n\n")
       else concat("  %result = ",call,releases,"  ret ",cg_type_of(result)," %result\n}\n\n"))
 ; Sums that recurse. A function over numbers that ends, on some path, with
 ; `e + f(args)` (fib(n - 1) + fib(n - 2)) does not make that last call: it
@@ -3561,7 +3626,8 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
             let owned=!entry && cg_counted(m,value) && !(lends && cg_parameter_lent(m,ast_list_at(m.ast,f.b,i))) && md_resource_type(m,param.b)<0 in
             let moves=if owned then cg_moves(m,fns,f.d,param.a) else tx_ints() in
             let parts=if owned then cg_parts(m,fns,value,f.d,param.a,false,moves) else tx_ints() in
-            CgParams { env=push(params.env,cg_bind(param.a,value) with { moves=moves, parts=parts }),
+            CgParams { env=push(params.env,cg_bind(param.a,value) with { moves=moves, parts=parts,
+              address=if lends && cg_indirect_parameter(m,ast_list_at(m.ast,f.b,i)) then cg_input(i) else tx_empty() }),
               text=concat(params.text,if i==0 then "" else ", ",cg_typed(value)), ok=cg_supported(value) }) yield params in
     if !p.ok || !cg_supported(result) then start with { error=id } else
     let exported=ast_flag(f,fl_exported()) in
@@ -3569,7 +3635,10 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
     ; recursive call to the very runtime function being defined.
     let libc=runtime_export && str_find(" memcpy memmove memset memcmp bcmp bzero calloc memset_pattern16 ",concat(" ",name," ")).present in
     let linkage=if entry || exported then "" else if shared then "hidden " else "internal " in
-    let owners=cg_owned_parameters(m,start,p.env,f.b) in
+    let incoming=loop (i=0, code=start) while lends && i<len(p.env)
+      next (i+1,let b=cg_binding(p.env,i) in if len(b.address)==0 then code else
+        cg_write(code,concat("  ",b.value.operand," = load ",cg_type_of(b.value),", ptr ",b.address,"\n"))) yield code in
+    let owners=cg_owned_parameters(m,incoming,p.env,f.b) in
     let sizes=cg_sizes(m,owners.state,owners.env,f.b) in
     let ready=if entry || exported then cg_preconditions(m,fns,sizes.env,sizes.state,f.b) else sizes.state in
     if ready.error>=0 then ready else
@@ -3622,7 +3691,9 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
       else if ast_flag(f,fl_inline()) then " alwaysinline"
       else if !ast_flag(f,fl_effect()) && cg_short(finish.text,400) then " inlinehint" else "" in
     let lent=if clone then concat(symbol,".lent") else cg_lent_symbol(m,id) in
-    let taken=if variant!=2 then p.text else concat("%ax_arr %acc",if len(p.text)>0 then ", " else "",p.text) in
+    let params=if !lends then p.text else loop (i=0, text=tx_empty()) while i<len(p.env)
+      next (i+1,let b=cg_binding(p.env,i) in concat(text,if i==0 then "" else ", ",cg_body_parameter(b.address,cg_typed(b.value)))) yield text in
+    let taken=if variant!=2 then params else concat("%ax_arr %acc",if len(params)>0 then ", " else "",params) in
     let header=concat("; fn ",name,"\ndefine ",linkage,cg_return(result)," ",cg_variant_symbol(if lends then lent else symbol,variant),"(",taken,")",
       if libc then " \"no-builtins\"" else "",policy,if m.traced then " \"frame-pointer\"=\"all\"" else ""," {\nentry:\n") in
     let wrapper=if lends && variant==0 then cg_owning_wrapper(m,f,linkage,result,symbol,lent,p) else tx_empty() in
@@ -3940,13 +4011,16 @@ fn cg_import_function(borrow m:Mods, id:i64) -> Arr u8 _
     let result=cg_return(cg_declaration(m,f.c)) in
     ; The word and appending copies a prepared library object holds for it (fuse.neo).
     let bits=tx_byte(m.fused,id) in let body=if cg_lends(m,f) then cg_lent_symbol(m,id) else cg_symbol(m,id) in
+    let inputs=if !cg_lends(m,f) then parameters else loop (i=0, text=tx_empty()) while i<ast_list_len(m.ast,f.b)
+      next (i+1,let param=ast_list_at(m.ast,f.b,i) in
+        concat(text,if i==0 then "" else ", ",cg_body_parameter(if cg_indirect_parameter(m,param) then cg_input(i) else "",cg_type_of(cg_declaration(m,md_node(m,param).b))))) yield text in
     concat("declare ",if tc_abi_boundary(f) then "" else "hidden ",result," ",cg_symbol(m,id),"(",parameters,rest,")\n",
-      if cg_lends(m,f) then concat("declare hidden ",result," ",cg_lent_symbol(m,id),"(",parameters,")\n") else "",
-      if bits>0 && bit_and(bits,1)!=0 then concat("declare hidden ",result," ",cg_variant_symbol(body,1),"(",parameters,")\n") else "",
+      if cg_lends(m,f) then concat("declare hidden ",result," ",cg_lent_symbol(m,id),"(",inputs,")\n") else "",
+      if bits>0 && bit_and(bits,1)!=0 then concat("declare hidden ",result," ",cg_variant_symbol(body,1),"(",inputs,")\n") else "",
       if bits>0 && bit_and(bits,2)!=0 then
-        concat("declare hidden ",result," ",cg_variant_symbol(body,2),"(%ax_arr",if len(parameters)>0 then ", " else "",parameters,")\n")
+        concat("declare hidden ",result," ",cg_variant_symbol(body,2),"(%ax_arr",if len(inputs)>0 then ", " else "",inputs,")\n")
       else "",
-      if bits>0 && bit_and(bits,4)!=0 then concat("declare hidden ",result," ",cg_variant_symbol(body,3),"(",parameters,")\n") else "")
+      if bits>0 && bit_and(bits,4)!=0 then concat("declare hidden ",result," ",cg_variant_symbol(body,3),"(",inputs,")\n") else "")
 
 ; Reachability. An executable's module keeps only the functions that its
 ; entry point, its exported interface or the startup code can reach, so Clang

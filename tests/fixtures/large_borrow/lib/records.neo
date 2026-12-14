@@ -1,0 +1,15 @@
+; Three and four array descriptors are 96 and 128 bytes respectively.
+type ShortRow = { a:Arr i64 _, b:Arr i64 _, c:Arr i64 _ }
+type WideRow = { head:ShortRow, tail:Arr i64 _ }
+type Envelope = { tag:u8, payload:WideRow }
+fn make_row(n:i64) -> WideRow
+  = WideRow { head=ShortRow { a=arr(i in 0..3) n+i, b=arr(i in 0..2) n-i, c=arr(i in 0..1) i }, tail=arr(i in 0..4) n+i }
+cold fn small_row(borrow r:ShortRow) -> i64 = len(r.a)+len(r.b)+len(r.c)
+cold fn observe_row(r:WideRow) -> i64 = small_row(r.head)+len(r.tail)
+cold fn read_row(borrow r:WideRow) -> Arr i64 _ = r.head.a
+cold fn forward_row(borrow item:Envelope) -> i64 = observe_row(item.payload)
+cold fn alias_row(borrow old:WideRow, move current:WideRow) -> i64
+  = check len(current.tail)>0 && len(old.tail)>0 in let edit=set(current.tail,0,77) in
+    check len(edit)>0 in old.tail[0]+edit[0]
+cold fn compare_rows(borrow a:WideRow,borrow b:WideRow)->i64
+  = check len(a.head.a)>0 && len(b.tail)>0 in a.head.a[0]-b.tail[0]

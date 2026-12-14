@@ -1,0 +1,42 @@
+; Check the hidden ABI at the threshold and run both sides of a prepared
+; library boundary, including the owning wrapper used by function values.
+import "std:io"
+import "std:strings"
+import "../support/driver.neo"
+import "../support/runtime.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/test_process.neo"
+import "../../compiler/src/text.neo"
+
+effect fn row_body(borrow ir:Arr u8 _,borrow name:Arr u8 _) -> Arr u8 _
+  = let start=str_find(ir,concat("_",name,"\ndefine ")) in
+    let found=dv_expect(start.present,concat("missing IR for ",name)) in
+    let rest=pt_slice(ir,start.value,len(ir)) in let end=str_find(rest,"\n}\n") in
+    let closed=dv_expect(end.present,"missing function end") in pt_slice(rest,0,end.value)
+
+effect fn row_run(borrow tools:DvTools,borrow source:Arr u8 _,borrow binary:Arr u8 _,borrow flags:Arr Arr u8 _ _,borrow cache:Arr u8 _) -> unit
+  = let built=dv_build_with(tools,source,binary,push(flags,"--report"),md_words()) in
+    let ok=dv_expect(built.ok && built.code==0,concat("row build failed: ",nt_diagnostic(built))) in
+    let hit=dv_expect(len(cache)==0 || ru_contains(built.output,concat("\"native_libraries\":{\"cache\":\"",cache,"\"")),"unexpected library cache result") in
+    let output=dv_output(binary,md_words(),md_words(),"") in dv_expect(tx_equal(output,"large borrows OK\n"),"row ownership failed")
+
+effect fn main()->unit
+  = let tools=dv_tools() in let dir=dv_temp("large-borrow") in
+    let root=pt_join(tools.here,"../fixtures/large_borrow") in let source=pt_join(root,"main.neo") in
+    let binary=pt_join(dir,"test") in
+    let args=push(push(push(push(md_words(),"build"),tools.root),source),"--emit-llvm") in
+    let ir=nt_process(tools.compiler,args,dv_environment(md_words()),60000,67108864) in
+    let ok=dv_expect(ir.ok && ir.code==0,nt_diagnostic(ir)) in
+    let small=row_body(ir.output,"small_row") in let wide=row_body(ir.output,"observe_row") in
+    let forward=row_body(ir.output,"forward_row") in let alias=row_body(ir.output,"alias_row") in
+    let a=dv_expect(ru_contains(small,".lent(%neo_record_"),"small record passed indirectly") in
+    let b=dv_expect(ru_contains(wide,".lent(ptr nocapture readonly "),"large record passed by value") in
+    let c=dv_expect(ru_contains(forward,"getelementptr %neo_record_") && !ru_contains(forward,"alloca "),"nested borrow copied") in
+    let d=dv_expect(ru_contains(alias,".lent(ptr nocapture readonly %in.0, %neo_record_"),"move parameter changed ABI") in
+    let flags=push(push(md_words(),"--opt-level"),"2") in
+    let cached=push(push(push(push(flags,"--library-root"),pt_join(root,"lib")),"--library-cache"),pt_join(dir,"cache")) in
+    let whole=row_run(tools,source,binary,flags,"") in
+    let cold_build=row_run(tools,source,binary,cached,"miss") in
+    let warm=row_run(tools,source,binary,cached,"hit") in
+    let cleaned=dv_clean(dir) in let shown=print_out("large borrowed records OK\n") in noop()
