@@ -262,7 +262,7 @@ fn cg_counted(borrow m:Mods, borrow value:CgValue) -> bool
 ; Natural layouts of the unpacked LLVM types on Neo's 64-bit targets.
 ; Arrays are descriptors. Do not follow the element type (it may recur).
 ; Only the threshold decision is needed. Stop once the prefix reaches it.
-fn cg_indirect_threshold() -> i64 = 128
+fn cg_indirect_threshold() -> i64 = 64
 type CgFootprint = { bytes:i64, alignment:i64 }
 fn cg_round_size(size:i64, alignment:i64) -> i64
   = check alignment>=1 && alignment<=8 in (size+alignment-1)/alignment*alignment

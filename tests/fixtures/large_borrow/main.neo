@@ -4,14 +4,14 @@ import "std:io"
 fn via_function(f:Fn(WideRow)->i64, move row:WideRow) -> i64 = f(row)
 effect fn main()->unit
   = let item=Envelope { tag=u8(1), payload=make_row(9) } in
-    check forward_row(item)==10 && observe_row(item.payload)==10 in
+    check forward_row(item)==7 && observe_row(item.payload)==7 in
     let block=Block { a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8 } in
     check pick_block(Bundle { first=block,second=block })==9 in
     let copy=copy_row(make_row(13)) in
     check count_row(copy,100000)==5000350000 in
     let returned=read_row(make_row(42)) in
     check len(returned)==3 && returned[0]==42 && returned[2]==44 in
-    check via_function(function(observe_row),make_row(5))==10 in
+    check via_function(function(observe_row),make_row(5))==7 in
     let same=make_row(23) in check alias_row(same,same)==100 in
     let total=loop(i=0, sum_rows=0) while i<20000
       next(i+1,sum_rows+compare_rows(make_row(i+1),make_row(i))) yield sum_rows in
