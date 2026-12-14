@@ -1,6 +1,6 @@
 ; The crypto instructions. They run only after aes_hardware() says the
-; processor has them. On x86-64 the helpers are expanded where they are called
-; (na_crypto_enable); on AArch64 they stay feature-specific functions.
+; processor has them. Inline on x86-64 (na_crypto_enable) and Apple Silicon.
+; Linux AArch64 keeps separate functions behind its runtime HWCAP check.
 import "std:strings"
 
 fn na_crypto_x86() -> Arr u8 _
@@ -527,7 +527,7 @@ entry:
   %r = xor i64 %b, %d
   ret i64 %r
 }
-attributes #77 = { noinline \"target-features\"=\"+aes\" }
+",if apple then "attributes #77 = { alwaysinline }" else "attributes #77 = { noinline \"target-features\"=\"+aes\" }","
 define internal i1 @neo_crypto_wide() { ret i1 false }
 define internal i64 @neo_crypto_aes_gcm_wide(i64 %state, i64 %src, i64 %dst, i64 %bytes) { ret i64 0 }
 ")
