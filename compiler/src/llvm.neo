@@ -339,13 +339,18 @@ fn cg_projection(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, id:i
 ; The store belongs at the call site and is distinct for each argument.
 fn cg_slot_store(borrow slot:Arr u8 _, borrow v:CgValue) -> Arr u8 _
   = concat("  store ",cg_typed(v),", ptr ",slot,"\n")
-fn cg_address(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, id:i64, borrowed:bool) -> CgState
-  = let v=s.value in
-    let path=if borrowed then cg_projection(m,env,s,id) else s with { value=cg_value(n_t_ptr(),"") } in
-    if len(path.value.operand)>0 then path with { value=cg_value(n_t_ptr(),path.value.operand) } else
-    let slot=cg_reg(path.serial) in
-    cg_write(path with { serial=path.serial+1, value=cg_value(n_t_ptr(),slot),
-      allocas=concat(path.allocas,"  ",slot," = alloca ",cg_type_of(v),"\n") },cg_slot_store(slot,v))
+fn cg_address(move s:CgState) -> CgState
+  = let v=s.value in let slot=cg_reg(s.serial) in
+    cg_write(s with { serial=s.serial+1, value=cg_value(n_t_ptr(),slot),
+      allocas=concat(s.allocas,"  ",slot," = alloca ",cg_type_of(v),"\n") },cg_slot_store(slot,v))
+
+; Read only at the point of use. In particular, forwarding a pointer does
+; not load the record and a cold branch need not spill it on the hot path.
+fn cg_load_at(move s:CgState, borrow value:CgValue, borrow address:Arr u8 _) -> CgState
+  = if len(address)==0 then s with { value=value } else
+    cg_ins_value(s,value,concat("load ",cg_type_of(value),", ptr ",address))
+fn cg_binding_read(move s:CgState, borrow b:CgBinding) -> CgState
+  = cg_load_at(s,b.value,b.address)
 
 ; Keep owned temporaries as aggregates for cleanup, independently of
 ; whether the call operand is an SSA value or the address of a slot.
@@ -355,8 +360,12 @@ fn cg_lent_arguments(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBindi
       while a.state.error<0 && i<ast_list_len(m.ast,list)
       next (i+1,let id=ast_list_at(m.ast,list,i) in let param=ast_list_at(m.ast,f.b,i) in
         if cg_parameter_lent(m,param) then
-          let read=cg_read(m,fns,env,a.state,id) in let value=read.state.value in
-          let arg=if read.state.error<0 && cg_indirect_parameter(m,param) then cg_address(m,env,read.state,id,read.borrowed) else read.state in
+          let indirect=cg_indirect_parameter(m,param) in
+          let path=if indirect then cg_projection(m,env,a.state,id) else a.state in
+          if indirect && len(path.value.operand)>0 then
+            let pointer=cg_value(n_t_ptr(),path.value.operand) in a with { state=path with { value=pointer }, values=push(a.values,pointer) }
+          else let read=cg_read(m,fns,env,a.state,id) in let value=read.state.value in
+          let arg=if read.state.error<0 && indirect then cg_address(read.state) else read.state in
           CgCallArgs { state=arg, values=push(a.values,arg.value), release=if read.borrowed then a.release else push(a.release,value) }
         else let lowered=cg_expr(m,fns,env,a.state,id) in
           CgCallArgs { state=lowered, values=push(a.values,lowered.value), release=a.release }) yield a
@@ -2636,7 +2645,7 @@ fn cg_par_wanted(borrow m:Mods, borrow s:CgState, n:Node) -> bool
 fn cg_par_captures(borrow m:Mods, borrow env:Arr CgBinding _, borrow names:Arr i64 _) -> Arr CgBinding _
   = loop (i=0, out=arr(j in 0..0) cg_bind(-1,cg_unit())) while i<len(env)
       next (i+1,let b=cg_binding(env,i) in
-        if b.name>=0 && rg_named(m,names,b.name) then push(out,cg_bind(b.name,b.value)) else out) yield out
+        if b.name>=0 && rg_named(m,names,b.name) then push(out,cg_bind(b.name,b.value) with { address=b.address }) else out) yield out
 fn cg_par_context(borrow captured:Arr CgBinding _, totals:bool) -> Arr u8 _
   = let fields=loop (i=0, out=tx_empty()) while i<len(captured)
       next (i+1,concat(out,", ",cg_type_of(cg_binding(captured,i).value))) yield out in
@@ -2813,7 +2822,8 @@ fn cg_par_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let s=cg_par_store(s,context,pointer,2,cg_value(n_t_i64(),chunks)) in
     let s=cg_par_store(s,context,pointer,3,output) in
     let s=loop (i=0, out=s) while i<len(captured)
-      next (i+1,cg_par_store(out,context,pointer,4+i,cg_binding(captured,i).value)) yield out in
+      next (i+1,let loaded=cg_binding_read(out,cg_binding(captured,i)) in
+        cg_par_store(loaded,context,pointer,4+i,loaded.value)) yield out in
     ; Forked children count references in shared pages, so counting turns
     ; atomic before a region that forks. ax_par_for forks exactly when there
     ; is more than one chunk; a region that runs in place leaves it plain.
@@ -3204,7 +3214,7 @@ fn cg_root_taken(borrow m:Mods, borrow env:Arr CgBinding _, id:i64) -> bool
 fn cg_read(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, id:i64) -> CgRead
   = let n=md_node(m,id) in let binding=if n.kind==n_var() then cg_binding(env,cg_binding_index(m,env,n.a)) else cg_bind(-1,cg_unit()) in
     if binding.lazy>=0 then CgRead { state=cg_expr(m,fns,cg_scope(env,binding.depth),s,binding.lazy),borrowed=false }
-    else if n.kind==n_var() then CgRead { state=s with { value=binding.value },borrowed=true }
+    else if n.kind==n_var() then CgRead { state=cg_binding_read(s,binding),borrowed=true }
     else if n.kind==n_field() then cg_read_field(m,fns,env,s,n,id)
     else CgRead { state=cg_expr(m,fns,env,s,id),borrowed=false }
 
@@ -3214,7 +3224,10 @@ fn cg_read(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
 fn cg_read_field(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, n:Node, id:i64) -> CgRead
   = let root=cg_path_root(m,id) in
     let owner=if root>=0 then cg_binding(env,cg_binding_index(m,env,md_node(m,root).a)) else cg_bind(-1,cg_unit()) in
-    let taken=root>=0 && (cg_listed(owner.moves,id) || cg_part_listed(owner.parts,id)) in
+    if len(owner.address)>0 then
+      let path=cg_projection(m,env,s,id) in
+      CgRead { state=cg_load_at(path,path.value,path.value.operand), borrowed=true }
+    else let taken=root>=0 && (cg_listed(owner.moves,id) || cg_part_listed(owner.parts,id)) in
     let base=cg_read(m,fns,env,s,n.a) in if base.state.error>=0 then base else
     let value=base.state.value in let fields=md_node(m,value.record).b in let index=cg_field_index(m,fields,n.b) in
     let field=cg_field_get(base.state,value,cg_field_type(m,fields,index),index) in
@@ -3393,9 +3406,10 @@ fn cg_expr(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
     else if kind==n_str() then
       cg_string(s,if len(s.escs)>0 && cg_listed(s.escs,id) then cg_html_escaped(md_str(m,n.a)) else md_str(m,n.a))
     else if kind==n_var() then
-      let binding=cg_binding(env,cg_binding_index(m,env,n.a)) in let value=binding.value in
+      let binding=cg_binding(env,cg_binding_index(m,env,n.a)) in
       if binding.lazy>=0 then cg_expr(m,fns,cg_scope(env,binding.depth),s,binding.lazy)
-      else if cg_listed(binding.moves,id) then s with { value=value } else cg_retain(s with { value=value },value)
+      else let read=cg_binding_read(s,binding) in
+        if cg_listed(binding.moves,id) then read else cg_retain(read,read.value)
     else if kind==n_if() then
       let chain=cg_switch_chain(m,env,id) in if len(chain.values)>=4 then cg_switch(m,fns,env,s,n,chain)
       else if !cg_listed(s.picks,id) then cg_if(m,fns,env,s,n) else
@@ -3635,10 +3649,7 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
     ; recursive call to the very runtime function being defined.
     let libc=runtime_export && str_find(" memcpy memmove memset memcmp bcmp bzero calloc memset_pattern16 ",concat(" ",name," ")).present in
     let linkage=if entry || exported then "" else if shared then "hidden " else "internal " in
-    let incoming=loop (i=0, code=start) while lends && i<len(p.env)
-      next (i+1,let b=cg_binding(p.env,i) in if len(b.address)==0 then code else
-        cg_write(code,concat("  ",b.value.operand," = load ",cg_type_of(b.value),", ptr ",b.address,"\n"))) yield code in
-    let owners=cg_owned_parameters(m,incoming,p.env,f.b) in
+    let owners=cg_owned_parameters(m,start,p.env,f.b) in
     let sizes=cg_sizes(m,owners.state,owners.env,f.b) in
     let ready=if entry || exported then cg_preconditions(m,fns,sizes.env,sizes.state,f.b) else sizes.state in
     if ready.error>=0 then ready else

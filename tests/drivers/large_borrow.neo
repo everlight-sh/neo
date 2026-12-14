@@ -32,8 +32,10 @@ effect fn main()->unit
     let forward=row_body(ir.output,"forward_row") in let alias=row_body(ir.output,"alias_row") in
     let a=dv_expect(ru_contains(small,".lent(%neo_record_"),"small record passed indirectly") in
     let b=dv_expect(ru_contains(wide,".lent(ptr nocapture readonly "),"large record passed by value") in
-    let c=dv_expect(ru_contains(forward,"getelementptr %neo_record_") && !ru_contains(forward,"alloca "),"nested borrow copied") in
+    let c=dv_expect(ru_contains(forward,"getelementptr %neo_record_") && !ru_contains(forward,"alloca ") && !ru_contains(forward,"load %neo_record_"),"nested borrow copied") in
     let d=dv_expect(ru_contains(alias,".lent(ptr nocapture readonly %in.0, %neo_record_"),"move parameter changed ABI") in
+    let plain=row_body(ir.output,"pick_block") in
+    let e=dv_expect(ru_contains(plain,".lent(ptr nocapture readonly "),"explicit plain record borrow passed by value") in
     let flags=push(push(md_words(),"--opt-level"),"2") in
     let cached=push(push(push(push(flags,"--library-root"),pt_join(root,"lib")),"--library-cache"),pt_join(dir,"cache")) in
     let whole=row_run(tools,source,binary,flags,"") in

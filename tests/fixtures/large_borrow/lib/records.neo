@@ -13,3 +13,11 @@ cold fn alias_row(borrow old:WideRow, move current:WideRow) -> i64
     check len(edit)>0 in old.tail[0]+edit[0]
 cold fn compare_rows(borrow a:WideRow,borrow b:WideRow)->i64
   = check len(a.head.a)>0 && len(b.tail)>0 in a.head.a[0]-b.tail[0]
+cold fn copy_row(borrow r:WideRow) -> WideRow = r
+cold fn count_row(borrow r:WideRow, n:i64{n>=0, n<=1000000}) -> i64
+  = sum(i in 0..n) len(r.tail)+i
+
+; Explicit borrows of plain data have no reference-counting work to do.
+type Block = { a:i64, b:i64, c:i64, d:i64, e:i64, f:i64, g:i64, h:i64 }
+type Bundle = { first:Block, second:Block }
+cold fn pick_block(borrow bundle:Bundle) -> i64 = bundle.first.a+bundle.second.h
