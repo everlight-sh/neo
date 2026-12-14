@@ -36,6 +36,8 @@ effect fn main()->unit
     let d=dv_expect(ru_contains(alias,".lent(ptr nocapture readonly %in.0, %neo_record_"),"move parameter changed ABI") in
     let plain=row_body(ir.output,"pick_block") in
     let e=dv_expect(ru_contains(plain,".lent(ptr nocapture readonly "),"explicit plain record borrow passed by value") in
+    let container=row_body(ir.output,"lend_part") in
+    let shared=dv_expect(ru_contains(container,"getelementptr %neo_record_") && !ru_contains(container,"alloca "),"nested field of owner copied") in
     let flags=push(push(md_words(),"--opt-level"),"2") in
     let cached=push(push(push(push(flags,"--library-root"),pt_join(root,"lib")),"--library-cache"),pt_join(dir,"cache")) in
     let whole=row_run(tools,source,binary,flags,"") in

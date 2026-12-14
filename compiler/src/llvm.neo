@@ -284,9 +284,16 @@ fn cg_large_record(borrow m:Mods, borrow v:CgValue) -> bool
 fn cg_parameter_lent(borrow m:Mods, id:i64) -> bool
   = let p=md_node(m,id) in p.f!=1 && tx_byte(m.handed,id)!=1 &&
     (let v=cg_declaration(m,p.b) in cg_counted(m,v) || (p.f==2 && cg_large_record(m,v)))
+; Only hidden lending bodies use slots. Keep an enclosing record in a
+; slot too, so its large fields can be lent directly. The original calling
+; convention still decides who owns and releases each value.
+fn cg_holds_large_record(borrow m:Mods, borrow v:CgValue) -> bool
+  = let fields=md_node(m,v.record).b in
+    loop (i=0, found=false) while i<ast_list_len(m.ast,fields) && !found
+      next (i+1,cg_large_record(m,cg_field_type(m,fields,i))) yield found
 fn cg_indirect_parameter(borrow m:Mods, id:i64) -> bool
-  = let p=md_node(m,id) in md_node(m,p.b).kind==n_t_rec() && cg_parameter_lent(m,id) &&
-    md_resource_type(m,p.b)<0 && cg_large_record(m,cg_declaration(m,p.b))
+  = let p=md_node(m,id) in md_node(m,p.b).kind==n_t_rec() && md_resource_type(m,p.b)<0 &&
+    (let v=cg_declaration(m,p.b) in cg_large_record(m,v) && (cg_parameter_lent(m,id) || cg_holds_large_record(m,v)))
 ; Handed parameters. When every path through a function hands a parameter on
 ; (its plan takes it: a result, a loop's initial value, a push or set operand,
 ; an argument for an owning parameter), lending it would make the callee
@@ -326,14 +333,21 @@ fn cg_lent_symbol(borrow m:Mods, id:i64) -> Arr u8 _
 ; Forward the caller's slot, including projections into a nested record.
 ; A field taken out of an owner or a temporary still uses the normal read
 ; and release plan. Its address can never escape this synchronous call.
-fn cg_projection(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, id:i64) -> CgState
+fn cg_taken_path(borrow m:Mods, borrow b:CgBinding, id:i64) -> bool
+  = let n=md_node(m,id) in n.kind==n_field() &&
+    (cg_listed(b.moves,id) || cg_part_listed(b.parts,id) || cg_taken_path(m,b,n.a))
+fn cg_projection(borrow m:Mods, borrow root:CgBinding, move s:CgState, id:i64) -> CgState
   = let n=md_node(m,id) in
-    if n.kind==n_var() then
-      let b=cg_binding(env,cg_binding_index(m,env,n.a)) in s with { value=b.value with { operand=b.address } }
-    else if n.kind!=n_field() then s with { value=cg_unit() with { operand=tx_empty() } }
-    else let base=cg_projection(m,env,s,n.a) in if len(base.value.operand)==0 then base else
+    if n.kind==n_var() then s with { value=root.value with { operand=root.address } }
+    else let base=cg_projection(m,root,s,n.a) in
       let fields=md_node(m,base.value.record).b in let index=cg_field_index(m,fields,n.b) in
       cg_ins_value(base,cg_field_type(m,fields,index),concat("getelementptr ",cg_type_of(base.value),", ptr ",base.value.operand,", i32 0, i32 ",int_text(index)))
+
+fn cg_borrow_slot(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, id:i64) -> CgState
+  = let root=cg_path_root(m,id) in
+    let b=if root>=0 then cg_binding(env,cg_binding_index(m,env,md_node(m,root).a)) else cg_bind(-1,cg_unit()) in
+    if len(b.address)==0 || cg_taken_path(m,b,id) then s with { value=cg_value(n_t_ptr(),"") }
+    else cg_projection(m,b,s,id)
 
 ; Allocate once in the entry block, even when the call occurs in a loop.
 ; The store belongs at the call site and is distinct for each argument.
@@ -361,14 +375,15 @@ fn cg_lent_arguments(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBindi
       next (i+1,let id=ast_list_at(m.ast,list,i) in let param=ast_list_at(m.ast,f.b,i) in
         if cg_parameter_lent(m,param) then
           let indirect=cg_indirect_parameter(m,param) in
-          let path=if indirect then cg_projection(m,env,a.state,id) else a.state in
+          let path=if indirect then cg_borrow_slot(m,env,a.state,id) else a.state in
           if indirect && len(path.value.operand)>0 then
             let pointer=cg_value(n_t_ptr(),path.value.operand) in a with { state=path with { value=pointer }, values=push(a.values,pointer) }
           else let read=cg_read(m,fns,env,a.state,id) in let value=read.state.value in
           let arg=if read.state.error<0 && indirect then cg_address(read.state) else read.state in
           CgCallArgs { state=arg, values=push(a.values,arg.value), release=if read.borrowed then a.release else push(a.release,value) }
         else let lowered=cg_expr(m,fns,env,a.state,id) in
-          CgCallArgs { state=lowered, values=push(a.values,lowered.value), release=a.release }) yield a
+          let arg=if lowered.error<0 && cg_indirect_parameter(m,param) then cg_address(lowered) else lowered in
+          CgCallArgs { state=arg, values=push(a.values,arg.value), release=a.release }) yield a
 
 ; Ownership plans. An owned binding (a computed let value, a parameter the
 ; callee owns, a loop state) is retained at each use and released when its
@@ -3224,8 +3239,8 @@ fn cg_read(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
 fn cg_read_field(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, n:Node, id:i64) -> CgRead
   = let root=cg_path_root(m,id) in
     let owner=if root>=0 then cg_binding(env,cg_binding_index(m,env,md_node(m,root).a)) else cg_bind(-1,cg_unit()) in
-    if len(owner.address)>0 then
-      let path=cg_projection(m,env,s,id) in
+    if len(owner.address)>0 && !cg_taken_path(m,owner,id) then
+      let path=cg_projection(m,owner,s,id) in
       CgRead { state=cg_load_at(path,path.value,path.value.operand), borrowed=true }
     else let taken=root>=0 && (cg_listed(owner.moves,id) || cg_part_listed(owner.parts,id)) in
     let base=cg_read(m,fns,env,s,n.a) in if base.state.error>=0 then base else
@@ -3649,7 +3664,11 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
     ; recursive call to the very runtime function being defined.
     let libc=runtime_export && str_find(" memcpy memmove memset memcmp bcmp bzero calloc memset_pattern16 ",concat(" ",name," ")).present in
     let linkage=if entry || exported then "" else if shared then "hidden " else "internal " in
-    let owners=cg_owned_parameters(m,start,p.env,f.b) in
+    ; Owned containers also need the SSA value for branch and scope drops.
+    let incoming=loop (i=0, code=start) while lends && i<len(p.env)
+      next (i+1,let b=cg_binding(p.env,i) in if len(b.address)==0 || cg_parameter_lent(m,ast_list_at(m.ast,f.b,i)) then code else
+        cg_write(code,concat("  ",b.value.operand," = load ",cg_type_of(b.value),", ptr ",b.address,"\n"))) yield code in
+    let owners=cg_owned_parameters(m,incoming,p.env,f.b) in
     let sizes=cg_sizes(m,owners.state,owners.env,f.b) in
     let ready=if entry || exported then cg_preconditions(m,fns,sizes.env,sizes.state,f.b) else sizes.state in
     if ready.error>=0 then ready else

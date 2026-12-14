@@ -21,3 +21,6 @@ cold fn count_row(borrow r:WideRow, n:i64{n>=0, n<=1000000}) -> i64
 type Block = { a:i64, b:i64, c:i64, d:i64, e:i64, f:i64, g:i64, h:i64 }
 type Bundle = { first:Block, second:Block }
 cold fn pick_block(borrow bundle:Bundle) -> i64 = bundle.first.a+bundle.second.h
+cold fn lend_part(move item:Envelope, borrow other:WideRow, replace:bool) -> WideRow
+  = check observe_row(item.payload)==7 in
+    if replace then other else item.payload

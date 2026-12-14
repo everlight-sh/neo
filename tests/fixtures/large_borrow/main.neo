@@ -5,6 +5,9 @@ fn via_function(f:Fn(WideRow)->i64, move row:WideRow) -> i64 = f(row)
 effect fn main()->unit
   = let item=Envelope { tag=u8(1), payload=make_row(9) } in
     check forward_row(item)==7 && observe_row(item.payload)==7 in
+    let left=lend_part(item,make_row(3),false) in
+    let right=lend_part(item,make_row(12),true) in
+    check compare_rows(left,right)== -3 in
     let block=Block { a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8 } in
     check pick_block(Bundle { first=block,second=block })==9 in
     let copy=copy_row(make_row(13)) in
