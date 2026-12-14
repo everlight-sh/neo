@@ -566,6 +566,7 @@ private effect(net) fn tls_context(socket:Socket,session:TlsSession) -> i64
 effect(net,time) fn tls_write(socket:Socket,session:TlsSession,bytes:Arr u8 n,deadline:i64) -> IntResult
   = let address=tls_context(socket,session) in if address<0 then int_error(9,"invalid TLS session or socket",0) else
     let ctx=ptr_from_i64(address) in if load_i64(ctx,16)!=1 then int_error(32,"TLS session is closed",0) else
+      if n>0 && n<=16384 then tls_send_record(socket,ctx,23,bytes,deadline) else
       loop(result=int_ok(0)) while result.ok && result.value<n
         next(let end=if n-result.value>16384 then result.value+16384 else n in let sent=tls_send_record(socket,ctx,23,str_slice(bytes,result.value,end),deadline) in
           if sent.ok then int_ok(end) else int_error(sent.error.code,sent.error.message,result.value)) yield result

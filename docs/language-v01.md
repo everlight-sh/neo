@@ -1117,7 +1117,7 @@ between claiming a place and publishing it stops the queue at that place;
 receivers find out through their deadline, as with `std:channel`. Messages are
 bytes, copied; heap values are not shared between processes.
 
-On macOS, synchronous mailbox operations sleep on a shared kernel wait
+Synchronous mailbox operations sleep on a shared futex on Linux or a shared ulock on macOS
 until publication, slot release, close, cancellation or the monotonic
 deadline. The process family shares a small notification table allocated
 before fork. No extra threads or file descriptors are needed. A notification
@@ -1125,7 +1125,7 @@ can wake unrelated waiters that share a table entry. Every waiter rechecks
 its own mailbox and cancellation state. A scheduled fiber yields to its
 scheduler for up to 1 ms so other tasks on that thread can run. If the
 mapping or shared wait is unavailable, the runtime also falls back to
-bounded waits. Linux retains its futex waits and 1 ms cancellation checks.
+bounded waits.
 
 `mailbox_sender(mailbox)` gives a `MailboxSender`: a plain value that names
 the mailbox, for the places its owner cannot go (a record field, the context

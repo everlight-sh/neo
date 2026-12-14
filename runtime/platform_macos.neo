@@ -14,6 +14,7 @@ effect fn rt_random(p:ptr,n:i64) -> i64
 ; senders. A successful wake with no waiter is unnecessary (ENOENT).
 effect fn rt_word_wake(p:ptr) -> i64
   = loop(r= -4) while r== -4 next(syscall6(516,262,ptr_to_i64(p),0,0,0,0)) yield r
+effect fn rt_word_wake_all(p:ptr) -> i64 = rt_word_wake(p)
 effect fn rt_word_wait(p:ptr,expected:i64,milliseconds:i64) -> i64
   = if milliseconds<=0 then 0 else
     ; A synchronous ulock must never park the scheduler's entire thread.

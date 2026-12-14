@@ -185,11 +185,17 @@ effect(net,time) fn net_receive_cancel(fd:i64,deadline:i64,identity:i64) -> Byte
     let count=read.value in let result=if !read.ok then bytes_error(read.error.code,read.error.message,0) else
       check count>=0 && count<=16384 in bytes_ok(view(buffer,count)) in let freed=ax_release(buffer) in result
 private effect(net,time) fn net_send_cancel_step(fd:i64,bytes:Arr u8 n,offset:i64,deadline:i64,identity:i64) -> NetProgress
-  = let ready=net_wait_cancel(fd,4,deadline,identity) in if !ready.ok then NetProgress { offset=offset,error=ready.error.code } else
-    let count=rt_send(fd,ptr_add(data(bytes),offset),n-offset) in
+  = if net_is_cancelled(identity) then NetProgress { offset=offset,error=125 } else
+    if deadline_remaining(deadline)==0 then NetProgress { offset=offset,error=110 } else
+    ; A writable socket needs just one syscall. Never block in send, even
+    ; if the descriptor came from outside the nonblocking connect path.
+    let count=rt_send_now(fd,ptr_add(data(bytes),offset),n-offset) in
     let error=if count<0 then i64(load_i32(rt_errno(),0)) else if count==0 then 5 else 0 in
-    NetProgress { offset=offset+(if count>0 then count else 0),error=if error==4 || error==rt_again() then 0 else error }
+    if error==rt_again() then (
+      let ready=net_wait_cancel(fd,4,deadline,identity) in
+      NetProgress { offset=offset,error=if ready.ok then 0 else ready.error.code }) else
+    NetProgress { offset=offset+(if count>0 then count else 0),error=if error==4 then 0 else error }
 effect(net,time) fn net_send_cancel(fd:i64,bytes:Arr u8 n,deadline:i64,identity:i64) -> IntResult
-  = if net_is_cancelled(identity) then int_error(125,"operation cancelled",0) else
+  = if n==0 && net_is_cancelled(identity) then int_error(125,"operation cancelled",0) else
     loop(state=NetProgress { offset=0,error=0 }) while state.offset<n && state.error==0 next(net_send_cancel_step(fd,bytes,state.offset,deadline,identity))
       yield if state.error==0 then int_ok(state.offset) else int_error(state.error,"write failed",state.offset)

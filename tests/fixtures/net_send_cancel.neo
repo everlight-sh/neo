@@ -1,0 +1,16 @@
+import "std:net"
+import "std:cancel"
+import "std:io"
+
+; An invalid fd makes the first send observable. Neither an expired deadline
+; nor a pre-cancelled operation may reach that send, even on the fast path.
+effect(fs,net,time,process) fn main()->unit
+  = using stop=new_cancellation() in let key=cancellation_identity(stop) in
+    let expired=net_send_cancel(-1,"x",0,key) in check !expired.ok && expired.error.code==110 in
+    let deadline=deadline_after(3000).value in
+    let invalid=net_send_cancel(-1,"x",deadline,key) in check !invalid.ok && invalid.error.code==9 in
+    let empty=net_send_cancel(-1,"",deadline,key) in check empty.ok && empty.value==0 in
+    let cancelled=cancel(stop) in
+    let stopped=net_send_cancel(-1,"x",deadline,key) in check !stopped.ok && stopped.error.code==125 in
+    let both=net_send_cancel(-1,"x",0,key) in check !both.ok && both.error.code==125 in
+    let wrote=print_out("send checks OK\n") in check wrote.ok in noop()

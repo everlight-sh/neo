@@ -12,9 +12,11 @@ effect fn rt_map_ring(fd:i64,n:i64,offset:i64) -> i64 = syscall6(222,0,n,3,32769
 fn rt_uring_default () -> bool = false
 effect fn rt_random(p:ptr,n:i64) -> i64 = rt_result(syscall6(278,ptr_to_i64(p),n,0,0,0,0))
 effect fn rt_word_wake(p:ptr) -> i64 = syscall6(98,ptr_to_i64(p),1,1,0,0,0)
+effect fn rt_word_wake_all(p:ptr) -> i64 = syscall6(98,ptr_to_i64(p),1,2147483647,0,0,0)
 effect fn rt_word_wait(p:ptr,expected:i64,milliseconds:i64) -> i64
   = let timeout=stack_alloc(16) in let seconds=store_i64(timeout,0,milliseconds/1000) in let nanos=store_i64(timeout,8,milliseconds%1000*1000000) in
-    syscall6(98,ptr_to_i64(p),0,bit_and(expected,4294967295),ptr_to_i64(timeout),0,0)
+    let result=syscall6(98,ptr_to_i64(p),0,bit_and(expected,4294967295),ptr_to_i64(timeout),0,0) in
+    if result>=0 || result== -4 || result== -11 || result== -110 then result else rt_wait_ready_kernel(-1,0,1)
 effect fn rt_munmap (p : ptr, n : i64) -> i64 = syscall6(215, ptr_to_i64(p), n, 0, 0, 0, 0)
 ; madvise(MADV_DONTNEED): gives the pages back and keeps the mapping.
 effect fn rt_advise_unused (p : ptr, n : i64) -> i64 = syscall6(233, ptr_to_i64(p), n, 4, 0, 0, 0)

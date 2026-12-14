@@ -67,8 +67,23 @@ private effect(process,time) fn timeouts()->unit
     let full=mailbox_send(box,"two",at+25,stop) in let end=monotonic_ms().value in
     check !full.ok && full.error.code==110 && end>=at+25 in
     let got=mailbox_try_receive(box) in check got.ok && str_equal(got.value,"one") in noop()
+; Cancellation must wake all recently registered mailboxes, including
+; those created by different children after the token was inherited.
+private effect(process,time) fn cancel_many()->unit
+  = using stop=new_cancellation() in using ready=new_mailbox(4) in
+    let children=loop(i=0,ids=arr(j in 0..4) 0) while i<4 next(i+1,
+      let child=process_fork() in check child.ok in
+      if child.value==0 then (
+        using box=new_mailbox(1) in let sent=mailbox_try_send(ready,"ready") in check sent.ok in
+        let end=deadline_after(3000).value in let item=mailbox_receive(box,end,stop) in
+        let left=deadline_remaining(end) in let exit=process_exit(if !item.ok && item.error.code==125 && left>0 then 0 else 1) in ids) else
+      arr(j in 0..4) if j==i then child.value else ids[j]) yield ids in
+    let started=loop(i=0) while i<4 next(let msg=mailbox_receive(ready,deadline_after(3000).value,stop) in check msg.ok in i+1) yield i in
+    let slept=pause() in let cancelled=cancel(stop) in
+    let done=loop(i=0) while i<len(children) next(check i>=0 in let ok=joined(children[i]) in check ok in i+1) yield i in noop()
+
 effect(fs,process,time) fn main()->unit
-  = let a=late_box() in let b=close_reader() in
+  = let many=cancel_many() in let a=late_box() in let b=close_reader() in
     let c=blocked_senders(125) in let d=blocked_senders(32) in let e=blocked_senders(0) in
     let pid=release_receiver() in let ok=joined(pid) in check ok in
     let f=timeouts() in let g=exchange() in
