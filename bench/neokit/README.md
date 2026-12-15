@@ -71,3 +71,12 @@ A failed comparison or incomplete run exits nonzero. Results include raw
 timings for examining variance. Each run needs a new output file. Keep all
 trials when repeating borderline results. Check the native networking suite
 separately for partial writes, pipelining, cancellation and queue ownership.
+
+The async comparison uses five batches of 32 requests to a loopback peer
+that waits 500 ms before responding. After a 90 ms lead time, each batch
+sends 48 sequential health requests over fresh connections. The peer must
+still have all 32 requests in flight before and after the probes. The runner
+checks every response and records all 240 health timings per sample.
+Median health latency, p99 health latency and median batch duration must
+each match or beat 0.2.26. Use `--case async` to investigate that workload
+alone. A single workload cannot establish a full pass.

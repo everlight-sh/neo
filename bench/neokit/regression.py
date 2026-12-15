@@ -1,7 +1,9 @@
 """Paired NeoKit regression runs on Linux. See README.md for pinned inputs."""
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import http.client
+import http.server
 import importlib.util
 import json
 import os
@@ -10,6 +12,7 @@ import re
 from statistics import median
 import subprocess
 import tempfile
+import threading
 import time
 
 # The first three routes also have historical minimum rates on apteva-test.
@@ -23,10 +26,10 @@ PAIRS = 7
 
 
 @contextlib.contextmanager
-def serve(build, app):
+def serve(build, app, **extra):
     with tempfile.TemporaryDirectory(dir=Path.cwd().parent) as folder:
         env = {"NEOKIT_CACHE_DIR": str(Path(folder) / "cache")} if app == "features" else {}
-        proc, port = ssr.start([str(build / app / "server")], 0, env)
+        proc, port = ssr.start([str(build / app / "server")], 0, {**env, **extra})
         try:
             yield proc, port
         finally:
@@ -138,8 +141,78 @@ def measure_realtime(build):
     return dict(delivery_ms=median(samples), latencies=samples, replay=True)
 
 
+class SlowPeer(http.server.ThreadingHTTPServer):
+    request_queue_size = 128
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), SlowRequest)
+        self.lock = threading.Lock()
+        self.pending = 0
+
+
+class SlowRequest(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path != "/slow":
+            self.send_error(404)
+            return
+        with self.server.lock:
+            self.server.pending += 1
+        try:
+            time.sleep(.5)
+        finally:
+            with self.server.lock:
+                self.server.pending -= 1
+        self.send_response(200)
+        self.send_header("Content-Length", "5")
+        self.end_headers()
+        self.wfile.write(b"ready")
+
+
+def measure_async(build):
+    # Count actual upstream requests. Pending client futures alone cannot
+    # distinguish a suspended handler from work still in the accept queue.
+    samples = []
+    with SlowPeer() as peer, contextlib.ExitStack() as stack:
+        thread = threading.Thread(target=peer.serve_forever)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(peer.shutdown)
+        _, port = stack.enter_context(serve(build, "features", NEOKIT_ASYNC_HTTP_PORT=str(peer.server_port)))
+
+        def slow():
+            with get(port, "/async-api?target=/slow") as response:
+                assert response.read() == b"ready"
+
+        with ThreadPoolExecutor(32) as pool:
+            for _ in range(5):
+                start = time.perf_counter()
+                futures = [pool.submit(slow) for _ in range(32)]
+                time.sleep(.09)
+                with peer.lock:
+                    assert peer.pending == 32, ("before probes", peer.pending)
+                latencies = []
+                for _ in range(48):
+                    sent = time.perf_counter()
+                    with get(port, "/healthz") as response:
+                        body = response.read()
+                    latencies.append((time.perf_counter() - sent)*1000)
+                    assert json.loads(body)["ok"]
+                with peer.lock:
+                    assert peer.pending == 32, ("after probes", peer.pending)
+                for future in futures:
+                    future.result()
+                samples.append(dict(batch_ms=(time.perf_counter() - start)*1000, health_ms=latencies))
+    values = sorted(t for batch in samples for t in batch["health_ms"])
+    return dict(fast_ms=median(values), p99_ms=values[int(len(values)*.99)],
+                batch_ms=median(batch["batch_ms"] for batch in samples), samples=samples)
+
+
 def compare(case, baseline, candidate, floor):
-    fields = {"stream": ("shell_ms", "end_ms"), "sse": ("delivery_ms",)}
+    fields = {"stream": ("shell_ms", "end_ms"), "sse": ("delivery_ms",),
+              "async": ("fast_ms", "p99_ms", "batch_ms")}
     passed = True
     for key in fields.get(case, ("rps", "p99_us")):
         old, new = [[r[key] for r in rows] for rows in (baseline, candidate)]
@@ -160,6 +233,8 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seconds", type=int, choices=range(4, 9), default=4)
+    cases = [*ROUTES, "stream", "sse", "async"]
+    parser.add_argument("--case", choices=cases, help="Run just one diagnostic workload")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Enable Python assertions for the fixture validators")
@@ -174,7 +249,7 @@ def main():
     spec.loader.exec_module(ssr)
     passed = True
     with output.open("x") as out:
-        for case in [*ROUTES, "stream", "sse"]:
+        for case in ([args.case] if args.case else cases):
             floor = ROUTES[case][2] if case in ROUTES else 0
             reference = "22" if floor else "26"
             builds = [kit / "build" / reference, candidate]
@@ -187,6 +262,8 @@ def main():
                         row = measure_stream(build)
                     elif case == "sse":
                         row = measure_realtime(build)
+                    elif case == "async":
+                        row = measure_async(build)
                     else:
                         row = measure_http(build, case, args.seconds, 32)
                     row.update(case=case, server=str(build), round=i)
