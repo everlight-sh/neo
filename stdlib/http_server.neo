@@ -103,13 +103,29 @@ fn web_request(raw: Arr u8 n, stamp: i64) -> WebRequest
 fn web_static_request(path: Arr u8 n) -> WebRequest
   = WebRequest { method="GET",path=path,query="",body="",param="",raw="",route="",server=false,stamp=0 }
 
+private type WebHeaderScan = { at:i64, first:i64, end:i64 }
+
+; Compare the field in place against the lowercase key. Only the first
+; colon separates the name, even if a caller supplies a key containing one.
+private fn web_field_matches(borrow raw:Arr u8 n, at:i64, end:i64, borrow key:Arr u8 m) -> bool
+  = m<end-at && str_byte(raw,at+m)==58 &&
+    loop(i:i64{i>=0}=0, same=true) while same && i<m
+      next(i+1,let ch=str_byte(raw,at+i) in ch!=58 &&
+        (if ch>=65 && ch<=90 then ch+32 else ch)==i64(key[i])) yield same
+
+private fn web_header_step(borrow raw:Arr u8 n, borrow key:Arr u8 m, scan:WebHeaderScan) -> WebHeaderScan
+  = let at=scan.at in let end=http_line_end(raw,at) in
+    if end<=at then scan with { at=n }
+    else if web_field_matches(raw,at,end,key) then WebHeaderScan { at=end+2,first=at+m+1,end=end }
+    else scan with { at=end+2 }
+
 fn web_header(raw: Arr u8 n, name: Arr u8 m) -> Arr u8 _
+  ; Preserve last-value semantics and stop at the empty line. Materialize
+  ; only the selected value, with no per-field lowercase buffer.
   = let first=http_line_end(raw,0) in
-    loop(at=if first<0 then n else first+2,value="",done=false) while !done && at<n
-      next(let end=http_line_end(raw,at) in if end<0 then n else end+2,
-        let end=http_line_end(raw,at) in let line=str_slice(raw,at,end) in let colon=str_find(line,":") in
-        if colon.present && str_equal(http_lower(str_slice(line,0,colon.value)),name) then str_trim(str_slice(line,colon.value+1,len(line))) else value,
-        let end=http_line_end(raw,at) in end<=at) yield value
+    let found=loop(scan=WebHeaderScan { at=if first<0 then n else first+2,first=0,end=0 }) while scan.at<n
+      next(web_header_step(raw,name,scan)) yield scan in
+    if found.first==0 then "" else str_trim(str_slice(raw,found.first,found.end))
 
 ; Text without % (or +, when plus means space) decodes to itself; only the
 ; validity checks remain.

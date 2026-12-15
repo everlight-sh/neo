@@ -16,3 +16,15 @@ fn test_chunked_request_body() -> bool
 fn test_response_header_validation() -> bool
   = web_header_safe("application/json\t") && !web_header_safe("text/plain\r\nX-Injected: yes") &&
     !web_header_safe("text/plain\0") && !web_header_safe("text/plain\x7f")
+
+fn test_header_last_complete_field() -> bool
+  = let raw="GET / HTTP/1.1\r\nX-Key: first\r\nX-KEY:\t second:part \t\r\nx-key-extra: ignored\r\n\r\nx-key: body\r\n" in
+    str_equal(web_header(raw,"x-key"),"second:part") &&
+    str_equal(web_request_header(web_request(raw,0),"X-Key"),"second:part") &&
+    len(web_header(raw,"x-key: first"))==0 && len(web_header(raw,"x-ke"))==0 &&
+    len(web_header(raw,"X-Key"))==0 && len(web_header(raw,"missing"))==0
+
+fn test_header_empty_and_incomplete() -> bool
+  = len(web_header("GET / HTTP/1.1\r\nX: value\r\nx:\r\n\r\n","x"))==0 &&
+    str_equal(web_header("GET / HTTP/1.1\r\nX: value\r\nx: truncated","x"),"value") &&
+    len(web_header("GET / HTTP/1.1","x"))==0
