@@ -2094,12 +2094,24 @@ fn cg_sum_slot(borrow m:Mods, move s:CgState, move body:CgState, borrow r:CgRang
     let tail=cg_counted_tail(cg_write(cg_counted_head(s,r,"") with { block=updated.block },updated.text),r) in
     cg_write(tail,concat("  ",accumulator," = load ",record,", ptr ",slot,", align 8\n")) with { value=result }
 
-fn cg_sum_range(borrow m:Mods, move s:CgState, move body:CgState, borrow r:CgRange, borrow accumulator:Arr u8 _, borrow sticky:Arr u8 _) -> CgState
+; A predicate count over a nonnegative start visits at most INT64_MAX
+; elements. Its partial sums fit in i64 even when the range is split into
+; parallel chunks. Keep lowering the predicate normally, including traps.
+fn cg_predicate_count(borrow m:Mods, n:Node) -> bool
+  = let body=md_node(m,n.d) in if body.kind!=n_if() then false else
+    let low=md_node(m,n.b) in let yes=md_node(m,body.b) in let no=md_node(m,body.c) in
+    low.kind==n_num() && low.b==0 && low.a>=0 &&
+    yes.kind==n_num() && yes.b==0 && (yes.a==0 || yes.a==1) &&
+    no.kind==n_num() && no.b==0 && (no.a==0 || no.a==1)
+
+fn cg_sum_range(borrow m:Mods, move s:CgState, move body:CgState, borrow r:CgRange, borrow accumulator:Arr u8 _, borrow sticky:Arr u8 _, predicate:bool) -> CgState
   = let ty=body.value.ty in let result=body.value with { operand=accumulator } in
     let body=body with { line=s.line } in
+    let count=predicate && ty==n_t_i64() && !s.runtime && len(sticky)==0 in
     if ty==n_t_rec() then cg_sum_slot(m,s,body,r,accumulator)
-    else if ty==n_t_i64() && !s.runtime then cg_sum_wide(s,body,r,accumulator,sticky) else
-    let updated=cg_sum_add(body,ty,accumulator,body.value.operand) in
+    else if ty==n_t_i64() && !s.runtime && !count then cg_sum_wide(s,body,r,accumulator,sticky) else
+    let updated=if count then cg_ins(body,ty,concat("add nuw nsw i64 ",accumulator,", ",body.value.operand)) else
+      cg_sum_add(body,ty,accumulator,body.value.operand) in
     let initial=if ty==n_t_i64() then "0" else if ty==n_t_f64() then "0.0" else "zeroinitializer" in
     let phi=concat("  ",accumulator," = phi ",cg_type_of(result)," [ ",initial,
       ", %",cg_label(s.block)," ], [ ",updated.value.operand,", %",cg_label(r.latch)," ]\n") in
@@ -2608,6 +2620,23 @@ fn cg_byte_fill(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let s=cg_store_element(s,array,offset,cg_value(n_t_u8(),int_text(special))) in
     cg_block(cg_jump(s,done),done) with { value=array }
 
+; Split an index comparison into the runs below and above its threshold.
+; Clamp before subtracting, so neither run can exceed the allocation.
+fn cg_bool_fill(borrow m:Mods, move s:CgState, n:Node, borrow lo:Arr u8 _, borrow hi:Arr u8 _) -> CgState
+  = let test=md_node(m,n.d) in let key=int_text(md_node(m,test.c).a) in
+    let s=cg_integer_arithmetic(s with { line=n.line },"sub",hi,lo) in let count=s.value.operand in
+    let s=cg_array_allocate(m,s,cg_value(n_t_bool(),""),count) in let array=s.value in
+    let s=cg_extract(s,array,0,n_t_ptr()) in let base=s.value.operand in
+    let s=cg_ins(s,n_t_bool(),concat("icmp slt i64 ",key,", ",lo)) in
+    let s=cg_ins(s,n_t_i64(),concat("select i1 ",s.value.operand,", i64 ",lo,", i64 ",key)) in let start=s.value.operand in
+    let s=cg_ins(s,n_t_bool(),concat("icmp sgt i64 ",start,", ",hi)) in
+    let s=cg_ins(s,n_t_i64(),concat("select i1 ",s.value.operand,", i64 ",hi,", i64 ",start)) in let cut=s.value.operand in
+    let s=cg_ins(s,n_t_i64(),concat("sub i64 ",cut,", ",lo)) in let left=s.value.operand in
+    let s=cg_ins(s,n_t_i64(),concat("sub i64 ",hi,", ",cut)) in let right=s.value.operand in
+    let s=cg_offset(s,"i8",base,left) in
+    cg_write(s,concat("  call void @llvm.memset.p0.i64(ptr ",base,", i8 ",if test.a==22 then "1" else "0",", i64 ",left,", i1 false)\n",
+      "  call void @llvm.memset.p0.i64(ptr ",s.value.operand,", i8 ",if test.a==22 then "0" else "1",", i64 ",right,", i1 false)\n")) with { value=array }
+
 fn cg_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, id:i64, n:Node) -> CgState
   = let s=cg_expr(m,fns,env,s,n.b) in if s.error>=0 then s else let lo=s.value.operand in
     let s=cg_expr(m,fns,env,s,n.c) in if s.error>=0 then s else let hi=s.value.operand in
@@ -2616,7 +2645,8 @@ fn cg_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, mov
 ; n.c are then only looked at for what kind of expression they are).
 fn cg_range_at(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, id:i64, n:Node,
                borrow lo:Arr u8 _, borrow hi:Arr u8 _) -> CgState
-  = if !s.runtime && rg_byte_fill(m,n) && !cg_range_empty(m,n) then cg_byte_fill(m,fns,env,s,n,lo,hi) else
+  = if !s.runtime && rg_bool_fill(m,n) && !cg_range_empty(m,n) then cg_bool_fill(m,s,n,lo,hi) else
+    if !s.runtime && rg_byte_fill(m,n) && !cg_range_empty(m,n) then cg_byte_fill(m,fns,env,s,n,lo,hi) else
     if cg_par_wanted(m,s,n) then cg_par_range(m,fns,env,s,id,n,lo,hi) else
     let quick=cg_arr_lanes(m,fns,env,s,n,lo,hi) in if quick.error<0 then quick else
     let blocks=cg_lane_try(m,fns,env,s,n,lo,hi) in let lanes=blocks.state.error<0 && cg_lane_pays(s,blocks.state.text) in
@@ -2632,7 +2662,7 @@ fn cg_range_at(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, 
     let body=cg_ends_body(m,fns,inner,s with { text=tx_empty(), globals=tx_empty(), serial=done+4, block=work },n.d,rest,cg_sticky_slot(done)) in
     let sticky=body.pending in let body=body with { pending=tx_empty() } in
     if body.error>=0 then body else if n.kind==n_sum() then
-      let total=cg_sum_range(m,s with { line=n.line },body,range,accumulator,sticky) in
+      let total=cg_sum_range(m,s with { line=n.line },body,range,accumulator,sticky,cg_predicate_count(m,n)) in
       if lanes then cg_lane_total(total,blocks) else total
     else if !cg_supported(body.value) then s with { error=id }
     ; An empty array is a constant, like an empty string: nothing to allocate.
@@ -2750,7 +2780,7 @@ fn cg_par_region(borrow m:Mods, borrow fns:Arr i64 _, borrow captured:Arr CgBind
     if body.error>=0 || !cg_supported(body.value) || (!totals && cg_counted(m,body.value)) then
       CgRegion { state=body, ok=false, element=element, code=tx_empty() } else
     let r=if totals then
-        let total=cg_sum_range(m,r with { line=n.line },body,range,accumulator,sticky) in
+        let total=cg_sum_range(m,r with { line=n.line },body,range,accumulator,sticky,cg_predicate_count(m,n)) in
         let total=if lanes then cg_lane_total(total,blocks) else total in let value=total.value in
         let at=cg_offset(total,cg_type_of(element),output,"%chunk") in
         cg_write(at,concat("  store ",cg_typed(value),", ptr ",at.value.operand,", align 8\n"))
@@ -2877,7 +2907,7 @@ fn cg_par_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
       successor=cg_reg(done+2), lo="0", hi=chunks } in
     let at=cg_offset(s with { text=tx_empty(), globals=tx_empty(), serial=done+4, block=work },cg_type_of(element),output.operand,range.iterator) in
     let term=cg_ins_value(at,element,concat("load ",cg_type_of(element),", ptr ",at.value.operand,", align 8")) in
-    let total=cg_sum_range(m,s,term,range,cg_reg(done+3),tx_empty()) in
+    let total=cg_sum_range(m,s,term,range,cg_reg(done+3),tx_empty(),false) in
     cg_write(total,concat("  call void @ax_free(ptr ",output.operand,", i64 ",bytes,")\n"))
 
 ; Whether expression id edits the array named name in place on every path: a

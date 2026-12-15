@@ -212,6 +212,14 @@ stdin-file = "vectors/shared_arrays/runs.in"
 stdout = "shared_arrays.neo: 6 runs OK\n"
 timeout = 300
 
+[[test]]
+name = "predicate-counts"
+file = "drivers/language_sweep.neo"
+args = ["fixtures/predicate_counts.neo"]
+stdin-file = "vectors/predicate_counts/runs.in"
+stdout = "predicate_counts.neo: 24 runs OK\n"
+timeout = 300
+
 # A parameter its function hands on is owned, so set updates the caller's
 # array in place: the sieve allocates a fixed amount whatever n is.
 [[test]]

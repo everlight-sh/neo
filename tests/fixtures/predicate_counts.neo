@@ -1,0 +1,13 @@
+; Literal cutoffs before, within and beyond each range. Check both orders
+; of the predicate arms, weighted sums and lower bounds other than zero.
+fn main(n:i64{n>=0}) -> i64
+  = let after=arr(i in 0..n) i>=2 in let before=arr(i in 0..n) i<2 in
+    let all=arr(i in 3..n+3) i>=1 in let prefix=arr(i in 3..n+3) i<7 in
+    let none=arr(i in 0..n) i>=9223372036854775807 in
+    let wrong=sum(i in 0..n) if after[i]!=(i>=2) || before[i]==after[i] ||
+      !all[i] || prefix[i]!=(i<4) || none[i] then 1 else 0 in
+    let yes=sum(i in 0..n) if after[i] then 1 else 0 in
+    let no=sum(i in 0..n) if after[i] then 0 else 1 in
+    let odd=sum(i in 2..n+2) if i%2==1 then 1 else 0 in
+    let weighted=sum(i in 0..n) if after[i] then 2 else 1 in
+    check wrong==0 && yes+no==n && weighted==n+yes && odd==n/2 in yes

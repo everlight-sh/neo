@@ -59,8 +59,16 @@ fn rg_byte_fill(borrow m:Mods, n:Node) -> bool
     let lhs=md_node(m,test.b) in
     rg_is(m,test.b,n.a) || (lhs.kind==n_bin() && lhs.a==24 && rg_is(m,lhs.b,n.a) &&
       md_node(m,lhs.c).kind==n_num() && md_node(m,lhs.c).b==0 && md_node(m,lhs.c).a==1)
+; The result changes at most once. Only lift a literal comparison,
+; so an empty range cannot execute any extra user code.
+fn rg_bool_fill(borrow m:Mods, n:Node) -> bool
+  = if n.kind!=n_arrc() then false else
+    let test=md_node(m,n.d) in
+    if test.kind!=n_bin() || (test.a!=9 && test.a!=22) || !rg_is(m,test.b,n.a) then false else
+    let key=md_node(m,test.c) in key.kind==n_num() && key.b==0
+
 fn rg_candidate(borrow m:Mods, n:Node) -> bool
-  = (n.kind==n_sum() || (n.kind==n_arrc() && !rg_fill(m,n.d) && !rg_byte_fill(m,n))) && !rg_short(m,n)
+  = (n.kind==n_sum() || (n.kind==n_arrc() && !rg_fill(m,n.d) && !rg_byte_fill(m,n) && !rg_bool_fill(m,n))) && !rg_short(m,n)
 
 fn rg_list(borrow m:Mods, borrow fns:Arr i64 _, move w:RgWalk, list:i64, field:i64) -> RgWalk
   = loop (i=0, out=w) while i<ast_list_len(m.ast,list)
