@@ -65,6 +65,14 @@ effect fn pk_fetch_command(borrow root:Arr u8 _) -> unit
     if len(fetched.error)>0 then bd_error(fetched.error) else
     let shown=print_out(concat("{\"action\": \"fetch\", \"ok\": true, \"fetched\": ",int_text(fetched.count),"}\n")) in noop()
 
+; Always resolve and hash the graph first. Only the durable replace can
+; be skipped, and only for an identical regular file (never a symlink).
+effect(fs,process) fn pk_save_lock(borrow path:Arr u8 _, borrow contents:Arr u8 _) -> IntResult
+  = let info=fs_stat(path,false) in
+    let same=if !info.ok || info.kind!=8 || info.size!=len(contents) then false else
+      let previous=fs_read(path) in previous.ok && tx_equal(previous.value,contents) in
+    if same then int_ok(len(contents)) else fs_atomic_replace_mode(path,contents,438)
+
 effect fn pk_command(borrow action:Arr u8 _, borrow input:Arr u8 _) -> unit
   = let project=pk_root(input) in if !project.ok then bd_error(project.error.message) else
     let root=project.value in if tx_equal(action,"fetch") then pk_fetch_command(root) else
@@ -73,7 +81,7 @@ effect fn pk_command(borrow action:Arr u8 _, borrow input:Arr u8 _) -> unit
     let result=if len(lock.error)==0 && vendoring then pk_vendor(root,lock.value) else lock in
     if len(result.error)>0 then bd_error(result.error) else
     let saved=if creating || vendoring then
-      fs_atomic_replace_mode(pk_lock_path(root),concat(pk_pretty(result.value,0),"\n"),438) else int_ok(0) in
+      pk_save_lock(pk_lock_path(root),concat(pk_pretty(result.value,0),"\n")) else int_ok(0) in
     if !saved.ok then bd_error(concat("cannot write package lock: ",saved.error.message)) else
     let shown=print_out(concat("{\"action\": ",pk_quote(action),", \"ok\": true, \"packages\": ",
       int_text(pk_get(result.value,"packages").count),", \"root\": ",pk_quote(pk_text(result.value,"root")),"}\n")) in noop()

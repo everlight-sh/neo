@@ -43,7 +43,11 @@ effect fn pk_tree(borrow base:Arr u8 _) -> unit
 effect fn pk_lock_and_vendor(borrow tools:DvTools, borrow base:Arr u8 _) -> Arr u8 _
   = let tree=pk_tree(base) in let app=pt_join(base,"app") in let main=pt_join(app,"src/main.neo") in
     let a=pk_ok(tools,"lock",app) in let first=dv_read(pt_join(app,"neo.lock")) in
-    let b=pk_ok(tools,"lock",app) in
+    let path=pt_join(app,"neo.lock") in let before=fs_stat(path,false) in
+    let b=pk_ok(tools,"lock",app) in let after=fs_stat(path,false) in
+    let unchanged=dv_expect(before.ok && after.ok && before.mtime_ns==after.mtime_ns,"unchanged lock was rewritten") in
+    let edited=ru_write(path,concat(" ",pt_slice(first,1,len(first)))) in
+    let repaired=pk_ok(tools,"lock",app) in
     let c=dv_expect(tx_equal(first,dv_read(pt_join(app,"neo.lock"))),"neo pkg lock is not deterministic") in
     let d=dv_expect(ru_contains(first,"\"app@0.1.0\"") && ru_contains(first,"\"math@1.2.3\""),"the lock does not list both packages") in
     let digest=pk_answer(tools,main,pt_join(base,"app.bin"),md_words()) in

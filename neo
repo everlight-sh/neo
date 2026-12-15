@@ -37,7 +37,15 @@ stack_limits() {
   fi
   stack=$(ulimit -S -s 2>/dev/null) && hard_stack=$(ulimit -H -s 2>/dev/null)
 }
-if stack_limits; then
+# Darwin's /bin/sh supports raising the soft limit to the hard limit
+# directly (65520 KiB on arm64). Avoid two forks on every invocation.
+darwin_stack() {
+  case ${OSTYPE:-} in
+    darwin*) [ -n "${BASH_VERSION:-}" ] && ulimit -S -s hard 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+if ! darwin_stack && stack_limits; then
   wanted_stack=65536
   case $hard_stack in
     ''|unlimited) ;;
