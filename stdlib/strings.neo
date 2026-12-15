@@ -226,12 +226,16 @@ fn bytes_le16(text:Arr u8 n,at:i64) -> i64 = byte_read_le(text,at,2)
 fn bytes_le32(text:Arr u8 n,at:i64) -> i64 = byte_read_le(text,at,4)
 fn bytes_le64(text:Arr u8 n,at:i64) -> i64 = byte_read_le(text,at,8)
 
-; Compare a pattern at an offset without allocating a slice. Invalid bounds
-; fail, and every word/tail load remains inside both validated ranges.
-fn bytes_match_at(borrow text:Arr u8 n,at:i64,borrow pattern:Arr u8 m) -> bool
+private fn bytes_match_long(borrow text:Arr u8 _,at:i64,borrow pattern:Arr u8 m) -> bool
+  = loop(i=8,same=true) while same && i<m-8 next(i+8,bytes_le64(text,at+i)==bytes_le64(pattern,i)) yield same
+; Compare a pattern at an offset without a slice. Overlap the last word
+; with the first or middle word, keeping every load inside the match.
+; Literal patterns up to 32 bytes need no loop or byte-wise remainder.
+inline fn bytes_match_at(borrow text:Arr u8 n,at:i64,borrow pattern:Arr u8 m) -> bool
   = if at<0 || at>n || m>n-at then false else
-    let end=loop(i:i64{i>=0}=0,same=true) while same && i<=m-8 next(i+8,byte_read_le(text,at+i,8)==byte_read_le(pattern,i,8)) yield if same then i else -1 in
-    if end<0 then false else
-    let four=m-end>=4 in let first=!four || bytes_le32(text,at+end)==bytes_le32(pattern,end) in let middle_at=end+(if four then 4 else 0) in
-    let two=m-middle_at>=2 in let middle=!two || bytes_le16(text,at+middle_at)==bytes_le16(pattern,middle_at) in let last=middle_at+(if two then 2 else 0) in
-    first && middle && (last==m || (check last>=0 && last<m && at+last>=0 && at+last<n in text[at+last]==pattern[last]))
+    if m<2 then m==0 || str_byte(text,at)==str_byte(pattern,0) else
+    if m<4 then bytes_le16(text,at)==bytes_le16(pattern,0) && bytes_le16(text,at+(m-2))==bytes_le16(pattern,m-2) else
+    if m<8 then bytes_le32(text,at)==bytes_le32(pattern,0) && bytes_le32(text,at+(m-4))==bytes_le32(pattern,m-4) else
+    bytes_le64(text,at)==bytes_le64(pattern,0) && bytes_le64(text,at+(m-8))==bytes_le64(pattern,m-8) &&
+      (m<=16 || (if m>32 then bytes_match_long(text,at,pattern) else
+        bytes_le64(text,at+8)==bytes_le64(pattern,8) && (m<=24 || bytes_le64(text,at+16)==bytes_le64(pattern,16))))

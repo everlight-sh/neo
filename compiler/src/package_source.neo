@@ -37,12 +37,16 @@ effect(fs,unsafe) fn pk_walk(borrow root:Arr u8 _, borrow relative:Arr u8 _, mov
       else if kind<0 then found with { error=concat("cannot read package file type: ",path) } else found) yield found
 
 type PkStream = { hash:Sha256Stream, count:i64, status:IntResult, done:bool }
-effect(fs) fn pk_stream(input:i64, output:i64, move hash:Sha256Stream) -> PkStream
+effect(fs) fn pk_stream(input:i64, output:i64, expected:i64, move hash:Sha256Stream) -> PkStream
   = loop (s=PkStream { hash=hash, count=0, status=int_ok(0), done=false })
       while !s.done && s.status.ok next (
-        let part=file_read_chunk(input,65536) in
+        ; A sized input can fill its result directly. Still probe for
+        ; growth at EOF and reject it through the caller's count check.
+        let left=expected-s.count in
+        let part=file_read_chunk(input,if expected<0 || left>=65536 then 65536 else if left<=0 then 1 else left) in
         if !part.ok then s with { status=int_error(part.error.code,part.error.message,0) }
         else if len(part.value)==0 then s with { done=true }
+        else if expected>=0 && left<=0 then s with { count=s.count+1,done=true }
         else PkStream { hash=if output<0 then sha256_stream_add(s.hash,part.value) else s.hash,
           count=s.count+len(part.value),status=if output<0 then int_ok(0) else file_write(output,part.value),done=false }) yield s
 
@@ -54,7 +58,7 @@ effect(fs,unsafe) fn pk_hash_file(borrow path:Arr u8 _, borrow relative:Arr u8 _
     if size<0 || !reset.ok then let closed=file_close(input.value) in
       PkDigest { hash=hash, error=concat("cannot size package file: ",path) }
     else let header=concat(relative,"\0",int_text(size),"\0") in
-    let read=pk_stream(input.value,-1,sha256_stream_add(hash,header)) in let closed=file_close(input.value) in
+    let read=pk_stream(input.value,-1,size,sha256_stream_add(hash,header)) in let closed=file_close(input.value) in
     PkDigest { hash=read.hash,
       error=if !read.status.ok || !closed.ok then concat("cannot read package file: ",path)
         else if read.count!=size then concat("package file changed while hashing: ",path) else "" }
@@ -73,7 +77,7 @@ effect(fs,unsafe) fn pk_copy_file(borrow source:Arr u8 _, borrow target:Arr u8 _
     let terminated=concat(target,"\0") in let output=rt_open_mode(data(terminated),rt_open_exclusive(),438) in
     if output<0 then let code=i64(load_i32(rt_errno(),0)) in let closed=file_close(input.value) in
       int_error(code,concat("cannot create vendored file: ",target),0)
-    else let copied=pk_stream(input.value,output,sha256_stream_start()) in
+    else let copied=pk_stream(input.value,output,-1,sha256_stream_start()) in
     let closed_in=file_close(input.value) in let closed_out=file_close(output) in
     if !copied.status.ok then copied.status else if !closed_in.ok then closed_in else closed_out
 

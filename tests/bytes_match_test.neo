@@ -1,0 +1,17 @@
+import "std:strings"
+
+; Check the overlap between the first, interior and final word by
+; changing each byte in turn. Use a nonzero offset and an exact end.
+private fn match_width(n:i64{n>=0}) -> bool
+  = let pattern=arr(i in 0..n) u8(bit_and(i*31,255)) in
+    let text=concat("abc",pattern) in
+    bytes_match_at(text,3,pattern) && !bytes_match_at(text,4,pattern) &&
+      loop(j=0,ok=true) while ok && j<n next(j+1,
+        let changed=arr(i in 0..n) u8(bit_and(i*31+(if i==j then 1 else 0),255)) in
+        !bytes_match_at(text,3,changed)) yield ok
+
+fn test_match_overlaps() -> bool
+  = loop(n=0,ok=true) while ok && n<=97 next(n+1,check n>=0 in match_width(n)) yield ok
+fn test_match_bounds() -> bool
+  = !bytes_match_at("",-1,"") && !bytes_match_at("abc",9223372036854775807,"a") &&
+    bytes_match_at("abc",3,"") && bytes_match_at("a\0b",1,"\0b")
