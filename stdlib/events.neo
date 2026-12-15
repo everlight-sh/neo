@@ -72,6 +72,11 @@ effect(process) fn event_publish(channel:EventChannel,event:Arr u8 n,json:Arr u8
   = event_publish_once(channel,event,json,stamp,0)
 private fn event_batch_error(code:i64)->EventBatch
   = EventBatch {ok=false,epoch=0,latest=0,oldest=0,reset=false,events=arr(i in 0..0) EventMessage {sequence=0,stamp=0,event="",json=""},error=Error {code=code,message="Event channel unavailable",position=0}}
+private effect(process) fn event_copy_slot(p:ptr,sequence:i64,capacity:i64,stride:i64)->EventMessage
+  = check capacity>0 in let slot=ptr_add(p,128+((sequence-1)%capacity)*stride) in
+    let n=load_i64(slot,16) in let m=load_i64(slot,24) in check n>=0 && n<=48 && m>=0 && m<=8192 in
+    EventMessage {sequence=sequence,stamp=load_i64(slot,8),event=view(ptr_add(slot,32),n),json=view(ptr_add(slot,80),m)}
+
 effect(process) fn event_read(channel:EventChannel,after:i64,limit:i64)->EventBatch
   = let counted=store_i64(runtime_state(),1920,load_i64(runtime_state(),1920)+1) in
     let root=rt_events_root() in let p=event_address(channel) in
@@ -81,11 +86,13 @@ effect(process) fn event_read(channel:EventChannel,after:i64,limit:i64)->EventBa
     let latest=load_i64(p,16) in let capacity=load_i64(root,16) in check capacity>0 in let oldest=if latest>=capacity then latest-capacity+1 else 1 in
     let reset=after<oldest-1 || after>latest in let start=if reset then (if latest==0 then 1 else latest) else after+1 in
     let count=if latest<start then 0 else if latest-start+1>limit then limit else latest-start+1 in check count>=0 in
-    let list=loop(i=0,out=vec_empty::<EventMessage>()) while i<count next(i+1,
-      let sequence=start+i in let slot=ptr_add(p,128+((sequence-1)%capacity)*(80+event_stride(root))) in
-      let n=load_i64(slot,16) in let m=load_i64(slot,24) in check n>=0 && n<=48 && m>=0 && m<=8192 in
-      vec_push(out,EventMessage {sequence=sequence,stamp=load_i64(slot,8),event=view(ptr_add(slot,32),n),json=view(ptr_add(slot,80),m)})) yield out in
-    let messages=arr(i in 0..count) match vec_get(list,i) {None=>EventMessage {sequence=0,stamp=0,event="",json=""},Some(message)=>message} in
+    ; Snapshot each slot under the lock. A single event (the live path)
+    ; needs one array, without vector capacity, Option slots or a second copy.
+    let stride=80+event_stride(root) in
+    let messages=if count==1 then
+      let message=event_copy_slot(p,start,capacity,stride) in arr(i in 0..1) message
+    else loop(i=0,out=arr(j in 0..0) EventMessage {sequence=0,stamp=0,event="",json=""}) while i<count
+      next(i+1,push(out,event_copy_slot(p,start+i,capacity,stride))) yield out in
     let unlocked=event_unlock(p,false) in EventBatch {ok=true,epoch=load_i64(root,32),latest=latest,oldest=oldest,reset=reset,events=messages,error=no_error()}
 effect(process) fn event_latest(channel:EventChannel)->EventBatch = event_read(channel,9007199254740991,1)
 effect(process) fn event_read_count()->i64 = load_i64(runtime_state(),1920)

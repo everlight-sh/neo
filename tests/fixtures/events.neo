@@ -12,8 +12,15 @@ effect fn main()->i64
       check sent.ok && sent.value==2 in let exited=ax_exit(0) in 0 else
     let joined=process_wait(child.value) in check joined.ok && joined.value==0 in
     let batch=event_read(channel,0,4) in check batch.ok && len(batch.events)==2 && batch.events[1].sequence==2 in
+    let single=event_read(channel,0,1) in
+    check single.ok && len(single.events)==1 && single.events[0].sequence==1 in
     let third=event_publish(channel,"invoice","{}",1002) in let fourth=event_publish(channel,"invoice","{}",1003) in
     check str_equal(batch.events[0].json,"{\"amount\":29}") in
+    check str_equal(single.events[0].event,"invoice") && str_equal(single.events[0].json,"{\"amount\":29}") in
+    let empty=event_read(channel,4,4) in check empty.ok && !empty.reset && len(empty.events)==0 in
+    let wrapped=event_read(channel,1,4) in check wrapped.ok && !wrapped.reset && len(wrapped.events)==3 in
+    check wrapped.events[0].sequence==2 && wrapped.events[1].sequence==3 && wrapped.events[2].sequence==4 in
+    check str_equal(wrapped.events[0].event,"signup") && wrapped.events[2].stamp==1003 in
     let reset=event_read(channel,0,4) in check reset.ok && reset.reset && reset.oldest==2 && len(reset.events)==1 && reset.events[0].sequence==4 in
     let replay=event_read(channel,2,4) in check replay.ok && !replay.reset && len(replay.events)==2 && replay.events[0].sequence==3 in
     let frame=sse_encode("invoice","café\n東京","epoch.4") in check frame.ok && str_find(frame.value,"data: 東京\n\n").present in

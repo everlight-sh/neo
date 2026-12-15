@@ -165,9 +165,9 @@ effect fn rt_fiber_step(job:ptr,now:i64)->i64
       let clear=store_ptr(runtime_state(),1760,null()) in let restored=store_ptr(runtime_state(),1616,previous) in store_i64(runtime_state(),1624,generation) in
     let disposed=if load_i64(job,248)==3 && load_i64(job,312)!=0 then rt_fiber_dispose(job) else noop() in
     if ready then 1 else 0
-effect fn rt_fiber_tick_limit(budget:i64)->unit
+effect fn rt_fiber_tick_limit(budget:i64)->bool
   = let table=load_ptr(runtime_state(),1744) in let trimmed=if table==null() then noop() else rt_fiber_trim(rt_fiber_extra(table)) in
-    if load_i64(runtime_state(),1784)==0 then noop() else
+    if load_i64(runtime_state(),1784)==0 then false else
     let slots=load_ptr(runtime_state(),1744) in let started=rt_clock_ns() in let now=started/1000000 in
     let polled=if load_i64(runtime_state(),1768)==0 then rt_fiber_poll(0) else noop() in
     let limit=rt_fiber_limit() in let cursor=load_i64(runtime_state(),1840) in
@@ -178,14 +178,18 @@ effect fn rt_fiber_tick_limit(budget:i64)->unit
     ; holds the CPU (a key derivation, a large render) is followed by the
     ; caller's socket work, not by more fibers. Those left ready keep the next
     ; wait nonblocking and resume from the saved cursor.
-    let next_slot=loop(slot=if cursor<limit then cursor else 0,visited=0,ran=0)
+    loop(slot=if cursor<limit then cursor else 0,visited=0,ran=0)
       while visited<limit && ran<budget
       next(if slot+1==limit then 0 else slot+1,visited+1,
         let job=ptr_add(slots,slot*384) in
-        if load_i64(job,248)==0 then ran else if rt_fiber_step(job,now)==0 then ran else
-        if ran%4==3 && rt_clock_ns()-started>=1000000 then budget else ran+1) yield slot in
-    store_i64(runtime_state(),1840,next_slot)
-effect fn rt_fiber_tick()->unit = rt_fiber_tick_limit(32)
+        let status=load_i64(job,248) in
+        ; Socket waits have no group/child readiness condition. Leave the
+        ; heavier resume path cold until a notification, timeout or cancel.
+        if status==0 || (status==2 && load_i64(job,256)>=0 && load_i64(job,344)==0 &&
+          load_i64(job,272)>now && load_i64(job,280)>now && load_i64(job,288)==0) then ran
+        else if rt_fiber_step(job,now)==0 then ran else
+        if ran%4==3 && rt_clock_ns()-started>=1000000 then budget else ran+1) yield (let saved=store_i64(runtime_state(),1840,slot) in ran>0)
+effect fn rt_fiber_tick()->unit = let ran=rt_fiber_tick_limit(32) in noop()
 effect fn rt_fiber_timeout(maximum:i64)->i64
   = if load_i64(runtime_state(),1784)==0 then maximum else
     let slots=load_ptr(runtime_state(),1744) in let now=rt_clock_ns()/1000000 in let limit=rt_fiber_limit() in

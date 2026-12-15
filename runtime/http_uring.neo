@@ -559,11 +559,12 @@ effect fn rt_http_uring_worker (d : ptr, listener : i64, handler : ptr, control 
     let waiting = stack_alloc(24) in let zeroed = memset(waiting, i32(0), 24) in
     let limit = store_i64(waiting, 16, ptr_to_i64(timeout)) in
     let served = loop (running = true) while running
-      next (let pending = load_i64(runtime_state(), 1640) > 0 || load_i64(runtime_state(), 1784) > 0 in
-            let ticks = rt_async_tick(states, load_i64(local, 0)) in
+      next (let changed = rt_async_tick(states, load_i64(local, 0)) in
             let draining = if signal < 0 then false else rt_uring_draining(d, control, states, load_i64(local, 0), listener) in
             if draining then false else
-            let synced = if !pending then noop() else rt_uring_sync(d, states, load_i64(local, 0)) in
+            ; A blocked task changed no socket interests. Avoid walking
+            ; every connection on unrelated completions while it waits.
+            let synced = if !changed then noop() else rt_uring_sync(d, states, load_i64(local, 0)) in
             let swept = if rt_http_sweep_due() then rt_uring_sweep(states, load_i64(local, 0), control, parent) else noop() in
             let listening = if load_i64(control, 0) == worker && load_i64(local, 8) == 0 && atomic_load_i64(control, 8) == 0 then
               let polled = rt_uring_push(d, 6, target, 0, 0, 1, 0) in store_i64(local, 8, 1) else noop() in
