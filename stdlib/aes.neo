@@ -378,6 +378,17 @@ effect() fn aes128_gcm_seal_kept(kept:ptr,key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8
     if n!=16 || m!=12 || a>16777216 || p>16777216 then bytes_error(22,"invalid AES-GCM input",0) else
     let out=byte_uninit(p+16) in let tag=gcm_seal_kernel(gcm_context_kept(kept,key,nonce),aad,plaintext,data(out),kept,true) in
     let stored=gcm_store(data(out),p,tag) in bytes_ok(out)
+; For protocols that send the authenticated header verbatim, seal into
+; the final frame. The prepared key has the same lifetime as for seal_kept.
+effect() fn aes128_gcm_frame_kept(kept:ptr,key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,plaintext:Arr u8 p) -> BytesResult
+  = if n!=16 || m!=12 || a>16777216 || p>16777216 then bytes_error(22,"invalid AES-GCM input",0) else
+    if !aes_hardware() then (
+      let protected=aes128_gcm_seal(key,nonce,aad,plaintext) in
+      if protected.ok then bytes_ok(concat(aad,protected.value)) else protected) else
+    let out=byte_uninit(a+p+16) in let prefix=if a>0 then memcpy(data(out),data(aad),a) else data(out) in
+    let dst=ptr_add(data(out),a) in
+    let tag=gcm_seal_kernel(gcm_context_kept(kept,key,nonce),aad,plaintext,dst,kept,true) in
+    let stored=gcm_store(dst,p,tag) in bytes_ok(out)
 effect() fn aes128_gcm_open_kept(kept:ptr,key:Arr u8 n,nonce:Arr u8 m,aad:Arr u8 a,wire:Arr u8 s) -> BytesResult
   = if !aes_hardware() then aes128_gcm_open(key,nonce,aad,wire) else
     if n!=16 || m!=12 || a>16777216 || s<16 || s>16777232 then bytes_error(22,"invalid AES-GCM input",0) else

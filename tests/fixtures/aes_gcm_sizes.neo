@@ -28,12 +28,14 @@ effect(unsafe) fn step(move s:Sum, size:i64, extra:i64, kept:ptr) -> Sum
     let refused=aes128_gcm_open_fast(key,nonce,aad,broken) in let other=aes128_gcm_open_fast(key,nonce,concat(aad,"x"),wire) in
     ; The same with a prepared key: laid out here for this key, reused by the
     ; next two calls, then laid out again for another key.
+    let frame=aes128_gcm_frame_kept(kept,key,nonce,aad,text) in
     let kept_seal=aes128_gcm_seal_kept(kept,key,nonce,aad,text) in let kept_open=aes128_gcm_open_kept(kept,key,nonce,aad,wire) in
     let room2=byte_uninit(size+16) in let kept_into=aes128_gcm_open_into_kept(kept,key,nonce,aad,wire,data(room2)) in
     let kept_refused=aes128_gcm_open_kept(kept,key,nonce,aad,broken) in
     let key2=arr(i in 0..16) u8(bit_and(i*11+size,255)) in
     let second=aes128_gcm_seal_fast(key2,nonce,aad,text) in let kept_second=aes128_gcm_seal_kept(kept,key2,nonce,aad,text) in
-    let kept_faults=fault(kept_seal.ok && crypto_equal(kept_seal.value,wire))+fault(kept_open.ok && crypto_equal(kept_open.value,text))+
+    let kept_faults=fault(frame.ok && crypto_equal(frame.value,concat(aad,wire)))+
+      fault(kept_seal.ok && crypto_equal(kept_seal.value,wire))+fault(kept_open.ok && crypto_equal(kept_open.value,text))+
       fault(kept_into.ok && kept_into.value==size && crypto_equal(str_slice(room2,0,size),text))+
       fault(!kept_refused.ok && kept_refused.error.code==74)+
       fault(second.ok && kept_second.ok && crypto_equal(second.value,kept_second.value) && !crypto_equal(second.value,wire)) in

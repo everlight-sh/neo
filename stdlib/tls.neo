@@ -147,12 +147,17 @@ private effect(net,time) fn tls_handshake_message(socket:Socket,ctx:ptr,encrypte
       let size=i64(load_u8(ctx,40961))*65536+i64(load_u8(ctx,40962))*256+i64(load_u8(ctx,40963))+4 in
       let bytes=tls_bytes(ctx,40960,size) in let remaining=load_i64(ctx,32)-size in
       let shifted=memmove(ptr_add(ctx,40960),ptr_add(ctx,40960+size),remaining) in let saved=store_i64(ctx,32,remaining) in bytes_ok(bytes)
+private effect(net) fn tls13_frame(ctx:ptr,size:i64,key:Arr u8 _,iv:Arr u8 _,sequence:i64,kind:i64,bytes:Arr u8 n) -> Arr u8 _
+  = let header=concat("\x17\x03\x03",tls_word(n+17)) in
+    let nonce=tls_nonce(iv,sequence) in let plain=concat(bytes,arr(i in 0..1) u8(kind)) in
+    if size==16 then aes128_gcm_frame_kept(tls_kept_write(ctx),key,nonce,header,plain).value else
+    concat(header,chacha20_poly1305_seal(key,nonce,header,plain))
 private effect(net,time) fn tls_send_record(socket:Socket,ctx:ptr,kind:i64,bytes:Arr u8 n,deadline:i64) -> IntResult
   = let sequence=load_i64(ctx,48) in
     if n>16384 || sequence<0 || sequence>=16777216 then let failed=tls_error(ctx,75,"TLS write key usage or record limit") in int_error(75,failed.error.message,0) else
-      let size=tls_key_size(ctx) in let key=tls_bytes(ctx,64,size) in let iv=tls_bytes(ctx,128,12) in let header=concat("\x17\x03\x03",tls_word(n+17)) in
+      let size=tls_key_size(ctx) in let key=tls_bytes(ctx,64,size) in let iv=tls_bytes(ctx,128,12) in
       let wire=if load_i64(ctx,248)==771 then tls12_seal(tls_kept_write(ctx),size,key,iv,sequence,kind,bytes) else
-        concat(header,tls_seal(tls_kept_write(ctx),size,key,tls_nonce(iv,sequence),header,concat(bytes,arr(i in 0..1) u8(kind)))) in
+        tls13_frame(ctx,size,key,iv,sequence,kind,bytes) in
       let sent=net_send_cancel(rt_handle_fd(socket_identity(socket),2),wire,deadline,load_i64(ctx,264)) in
       if !sent.ok then let failed=tls_error(ctx,sent.error.code,sent.error.message) in int_error(failed.error.code,failed.error.message,0) else
         let saved=store_i64(ctx,48,sequence+1) in int_ok(n)
@@ -771,9 +776,9 @@ private effect(net) fn tls_install_read(ctx:ptr,secret:Arr u8 n) -> unit
   = let a=tls_store(ctx,96,hkdf_label(secret,"key","",tls_key_size(ctx))) in let b=tls_store(ctx,144,hkdf_label(secret,"iv","",12)) in store_i64(ctx,40,0)
 ; One protected record as wire bytes, counted against the write key.
 private effect(net) fn tls_sealed(ctx:ptr,kind:i64,bytes:Arr u8 n) -> Arr u8 _
-  = let sequence=load_i64(ctx,48) in let size=tls_key_size(ctx) in let header=concat("\x17\x03\x03",tls_word(n+17)) in
+  = let sequence=load_i64(ctx,48) in let size=tls_key_size(ctx) in
     let counted=store_i64(ctx,48,sequence+1) in
-    concat(header,tls_seal(tls_kept_write(ctx),size,tls_bytes(ctx,64,size),tls_nonce(tls_bytes(ctx,128,12),sequence),header,concat(bytes,arr(i in 0..1) u8(kind))))
+    tls13_frame(ctx,size,tls_bytes(ctx,64,size),tls_bytes(ctx,128,12),sequence,kind,bytes)
 ; Handshake messages as protected records of at most 16,384 bytes each.
 private effect(net) fn tls_sealed_flight(ctx:ptr,bytes:Arr u8 n) -> Arr u8 _
   = loop(at=0,out="") while at<n next(at+16384,concat(out,tls_sealed(ctx,22,str_slice(bytes,at,if n-at>16384 then at+16384 else n)))) yield out
