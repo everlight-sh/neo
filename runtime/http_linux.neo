@@ -76,13 +76,13 @@ effect fn rt_http_epoll_worker (listener : i64, handler : ptr, control : ptr, wo
     let monitored=if signal<0 then noop() else rt_epoll_apply(epfd,1,signal,1,1026) in
     let batch = 32 in
     loop (running = true) while running
-      next (let pending=load_i64(runtime_state(),1640)>0 || load_i64(runtime_state(),1784)>0 in let ticks=rt_async_tick(states,load_i64(local,0)) in
+      next (let changed_sockets=rt_async_tick(states,load_i64(local,0)) in
             let draining=if signal<0 then false else rt_http_draining(control,states,load_i64(local,0),listener) in
             if draining then false else
-            let synced=if !pending then noop() else
+            let synced=if !changed_sockets then noop() else
               let changed=loop(i=0) while i<load_i64(local,0) next(let state=ptr_add(states,i*128) in let sync=if load_i64(state,0)>=0 then rt_epoll_sync(epfd,state,interests,i) else noop() in i+1) yield i in noop() in
             let swept=if rt_http_sweep_due() then rt_http_sweep(states,load_i64(local,0),control,parent) else 0 in
-            let compacted=if !pending && swept==0 then noop() else let used=rt_epoll_compact(epfd,states,interests,load_i64(local,0)) in store_i64(local,0,used) in
+            let compacted=if !changed_sockets && swept==0 && atomic_load_i64(control,8)==0 then noop() else let used=rt_epoll_compact(epfd,states,interests,load_i64(local,0)) in store_i64(local,0,used) in
             let listening = rt_epoll_listener(epfd, listener, control, worker, local) in
             let delay=rt_async_timeout(if signal<0 then 1000 else 100) in
             let ready = rt_epoll_wait_timeout(epfd,events,batch,delay) in

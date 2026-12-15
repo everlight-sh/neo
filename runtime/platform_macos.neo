@@ -341,8 +341,8 @@ effect fn rt_http_kqueue_worker (listener : i64, handler : ptr, control:ptr, wor
       rt_kqueue_queue(kq,queue,local,signal,-1,5,1027) in
     let initial=rt_kevent_change(kq,queue,load_i64(local,48)) in let submitted=store_i64(local,48,0) in
     loop (running = true) while running
-      next (let pending=load_i64(runtime_state(),1640)>0 || load_i64(runtime_state(),1784)>0 in let ticks=rt_async_tick(states,load_i64(local,0)) in
-            let synced=if !pending then noop() else
+      next (let changed_sockets=rt_async_tick(states,load_i64(local,0)) in
+            let synced=if !changed_sockets then noop() else
               let changed=loop(i=0) while i<load_i64(local,0) next(let state=ptr_add(states,i*128) in
                 let sync=if load_i64(state,0)>=0 then rt_kqueue_sync(kq,state,interests,i,changes) else
                   if load_i64(interests,i*8)== -1 then noop() else

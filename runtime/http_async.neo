@@ -97,11 +97,8 @@ effect fn rt_async_queue_eof(job:ptr)->unit
   = let state=load_ptr(job,48) in
     if load_i64(state,112)==16 then store_ptr(state,120,job) else noop()
 
-effect fn rt_async_process(job:ptr,states:ptr,n:i64,now:i64,notified:bool)->unit
+effect fn rt_async_dispatch(job:ptr,states:ptr,n:i64,now:i64,dirty:bool)->unit
   = let fd=load_i64(job,0) in
-      let word=load_ptr(job,56) in
-      let dirty=fd>=0 && notified && word!=null() && atomic_load_i64(word,0)!=load_i64(job,64) in
-      if fd<0 || (load_i64(job,32)>now && load_i64(job,40)>now && load_i64(job,72)==0 && !dirty) then noop() else
         let cached=load_ptr(job,48) in
         let offset=ptr_to_i64(cached)-ptr_to_i64(states) in
         let state=if cached!=null() && offset>=0 && offset<n*128 && offset%128==0 && load_i64(cached,0)==fd then cached else rt_async_state(states,n,fd) in
@@ -134,6 +131,7 @@ effect fn rt_async_process(job:ptr,states:ptr,n:i64,now:i64,notified:bool)->unit
             let old=ax_release(load_ptr(job,16)) in let following=ax_alloc(if capture<1 then 1 else capture) in let copied=memcpy(following,ptr_add(bytes,32),capture) in
             let saved=store_ptr(job,16,following) in store_i64(job,24,capture) in store_i64(job,32,wake) in
         if load_i64(state,32)>0 then rt_flush(state) else if done==1 then rt_drop(state) else noop()
+type RuntimeAsyncScan = {index:i64,changed:bool}
 effect fn rt_async_tick_active(states:ptr,n:i64)->bool
   = let saved=store_ptr(runtime_state(),1800,states) in let count=store_i64(runtime_state(),1808,n) in
     ; Return to the socket loop between small batches. Ready fibers make the
@@ -142,9 +140,18 @@ effect fn rt_async_tick_active(states:ptr,n:i64)->bool
     let notified=load_i64(runtime_state(),1872)!=0 in let reset=store_i64(runtime_state(),1872,0) in
     if load_i64(runtime_state(),1640)<=0 then fibers else
     let now=rt_clock_ns()/1000000 in let active=load_ptr(runtime_state(),1960) in
-    let stepped=loop(i=0) while i<load_i64(runtime_state(),1640) next(
-      let job=load_ptr(active,i*8) in let processed=rt_async_process(job,states,n,now,notified) in
-      if i<load_i64(runtime_state(),1640) && load_ptr(active,i*8)==job then i+1 else i) yield i in true
+    ; Idle continuations cannot change socket interests. Keep the
+    ; dispatch and slot recheck together because removing a job moves
+    ; the last active entry into its place.
+    loop(scan=RuntimeAsyncScan {index=0,changed=fibers}) while scan.index<load_i64(runtime_state(),1640) next(
+      let i=scan.index in let job=load_ptr(active,i*8) in
+      let word=load_ptr(job,56) in
+      let dirty=load_i64(job,0)>=0 && notified && word!=null() && atomic_load_i64(word,0)!=load_i64(job,64) in
+      if load_i64(job,0)<0 || (load_i64(job,32)>now && load_i64(job,40)>now && load_i64(job,72)==0 && !dirty)
+        then scan with {index=i+1} else
+      let processed=rt_async_dispatch(job,states,n,now,dirty) in
+      RuntimeAsyncScan {index=if i<load_i64(runtime_state(),1640) && load_ptr(active,i*8)==job then i+1 else i,changed=true})
+    yield scan.changed
 ; Ordinary buffered requests must not pay the active executor's stack setup or
 ; timer/fiber dispatch. Keep ownership context current for work admitted later
 ; in this HTTP iteration. These are the same live-count guards as each driver.
