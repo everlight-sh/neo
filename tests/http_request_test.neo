@@ -28,3 +28,22 @@ fn test_header_empty_and_incomplete() -> bool
   = len(web_header("GET / HTTP/1.1\r\nX: value\r\nx:\r\n\r\n","x"))==0 &&
     str_equal(web_header("GET / HTTP/1.1\r\nX: value\r\nx: truncated","x"),"value") &&
     len(web_header("GET / HTTP/1.1","x"))==0
+
+fn test_wire_header_defaults() -> bool
+  = let base=web_json("{}") in
+    let custom=web_with_header(web_with_header(web_with_header(base,"cAcHe-ConTrol","private"),"DATE","custom"),"Content-Security-Policy","custom") in
+    let raw=web_encode_at(custom,false,0) in
+    let similar=web_with_header(base,"X-Cache-Control","date: custom, content-security-policy: custom") in
+    let defaults=web_encode_at(similar,false,0) in
+    !str_find(raw,"Cache-Control: no-store").present && !str_find(raw,"Date: ").present &&
+    !str_find(raw,"default-src").present && str_find(raw,"DATE: custom").present &&
+    str_find(defaults,"Cache-Control: no-store").present && str_find(defaults,"Date: ").present &&
+    str_find(defaults,"default-src").present
+
+fn test_wire_protected_fields() -> bool
+  = let base=web_json("{}") in
+    web_with_header(base,"Content-LENGTH","1").status==500 &&
+    web_with_header(base,"TRANSFER-Encoding","chunked").status==500 &&
+    web_with_header(base,"coNNection","close").status==500 &&
+    web_with_header(base,"content-TYPE","text/plain").status==500 &&
+    web_with_header(base,"Content-Typed","ok").status==200

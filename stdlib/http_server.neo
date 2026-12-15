@@ -38,8 +38,20 @@ fn web_header_safe(value:Arr u8 n) -> bool
 ; from a URL before parsing it, so "/\t/evil.example" would load //evil.example.
 fn web_url_bytes(borrow value:Arr u8 n) -> bool
   = loop(i:i64{i>=0}=0,valid=true) while valid && i<n next(i+1,let byte=value[i] in byte>=' ' && byte!=u8(127)) yield valid
+private fn web_key_equal(borrow raw:Arr u8 n, at:i64, borrow key:Arr u8 m) -> bool
+  = loop(i:i64{i>=0}=0, same=true) while same && i<m
+      next(i+1,let ch=str_byte(raw,at+i) in ch!=58 &&
+        (if ch>=65 && ch<=90 then ch+32 else ch)==i64(key[i])) yield same
+
+private fn web_name_is(borrow name:Arr u8 n, borrow key:Arr u8 m) -> bool
+  = n==m && web_key_equal(name,0,key)
+
 fn web_with_header(response:WebResponse,name:Arr u8 n,value:Arr u8 m) -> WebResponse
-  = if !http_token(name) || !web_header_safe(value) || str_equal(http_lower(name),"content-length") || str_equal(http_lower(name),"transfer-encoding") || str_equal(http_lower(name),"connection") || str_equal(http_lower(name),"content-type")
+  = if !http_token(name) || !web_header_safe(value) ||
+      web_name_is(name,"content-length") ||
+      web_name_is(name,"transfer-encoding") ||
+      web_name_is(name,"connection") ||
+      web_name_is(name,"content-type")
     then web_reply(500,"Invalid response header","text/plain; charset=utf-8") else response with { headers=concat(response.headers,name,": ",value,"\r\n") }
 fn web_status(response:WebResponse,status:i64) -> WebResponse
   = response with { status=if status>=200 && status<=599 then status else 500 }
@@ -48,17 +60,23 @@ fn web_redirect(location:Arr u8 n,status:i64) -> WebResponse
     web_with_header(web_status(web_reply(200,"","text/plain"),if status==301 || status==302 || status==303 || status==307 || status==308 then status else 303),"Location",location)
 ; The response's own Cache-Control, Content-Security-Policy and Date replace the
 ; defaults; names match at the start of a header line, in any case.
-private fn web_has_header(borrow lowered:Arr u8 n, borrow name:Arr u8 m, borrow line:Arr u8 k) -> bool
-  = n>0 && (str_starts(lowered,name) || str_find(lowered,line).present)
+private type WebOverrides = { cache:bool, policy:bool, date:bool }
+private fn web_overrides(borrow fields:Arr u8 n) -> WebOverrides
+  = loop(i:i64{i>=0}=0, line=true, flags=WebOverrides { cache=false,policy=false,date=false }) while i<n
+      next(i+1,fields[i]=='\n',if !line then flags
+        else if web_field_matches(fields,i,n,"cache-control") then flags with { cache=true }
+        else if web_field_matches(fields,i,n,"content-security-policy") then flags with { policy=true }
+        else if web_field_matches(fields,i,n,"date") then flags with { date=true }
+        else flags) yield flags
 private fn web_encode_wire(response:WebResponse,head:bool,close:bool,stamp:i64) -> Arr u8 _
   = let empty=response.status==204 || response.status==304 in
-    let lowered=if len(response.headers)>0 then http_lower(response.headers) else "" in
+    let own=web_overrides(response.headers) in
     concat("HTTP/1.1 ",int_text(response.status)," ",web_reason(response.status),"\r\n",if empty then "" else concat("Content-Length: ",int_text(len(response.body)),"\r\n"),
       "Content-Type: ",if web_header_safe(response.content_type) then response.content_type else "application/octet-stream","\r\n",
-      if web_has_header(lowered,"cache-control:","\ncache-control:") then "" else concat("Cache-Control: ",if response.immutable then "public, max-age=31536000, immutable" else "no-store","\r\n"),
-      if stamp<0 || web_has_header(lowered,"date:","\ndate:") then "" else concat("Date: ",web_http_date(stamp),"\r\n"),
+      if own.cache then "" else concat("Cache-Control: ",if response.immutable then "public, max-age=31536000, immutable" else "no-store","\r\n"),
+      if stamp<0 || own.date then "" else concat("Date: ",web_http_date(stamp),"\r\n"),
       "X-Content-Type-Options: nosniff\r\n",
-      if web_has_header(lowered,"content-security-policy:","\ncontent-security-policy:") then ""
+      if own.policy then ""
         else "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'self'; frame-ancestors 'none'\r\n",
       response.headers,if close then "Connection: close\r\n\r\n" else "Connection: keep-alive\r\n\r\n",if head || empty then "" else response.body)
 fn web_encode_connection(response:WebResponse,head:bool,close:bool) -> Arr u8 _ = web_encode_wire(response,head,close,-1)
@@ -108,10 +126,7 @@ private type WebHeaderScan = { at:i64, first:i64, end:i64 }
 ; Compare the field in place against the lowercase key. Only the first
 ; colon separates the name, even if a caller supplies a key containing one.
 private fn web_field_matches(borrow raw:Arr u8 n, at:i64, end:i64, borrow key:Arr u8 m) -> bool
-  = m<end-at && str_byte(raw,at+m)==58 &&
-    loop(i:i64{i>=0}=0, same=true) while same && i<m
-      next(i+1,let ch=str_byte(raw,at+i) in ch!=58 &&
-        (if ch>=65 && ch<=90 then ch+32 else ch)==i64(key[i])) yield same
+  = m<end-at && str_byte(raw,at+m)==58 && web_key_equal(raw,at,key)
 
 private fn web_header_step(borrow raw:Arr u8 n, borrow key:Arr u8 m, scan:WebHeaderScan) -> WebHeaderScan
   = let at=scan.at in let end=http_line_end(raw,at) in
