@@ -2415,8 +2415,45 @@ fn cg_rem_total(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, id:i6
       let lit=md_node(m,n.b).kind==n_num() in
       let v=cg_rem_total(m,env,s,if lit then n.c else n.b,index,x) in
       cg_ins(v,n_t_i64(),concat("mul <8 x i64> ",v.value.operand,", ",cg_lane_all(n_t_i64(),int_text(md_node(m,if lit then n.b else n.c).a))))
+
+; For an equality with i or i+1, the eight lanes contain the key iff
+; unsigned(key - first) < 8. The caller has eight indices before hi,
+; so the last i+1 also fits. OR is safe here because each accepted
+; equality reads only literals or invariant i64 bindings.
+fn cg_rem_guard(borrow m:Mods,borrow env:Arr CgBinding _,move s:CgState,id:i64,index:i64,borrow x:Arr u8 _,borrow one:Arr u8 _)->CgState
+  = let test=md_node(m,id) in if test.kind!=n_bin() then s with {error=id} else
+    if test.a==11 then (
+      let l=cg_rem_guard(m,env,s,test.b,index,x,one) in if l.error>=0 then l else
+      let a=l.value.operand in let r=cg_rem_guard(m,env,l,test.c,index,x,one) in if r.error>=0 then r else
+      cg_ins(r,n_t_bool(),concat("or i1 ",a,", ",r.value.operand))) else
+    if test.a!=6 then s with {error=id} else
+    let shift=cg_rem_offset(m,test.b,index) in if shift<0 || shift>1 then s with {error=id} else
+    let rhs=md_node(m,test.c) in
+    let val=if rhs.kind==n_num() && rhs.b==0 then cg_value(n_t_i64(),int_text(rhs.a)) else
+      if rhs.kind==n_var() && !cg_named(m,rhs.a,index) && cg_binding_index(m,env,rhs.a)>=0 then cg_lookup(m,env,rhs.a) else cg_unit() in
+    if val.ty!=n_t_i64() then s with {error=id} else
+    let diff=cg_ins(s,n_t_i64(),concat("sub i64 ",val.operand,", ",if shift==0 then x else one)) in
+    cg_ins(diff,n_t_bool(),concat("icmp ult i64 ",diff.value.operand,", 8"))
+
+; On ARM64, do the final correction in four 32-bit lanes per register.
+; q*C and total may exceed 32 bits, but 0 <= total-q*C < 2C < 2^32.
+; Subtracting their low words modulo 2^32 therefore gives the exact
+; unsigned residual. Zero-extend only after the conditional subtraction.
+fn cg_rem_correct(move s:CgState, borrow total:Arr u8 _, divisor:i64, narrow:bool) -> CgState
+  = let kind=if narrow then n_t_i32() else n_t_i64() in
+    let ty=if narrow then "<8 x i32> " else "<8 x i64> " in
+    let factor=cg_lane_all(kind,int_text(divisor)) in
+    let s=if narrow then cg_ins(s,n_t_i64(),concat("trunc <8 x i64> ",s.value.operand," to <8 x i32>")) else s in
+    let product=cg_ins(s,n_t_i64(),concat("mul ",ty,s.value.operand,", ",factor)) in
+    let s=if narrow then cg_ins(product,n_t_i64(),concat("trunc <8 x i64> ",total," to <8 x i32>")) else product in
+    let s=cg_ins(s,n_t_i64(),concat("sub ",ty,if narrow then s.value.operand else total,", ",product.value.operand)) in let high=s.value.operand in
+    let s=cg_ins(s,n_t_i64(),concat("sub ",ty,high,", ",factor)) in let low=s.value.operand in
+    let s=cg_ins(s,n_t_bool(),concat("icmp ult ",ty,high,", ",factor)) in
+    let s=cg_ins(s,n_t_i64(),concat("select <8 x i1> ",s.value.operand,", ",ty,high,", ",ty,low)) in
+    if narrow then cg_ins(s,n_t_i64(),concat("zext <8 x i32> ",s.value.operand," to <8 x i64>")) else s
+
 fn cg_rem_blocks(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, n:Node, borrow lo:Arr u8 _, borrow hi:Arr u8 _,
-                 borrow target:Arr u8 _, borrow base:Arr u8 _) -> CgLanes
+                 borrow target:Arr u8 _, borrow base:Arr u8 _, serial:bool) -> CgLanes
   = let top=md_node(m,n.d) in let guarded=top.kind==n_if() in
     let e=md_node(m,if guarded then top.c else n.d) in let c=md_node(m,if e.kind==n_bin() then e.c else n.d) in
     let fits=e.kind==n_bin() && e.a==28 && c.kind==n_num() && c.b==0 && c.a>=1024 && c.a<2147483648 in
@@ -2435,6 +2472,8 @@ fn cg_rem_blocks(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, n:No
     let s=cg_block(cg_branch(s,s.value.operand,test,leave),test) in
     let s=cg_ins(s,n_t_i64(),concat("add nsw i64 ",x,", 1")) in let one=s.value.operand in
     let s=if !guarded then cg_jump(s,loads) else
+      let quick=if !serial then s with {error=top.a} else cg_rem_guard(m,env,s with {text=tx_empty()},top.a,n.a,x,one) in
+      if quick.error<0 then cg_branch(quick with {text=concat(s.text,quick.text)},quick.value.operand,leave,loads) else
       let first=cg_ins(s,n_t_i64(),concat("insertelement <8 x i64> poison, i64 ",x,", i64 0")) in
       let all=cg_ins(first,n_t_i64(),concat("shufflevector <8 x i64> ",first.value.operand,", <8 x i64> poison, <8 x i32> zeroinitializer")) in
       let index=cg_ins(all,n_t_i64(),concat("add <8 x i64> ",all.value.operand,", <i64 0, i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7>")) in
@@ -2454,11 +2493,7 @@ fn cg_rem_blocks(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, n:No
     let s=cg_ins(s,n_t_i64(),concat("and <8 x i64> ",s.value.operand,", ",cg_lane_all(n_t_i64(),"4294967295"))) in
     let s=cg_ins(s,n_t_i64(),concat("mul <8 x i64> ",s.value.operand,", ",cg_lane_all(n_t_i64(),int_text(scale/divisor)))) in
     let s=cg_ins(s,n_t_i64(),concat("lshr <8 x i64> ",s.value.operand,", ",cg_lane_all(n_t_i64(),int_text(bits+29)))) in
-    let s=cg_ins(s,n_t_i64(),concat("mul <8 x i64> ",s.value.operand,", ",cg_lane_all(n_t_i64(),int_text(c.a)))) in
-    let s=cg_ins(s,n_t_i64(),concat("sub <8 x i64> ",total,", ",s.value.operand)) in let high=s.value.operand in
-    let s=cg_ins(s,n_t_i64(),concat("sub <8 x i64> ",high,", ",cg_lane_all(n_t_i64(),int_text(c.a)))) in let low=s.value.operand in
-    let s=cg_ins(s,n_t_bool(),concat("icmp ult <8 x i64> ",high,", ",cg_lane_all(n_t_i64(),int_text(c.a)))) in
-    let s=cg_ins(s,n_t_i64(),concat("select <8 x i1> ",s.value.operand,", <8 x i64> ",high,", <8 x i64> ",low)) in let result=s.value.operand in
+    let s=cg_rem_correct(s,total,c.a,serial) in let result=s.value.operand in
     let s=cg_ins(s,n_t_i64(),concat("sub i64 ",x,", ",base)) in
     let s=cg_offset(s,"i64",target,s.value.operand) in
     let s=cg_write(s,concat("  store <8 x i64> ",result,", ptr ",s.value.operand,", align 8\n  ",ahead," = add nsw i64 ",x,", 8 ; lanes\n")) in
@@ -2469,10 +2504,10 @@ fn cg_rem_blocks(borrow m:Mods, borrow env:Arr CgBinding _, move s:CgState, n:No
     CgLanes { state=s, rest=start, total=tx_empty(), ty=n_t_i64(), until=until, again=header, back=back }
 ; Tries the lanes of comprehension n, whose elements go to target.
 fn cg_lane_fill(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, borrow s:CgState, n:Node, borrow lo:Arr u8 _, borrow hi:Arr u8 _,
-                borrow target:Arr u8 _, borrow base:Arr u8 _) -> CgLanes
+                borrow target:Arr u8 _, borrow base:Arr u8 _, serial:bool) -> CgLanes
   = if n.kind!=n_arrc() || s.runtime || s.lazy || s.flat then CgLanes { state=s with { text=tx_empty(), globals=tx_empty(), error=0 }, rest=tx_empty(), total=tx_empty(), ty=0, until=tx_empty(), again= -1, back= -1 }
     else let plain=cg_lane_sum(m,fns,env,s with { text=tx_empty(), globals=tx_empty() },n,lo,hi,target,base) in
-    if plain.state.error<0 then plain else cg_rem_blocks(m,env,s with { text=tx_empty(), globals=tx_empty() },n,lo,hi,target,base)
+    if plain.state.error<0 then plain else cg_rem_blocks(m,env,s with { text=tx_empty(), globals=tx_empty() },n,lo,hi,target,base,serial)
 ; The state after the blocks, continuing s.
 fn cg_lane_after(move s:CgState, borrow l:CgLanes) -> CgState
   = cg_write(s with { serial=l.state.serial, allocas=l.state.allocas, block=l.state.block, globals=concat(s.globals,l.state.globals) },l.state.text)
@@ -2570,22 +2605,27 @@ fn cg_ends_body(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
 ; loops one by one. Lanes with a float state pay everywhere.
 fn cg_lane_pays(borrow s:CgState, borrow text:Arr u8 _) -> bool
   = !str_starts(s.target,"x86_64-") || str_find(text,"<8 x double>").present
-; A comprehension whose element is a loop over scalars: its array is filled
-; eight elements at a time (cg_lane_sum), then one at a time for what is
-; left. The state's error is set when the element is not such a loop.
+; A comprehension with a scalar loop or a bounded remainder is filled
+; eight elements at a time. Scalar code handles the tail and any blocks
+; that fail a guard. Unsupported bodies fall back to the ordinary loop.
 fn cg_arr_lanes(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move s:CgState, n:Node, borrow lo:Arr u8 _, borrow hi:Arr u8 _) -> CgState
   = if n.kind!=n_arrc() || s.runtime || s.lazy || s.flat || cg_range_empty(m,n) then s with { error=0 } else
-    let trial=cg_lane_sum(m,fns,env,s with { text=tx_empty(), globals=tx_empty() },n,lo,hi,"","") in
+    ; Probe the same lowering used for the real destination. The probe
+    ; only determines the element type and is never emitted.
+    let trial=if str_starts(s.target,"x86_64-") then
+      cg_lane_sum(m,fns,env,s with { text=tx_empty(), globals=tx_empty() },n,lo,hi,"","")
+      else cg_lane_fill(m,fns,env,s,n,lo,hi,"null",lo,true) in
     if trial.state.error>=0 || !cg_lane_pays(s,trial.state.text) then s with { error=0 } else
     let s=cg_integer_arithmetic(s with { line=n.line },"sub",hi,lo) in
     let s=cg_array_allocate(m,s,cg_value(trial.ty,""),s.value.operand) in let array=s.value in
     let s=cg_extract(s,array,0,n_t_ptr()) in
-    let blocks=cg_lane_fill(m,fns,env,s,n,lo,hi,s.value.operand,lo) in
+    let blocks=cg_lane_fill(m,fns,env,s,n,lo,hi,s.value.operand,lo,true) in
     if blocks.state.error>=0 then blocks.state else
     let s=cg_lane_after(s,blocks) in
     let header=s.serial in let work=header+1 in let latch=work+1 in let done=latch+1 in
     let iterator=cg_reg(done+1) in
-    let range=CgRange { header=header, work=work, latch=latch, done=done, iterator=iterator, successor=cg_reg(done+2), lo=blocks.rest, hi=hi } in
+    let stop=if blocks.back<0 then hi else blocks.until in
+    let range=CgRange { header=header, work=work, latch=latch, done=done, iterator=iterator, successor=cg_reg(done+2), lo=blocks.rest, hi=stop } in
     let body=cg_range_body(m,fns,push(env,cg_bind_index(m,n,iterator)),s with { text=tx_empty(), globals=tx_empty(), serial=done+4, block=work },
       n.d,cg_sticky_slot(done)) in
     let sticky=body.pending in let body=body with { pending=tx_empty() } in
@@ -2595,7 +2635,13 @@ fn cg_arr_lanes(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let s=cg_write(s with { block=body.block },body.text) in
     let s=cg_ins(s,n_t_i64(),concat("sub i64 ",iterator,", ",lo)) in
     let s=cg_store_element(s,array,s.value.operand,body.value) in
-    cg_sticky_close(cg_counted_tail(s,range) with { line=n.line },sticky) with { value=array }
+    let s=cg_sticky_close(cg_counted_tail(s,range) with { line=n.line },sticky) in
+    ; A guard or an out-of-range value leaves just that part to the
+    ; scalar loop. Resume at the next unchecked index, as in cg_par_region.
+    if blocks.back<0 then s with { value=array } else
+    let s=cg_block(cg_jump(s,blocks.back),blocks.back) in
+    let more=cg_ins(s,n_t_bool(),concat("icmp slt i64 ",stop,", ",hi)) in let over=more.serial in
+    cg_block(cg_branch(more with { serial=over+1 },more.value.operand,blocks.again,over),over) with { value=array }
 
 ; Lower a constant byte fill with one exceptional index to memset and
 ; at most one store. The half-open range guarantees that i+1 cannot
@@ -2763,7 +2809,7 @@ fn cg_par_region(borrow m:Mods, borrow fns:Arr i64 _, borrow captured:Arr CgBind
       cg_write(known,concat("  call void @llvm.assume(i1 ",known.value.operand,")\n")) in
     let r=if totals then r else cg_ins(r,n_t_ptr(),concat("extractvalue %ax_arr ",output,", 0")) in
     let blocks=if totals then cg_lane_try(m,fns,loads.env,r,n,first,last)
-      else cg_lane_fill(m,fns,loads.env,r,n,first,last,r.value.operand,low) in
+      else cg_lane_fill(m,fns,loads.env,r,n,first,last,r.value.operand,low,false) in
     let lanes=blocks.state.error<0 in
     let r=if lanes then cg_lane_after(r,blocks) else r in let first=if lanes then blocks.rest else first in
     ; Remainder blocks (cg_rem_blocks) hand the ordinary loop a part of the range and take over again after it.
