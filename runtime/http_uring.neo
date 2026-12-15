@@ -474,6 +474,17 @@ effect fn rt_uring_slot (states : ptr, n : i64) -> i64
       next (i + 1, if load_i64(states, i * 128) < 0 then i else -1)
       yield if found < 0 then n else found
 
+; Try one nonblocking read for the first accept of an otherwise idle
+; ring. A burst still goes through batched receives. No receive has been
+; armed yet, so the connection owns every byte read here.
+effect fn rt_uring_first (d : ptr, meta : ptr, state : ptr, handler : ptr, index : i64) -> unit
+  = let input = load_ptr(state, 8) in
+    let count = rt_recv_now(load_i64(state, 0), input, ax_allocation_capacity(input)) in
+    if count < 0 then rt_uring_arm(d, meta, state, index)
+    else if count == 0 then rt_uring_close(d, meta, state, index)
+    else let stamped = rt_http_received(state, 0) in let saved = store_i64(state, 16, count) in
+      rt_uring_next(d, meta, state, handler, index)
+
 effect fn rt_uring_event (d : ptr, states : ptr, local : ptr, handler : ptr, listener : i64, control : ptr,
                           worker : i64, workers : i64{workers >= 1}, scratch : ptr, user : i64, result : i64, flags : i64) -> unit
   = if user == 0 then
@@ -482,12 +493,13 @@ effect fn rt_uring_event (d : ptr, states : ptr, local : ptr, handler : ptr, lis
       ; readiness event made the k-th of a burst of new connections wait out k
       ; loop iterations, each serving the requests of those already accepted.
       let rearm = store_i64(local, 8, 0) in
-      let drained = loop (more = atomic_load_i64(control, 8) == 0) while more
-        next (let slot = rt_accept_at(listener, states, rt_uring_slot(states, load_i64(local, 0)), true,
+      let drained = loop (first = load_i64(d, 176) == 1, more = atomic_load_i64(control, 8) == 0) while more
+        next (false, let slot = rt_accept_at(listener, states, rt_uring_slot(states, load_i64(local, 0)), true,
                 local, control, worker, workers) in
               if slot < 0 then false else
               let fresh = store_i64(ptr_add(load_ptr(local, 16), slot * 16), 8, 0) in
               let queued = if load_ptr(d, 104) == null() then rt_uring_recv(d, ptr_add(states, slot * 128), slot)
+                else if first then rt_uring_first(d, ptr_add(load_ptr(local, 16), slot * 16), ptr_add(states, slot * 128), handler, slot)
                 else rt_uring_arm(d, ptr_add(load_ptr(local, 16), slot * 16), ptr_add(states, slot * 128), slot) in true)
         yield more in noop()
     else if user == 1 then

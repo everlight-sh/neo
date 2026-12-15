@@ -55,6 +55,7 @@ effect fn rt_sockaddr_family (address : ptr) -> i64 = let family=i64(load_u8(add
 effect fn rt_fcntl (fd : i64, command : i64, arg : i64) -> i64 = rt_result(syscall6(72, fd, command, arg, 0, 0, 0))
 effect fn rt_send (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(44, fd, ptr_to_i64(p), n, 16384, 0, 0))
 ; Like rt_send, but never blocks (MSG_DONTWAIT): returns what the kernel takes now.
+effect fn rt_recv_now (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(45, fd, ptr_to_i64(p), n, 64, 0, 0))
 effect fn rt_send_now (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(44, fd, ptr_to_i64(p), n, 16448, 0, 0))
 effect fn rt_poll (fds : ptr, count : i64) -> i64
   = let timeout = stack_alloc(16) in let seconds = store_i64(timeout, 0, 1) in let nanos = store_i64(timeout, 8, 0) in
