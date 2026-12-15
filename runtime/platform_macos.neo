@@ -238,11 +238,17 @@ effect fn rt_kevent_change (kq : i64, changes : ptr, count : i64) -> unit
 ; EVFILT_READ (-1) and EVFILT_WRITE (-2) with EV_ENABLE (4) or EV_DISABLE (8).
 effect fn rt_kqueue_sync (kq : i64, state : ptr, interests : ptr, slot : i64, changes : ptr) -> unit
   = let wanted = if load_i64(state,48)==2 then (if load_i64(state,32)>0 then 5 else 1) else if load_i64(state, 32) > 0 || load_i64(state, 56) == 1 then 4 else 1 in
-    if wanted == load_i64(interests, slot * 8) then noop() else
+    let previous = load_i64(interests, slot * 8) in
+    if wanted == previous then noop() else
+      ; Most responses drain immediately. Install the write filter only
+      ; when there is pending output, leaving reads enabled for duplex
+      ; streams. EV_ADD also re-enables an existing disabled filter.
       let fd = load_i64(state, 0) in
-      let r = rt_kevent_set(changes, fd, -1, if wanted == 1 || wanted==5 then 4 else 8, 0, rt_http_token(slot)) in
-      let w = rt_kevent_set(ptr_add(changes, 32), fd, -2, if wanted == 4 || wanted==5 then 4 else 8, 0, rt_http_token(slot)) in
-      let applied = rt_kevent_change(kq, changes, 2) in
+      let reads = wanted%2 != previous%2 in
+      let writes = (wanted>=4) != (previous>=4) in
+      let r = if reads then rt_kevent_set(changes, fd, -1, if wanted == 4 then 8 else 4, 0, rt_http_token(slot)) else noop() in
+      let w = if writes then rt_kevent_set(ptr_add(changes, if reads then 32 else 0), fd, -2, if wanted == 1 then 8 else 5, 0, rt_http_token(slot)) else noop() in
+      let applied = rt_kevent_change(kq, changes, if reads && writes then 2 else 1) in
       store_i64(interests, slot * 8, wanted)
 
 ; local: slots in use@0, connection limit@8, free slots@16, pending
@@ -273,8 +279,7 @@ effect fn rt_kqueue_adopt (kq : i64, fd : i64, states : ptr, interests : ptr, fr
       let output = store_ptr(state, 24, ax_alloc(4096)) in
       let descriptor = store_i64(state, 0, fd) in
       let interest = store_i64(interests, slot * 8, 1) in
-      let r = rt_kqueue_queue(kq, queue, local, fd, -1, 5, rt_http_token(slot)) in
-      rt_kqueue_queue(kq, queue, local, fd, -2, 9, rt_http_token(slot))
+      rt_kqueue_queue(kq, queue, local, fd, -1, 5, rt_http_token(slot))
 
 ; Workers accept directly into their own kqueue. No accepted descriptor crosses
 ; a notification stream. Bounded batches let other workers drain a shared
