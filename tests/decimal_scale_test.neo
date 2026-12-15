@@ -1,0 +1,18 @@
+import "std:numbers"
+
+private fn spell(bits:i64,borrow shortest:Arr u8 _,borrow full:Arr u8 _) -> bool
+  = let v=bits_float(bits) in let fixed=float_text(v) in
+    str_equal(float_show(v),shortest) && fixed.ok && str_equal(fixed.value,full)
+
+; Both table endpoints, the transition to normal numbers, asymmetric
+; intervals around one, a unique shorter answer and a long run of zeros.
+fn test_decimal_scale() -> bool
+  = spell(1,"5e-324","4.9406564584124654e-324")
+    && spell(4503599627370495,"2.225073858507201e-308","2.2250738585072009e-308")
+    && spell(4503599627370496,"2.2250738585072014e-308","2.2250738585072014e-308")
+    && spell(4607182418800017407,"0.9999999999999999","9.9999999999999989e-1")
+    && spell(4607182418800017408,"1","1.0000000000000000e0")
+    && spell(4607182418800017409,"1.0000000000000002","1.0000000000000002e0")
+    && spell(4608238818662570488,"1.234567890123456","1.2345678901234560e0")
+    && spell(4950912855330343670,"1e23","9.9999999999999992e22")
+    && spell(9218868437227405311,"1.7976931348623157e308","1.7976931348623157e308")
