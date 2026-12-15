@@ -1,4 +1,5 @@
 #!/bin/sh
+release_version=
 # Locate the native compiler beside the real launcher, including after install.
 set -eu
 case $0 in
@@ -6,6 +7,17 @@ case $0 in
   *) self=$(command -v "$0") ;;
 esac
 case $self in */*) ;; *) self=./$self ;; esac
+# The installer links bin/neo to versions/<release>/neo. Use the
+# known target only when both paths name the very same file. Arbitrary
+# symlinks, source checkouts and moved installations use readlink below.
+case $self in
+  /*/bin/neo)
+    installed=${self%/bin/neo}/versions/$release_version/neo
+    if [ -n "$release_version" ] && [ -h "$self" ] && [ ! -h "$installed" ] &&
+       [ "$installed" -ef "$self" ]; then
+      self=$installed
+    fi ;;
+esac
 while [ -h "$self" ]; do
   link=$(readlink "$self")
   case $link in
@@ -16,9 +28,9 @@ done
 # The resolved absolute launcher path already locates its siblings. A
 # relative path or a parent step needs the physical directory first.
 case $self in
-  */../*|*/./*|//*|/*//*) launcher_root=$(CDPATH= cd -- "${self%/*}" && pwd -P) ;;
+  */../*|*/./*|//*|/*//*) launcher_root=$(CDPATH= cd -P -- "${self%/*}" && pwd -P) ;;
   /*) launcher_root=${self%/*}; launcher_root=${launcher_root:-/} ;;
-  *) launcher_root=$(CDPATH= cd -- "${self%/*}" && pwd -P) ;;
+  *) launcher_root=$(CDPATH= cd -P -- "${self%/*}" && pwd -P) ;;
 esac
 export NEO_ROOT=${NEO_ROOT:-$launcher_root}
 

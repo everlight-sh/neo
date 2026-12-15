@@ -112,10 +112,22 @@ fn rl_manifest(borrow payload:RlPayload, borrow version:Arr u8 _, borrow platfor
     let value=pk_put(pk_put(pk_put(value,"build_dependencies",dependencies),"format",json_value_int(2)),"files",payload.hashes) in
     concat(pk_pretty(value,0),"\n")
 
+; The Darwin /bin/sh dispatcher starts another interpreter. Select
+; the system Bash in POSIX mode directly in Darwin archives. Keep the
+; source checkout and Linux bundles usable without Bash.
+fn rl_launcher(borrow source:Arr u8 _,borrow version:Arr u8 _,borrow platform:Arr u8 _) -> Arr u8 _
+  = let prefix="#!/bin/sh\nrelease_version=\n" in
+    if !str_starts(source,prefix) then source else
+    concat(if tx_equal(platform,"darwin-arm64") then "#!/bin/bash --posix\n" else "#!/bin/sh\n",
+      "release_version=",version,"\n",pt_slice(source,len(prefix),len(source)))
+
 effect(fs,unsafe) fn rl_tar(output:i64, borrow root:Arr u8 _, borrow binary:Arr u8 _, borrow version:Arr u8 _,
                             borrow platform:Arr u8 _, epoch:i64) -> IntResult
   = let data=pk_set_text(pk_set_text(pk_set_text(pk_object(),"PLATFORM",concat(platform,"\n")),
       "VERSION",concat(version,"\n")),"README.md",rl_readme(version,platform)) in
+    let launcher=fs_read(pt_join(root,"neo")) in
+    if !launcher.ok then int_error(5,"cannot read release launcher",0) else
+    let data=pk_set_text(data,"neo",rl_launcher(launcher.value,version,platform)) in
     let names=rl_names(root,"","",rl_names(root,"docs",".md",rl_names(root,"stdlib",".neo",
       rl_names(root,"runtime",".neo",rl_names(root,"compiler/src",".neo",tx_words()))))) in
     let base=loop (i=0, names=names) while i<6 next (i+1,tx_insert_word(names,

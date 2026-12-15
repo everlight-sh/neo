@@ -20,6 +20,15 @@ native() {
 neo="$scratch/home/.neo/bin/neo"
 native /bin/sh "$installer" --archive "$archive"
 [ "$(native "$neo" version)" = "Neo $version" ]
+# Follow the installer's relative link through a symlinked parent.
+# A logical cd would resolve ".." against the alias directory instead.
+ln -s home/.neo/bin "$scratch/bin alias"
+[ "$(native "$scratch/bin alias/neo" version)" = "Neo $version" ]
+# Native installs can run without an external readlink. The universal
+# bundle still needs uname to select a compiler at runtime.
+if [ "$(cat "$scratch/home/.neo/versions/$version/PLATFORM")" != multi-platform ]; then
+    [ "$(env -i HOME="$scratch/home" PATH="$scratch/empty" "$neo" version)" = "Neo $version" ]
+fi
 native "$neo" doctor
 native "$neo" init "$scratch/project"
 (

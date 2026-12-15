@@ -15,6 +15,14 @@ for platform in linux-x86_64 linux-arm64 darwin-arm64; do
 done
 base=$stage/linux-x86_64/neo-$version
 for platform in linux-arm64 darwin-arm64; do
+    # The universal bundle uses the portable script. Require the exact
+    # native launcher for each platform, allowing only the Darwin shebang.
+    case $platform in
+        darwin-arm64) sed '1s|^#!/bin/sh$|#!/bin/bash --posix|' "$base/neo" > "$stage/expected" ;;
+        *) cp "$base/neo" "$stage/expected" ;;
+    esac
+    cmp "$stage/expected" "$stage/$platform/neo-$version/neo"
+    cp "$base/neo" "$stage/$platform/neo-$version/neo"
     diff -r -x bin -x PLATFORM -x README.md -x MANIFEST.json \
         "$base" "$stage/$platform/neo-$version"
 done

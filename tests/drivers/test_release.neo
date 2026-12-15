@@ -74,6 +74,10 @@ effect fn main() -> unit
     let reported=json_parse(report) in
     let named=if reported.ok then json_text(json_get(reported.value,"platform").value) else bytes_error(22,"",0) in
     let f=dv_expect(platform.ok && named.ok && tx_equal(platform.value,named.value),"the manifest and the report name different platforms") in
+    let launcher=dv_read(pt_join(base,"neo")) in
+    let interpreter=if tx_equal(platform.value,"darwin-arm64") then "#!/bin/bash --posix" else "#!/bin/sh" in
+    let version=json_text(json_get(parsed.value,"version").value).value in
+    let g=dv_expect(str_starts(launcher,concat(interpreter,"\nrelease_version=",version,"\n")),"wrong launcher for native archive") in
     let cleaned=dv_clean(dir) in let shown=print_out("release OK\n") in noop()
 
 fn lp_contains(borrow words:Arr Arr u8 _ _, borrow word:Arr u8 _) -> bool

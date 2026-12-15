@@ -12,17 +12,20 @@ effect(fs,unsafe) fn pk_pick(borrow root:Arr u8 _, borrow name:Arr u8 _, borrow 
   = let primary=pt_join(root,name) in let old=pt_join(root,legacy) in
     if pf_kind(primary,true)!=8 && pf_kind(old,true)==8 then old else primary
 
+; An empty result means neither spelling names a regular file. Do
+; the check here once, including for callers that only test existence.
 effect(fs,unsafe) fn pk_manifest_path(borrow root:Arr u8 _) -> Arr u8 _
-  = pk_pick(root,"neo.toml","axon.toml")
+  = let primary=pt_join(root,"neo.toml") in if pf_kind(primary,true)==8 then primary else
+    let old=pt_join(root,"axon.toml") in if pf_kind(old,true)==8 then old else ""
 effect(fs,unsafe) fn pk_lock_path(borrow root:Arr u8 _) -> Arr u8 _
   = pk_pick(root,"neo.lock","axon.lock")
 
 effect(fs,unsafe) fn pk_root(borrow input:Arr u8 _) -> BytesResult
   = let path=pt_realpath(pt_pathname(input)) in
     let first=if pf_kind(path,true)==4 then path else pt_parent(path) in
-    let dir=loop (dir=first) while len(dir)>0 && !tx_equal(dir,"/") && pf_kind(pk_manifest_path(dir),true)!=8
+    let dir=loop (dir=first) while len(dir)>0 && !tx_equal(dir,"/") && len(pk_manifest_path(dir))==0
       next (pt_parent(dir)) yield dir in
-    if len(dir)>0 && pf_kind(pk_manifest_path(dir),true)==8 then bytes_ok(dir)
+    if len(dir)>0 && (!tx_equal(dir,"/") || len(pk_manifest_path(dir))>0) then bytes_ok(dir)
     else bytes_error(2,concat("package requires an ancestor neo.toml: ",path),0)
 
 fn pk_alpha(c:i64) -> bool = (c>=65 && c<=90) || (c>=97 && c<=122)
@@ -117,7 +120,7 @@ fn pk_metadata_field(move meta:PkMetaRead, borrow fields:Arr TmPackageField _, i
 
 effect(fs,unsafe) fn pk_metadata(borrow root:Arr u8 _, strict:bool) -> PkMeta
   = let file=pk_manifest_path(root) in
-    let read=if pf_kind(file,true)==8 then fs_read(file) else bytes_error(2,"missing manifest",0) in
+    let read=if len(file)>0 then fs_read(file) else bytes_error(2,"missing manifest",0) in
     let empty=pk_meta_empty() in
     if !read.ok then empty with { error=concat("cannot read package manifest at ",root) } else
     if !utf8_valid(read.value) then empty with { error=concat("invalid UTF-8 in package manifest at ",root) } else
@@ -166,7 +169,7 @@ fn pk_spec(borrow specs:Arr PkSpec _, i:i64) -> PkSpec
 effect(fs,unsafe) fn pk_select(borrow from:Arr u8 _,borrow spec:PkSpec) -> BytesResult
   = if len(spec.collection)==0 then bytes_ok(spec.path) else
     let dir=pt_join(from,spec.path) in
-    if pf_kind(pk_manifest_path(dir),true)==8 then bytes_ok(spec.path) else
+    if len(pk_manifest_path(dir))>0 then bytes_ok(spec.path) else
     let entries=pf_directory(dir) in
     let best=loop(i=0,chosen="") while i<len(entries) next(i+1,
       let name=pf_dirent(entries,i).name in let v=pk_stable(name) in
