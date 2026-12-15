@@ -278,6 +278,10 @@ servers, and `NEO_BENCH_BEFORE` adds an earlier Neo server.
 `bench/http/protocol_test.neo` checks a running server's pipelining,
 byte-at-a-time delivery, POST body skipping and 300 idle connections.
 
+The [NeoKit regression suite](bench/neokit/README.md) compares unchanged
+JSON, cache, customer directory, large SSR, streaming and realtime workloads
+with pinned Neo releases on Linux.
+
 The older `RESULTS-http.md` and `RESULTS-http-compute.md` describe the
 removed C runtime. The macOS reports came from an earlier Python harness,
 which is still in the `v0.2.4` tag.
