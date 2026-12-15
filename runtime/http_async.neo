@@ -161,14 +161,17 @@ inline effect fn rt_async_tick(states:ptr,n:i64)->bool
 effect fn rt_async_timeout_legacy(maximum:i64)->i64
   = if load_i64(runtime_state(),1640)<=0 then maximum else
     let active=load_ptr(runtime_state(),1960) in let count=load_i64(runtime_state(),1640) in let now=rt_clock_ns()/1000000 in
-    let wake=loop(i=0,nearest=if maximum<0 then now+120000 else now+maximum) while i<count next(i+1,
-      let job=load_ptr(active,i*8) in
-      let state=load_ptr(job,48) in let states=load_ptr(runtime_state(),1800) in let n=load_i64(runtime_state(),1808) in
-      let offset=ptr_to_i64(state)-ptr_to_i64(states) in
-      let blocked=state!=null() && offset>=0 && offset<n*128 && load_i64(state,0)==load_i64(job,0) && load_i64(state,32)>0 in
+    ; A blocked stream still expires at its deadline. Only look up its
+    ; socket when a runnable callback could shorten the current wait.
+    let states=load_ptr(runtime_state(),1800) in let n=load_i64(runtime_state(),1808) in
+    let wake=loop(i=0,nearest=if maximum<0 then now+120000 else now+maximum) while i<count && nearest>now next(i+1,
+      let job=load_ptr(active,i*8) in let deadline=load_i64(job,40) in
+      let limit=if deadline<nearest then deadline else nearest in
       let due=if load_i64(job,72)!=0 then now else load_i64(job,32) in
-      let following=if blocked then load_i64(job,40) else if due<load_i64(job,40) then due else load_i64(job,40) in
-      if following<nearest then following else nearest) yield nearest-now in
+      if due>=limit then limit else
+      let state=load_ptr(job,48) in let offset=ptr_to_i64(state)-ptr_to_i64(states) in
+      let blocked=state!=null() && offset>=0 && offset<n*128 && load_i64(state,0)==load_i64(job,0) && load_i64(state,32)>0 in
+      if blocked then limit else due) yield nearest-now in
     let delay=if wake<0 then 0 else wake in if maximum<0 || delay<maximum then delay else maximum
 effect fn rt_http_shutdown_signal(control:ptr,fd:i64)->unit
   = let signal=rt_signal_take(fd) in

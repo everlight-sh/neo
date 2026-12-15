@@ -261,9 +261,9 @@ effect fn rt_kqueue_queue (kq : i64, queue : ptr, local : ptr, ident : i64, filt
     let set = rt_kevent_set(ptr_add(queue, room * 32), ident, filter, flags, 0, udata) in
     store_i64(local, 48, room + 1)
 
-; Takes an accepted connection into a free slot, read filter
-; added enabled (EV_ADD|EV_ENABLE) and write filter added disabled. Accepted
-; sockets inherit O_NONBLOCK and TCP_NODELAY from the listener on Darwin.
+; Only the read filter is initially needed. Use the same small buffers
+; as Linux, growing them when necessary. Accepted sockets inherit
+; O_NONBLOCK and TCP_NODELAY from the listener on Darwin.
 effect fn rt_kqueue_adopt (kq : i64, fd : i64, states : ptr, interests : ptr, free : ptr, local : ptr, queue : ptr, address : ptr) -> unit
   = let spare = load_i64(local, 16) in
     let slot = if spare > 0 then load_i64(free, (spare - 1) * 8) else load_i64(local, 0) in
@@ -275,8 +275,8 @@ effect fn rt_kqueue_adopt (kq : i64, fd : i64, states : ptr, interests : ptr, fr
       let active = store_i64(state, 72, rt_http_now()) in
       let nodelay = if load_i64(local, 56) == 0 then 0 else
         let one = stack_alloc(8) in let value = store_i32(one, 0, i32(1)) in rt_setsockopt(fd, 6, 1, one, 4) in
-      let input = store_ptr(state, 8, ax_alloc(65536)) in
-      let output = store_ptr(state, 24, ax_alloc(4096)) in
+      let input = store_ptr(state, 8, ax_alloc(2048)) in
+      let output = store_ptr(state, 24, ax_alloc(1024)) in
       let descriptor = store_i64(state, 0, fd) in
       let interest = store_i64(interests, slot * 8, 1) in
       rt_kqueue_queue(kq, queue, local, fd, -1, 5, rt_http_token(slot))

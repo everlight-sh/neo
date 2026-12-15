@@ -91,9 +91,10 @@ fn rt_connection_token (headers : Arr u8 n, field:i64, token : Arr u8 m) -> bool
   = if field < 0 then false else
       loop (i : i64{i >= 0} = field, found = false)
         while !found && i < n && headers[i] != '\r' && headers[i] != '\n'
-        next (i + 1, rt_match_ci(headers, i, token) &&
+        next (i + 1,
           (i == field || (i > 0 && (headers[i - 1] == ' ' || headers[i - 1] == ',' || headers[i - 1] == '\t'))) &&
-          i + m < n && (headers[i + m] == '\r' || headers[i + m] == ' ' || headers[i + m] == ',' || headers[i + m] == '\t'))
+          i + m < n && (headers[i + m] == '\r' || headers[i + m] == ' ' || headers[i + m] == ',' || headers[i + m] == '\t') &&
+          rt_match_ci(headers, i, token))
         yield found
 
 ; Chunked queue reuse requires a regular HTTP/1.1 response with a body.
