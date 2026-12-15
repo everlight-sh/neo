@@ -397,9 +397,8 @@ effect fn rt_fork () -> i64
       let cache = memset(ptr_add(runtime_state(),136),i32(0),32) in
       let handles = rt_handle_after_fork() in 0
 
-effect fn rt_env_match (entry : ptr, name : ptr) -> bool
-  = let length = rt_cstrlen(name) in
-    let matched = loop (i = 0, ok = true) while ok && i < length
+effect fn rt_env_match (entry : ptr, name : ptr, length : i64) -> bool
+  = let matched = loop (i = 0, ok = true) while ok && i < length
       next (i + 1, load_u8(entry, i) == load_u8(name, i)) yield ok in
     matched && load_u8(entry, length) == '='
 
@@ -410,9 +409,10 @@ effect fn rt_getenv_legacy (name : ptr, legacy : ptr) -> ptr
 effect fn rt_getenv (name : ptr) -> ptr
   = let envp = load_ptr(runtime_state(), 0) in
     if envp == null() then null() else
+      let length = rt_cstrlen(name) in
       loop (i = 0, found = null()) while found == null() && load_ptr(envp, i * 8) != null()
         next (i + 1, let entry = load_ptr(envp, i * 8) in
-              if rt_env_match(entry, name) then ptr_add(entry, rt_cstrlen(name) + 1) else null()) yield found
+              if rt_env_match(entry, name, length) then ptr_add(entry, length + 1) else null()) yield found
 
 fn rt_digit_ok (acc : i64, digit : i64, negative : bool) -> bool
   = digit >= 0 && digit <= 9 && acc >= -922337203685477580 &&

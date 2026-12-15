@@ -38,6 +38,9 @@ effect fn main()->unit
     let e=dv_expect(ru_contains(plain,".lent(ptr nocapture readonly "),"explicit plain record borrow passed by value") in
     let container=row_body(ir.output,"lend_part") in
     let shared=dv_expect(ru_contains(container,"getelementptr %neo_record_") && !ru_contains(container,"alloca "),"nested field of owner copied") in
+    let blocks=row_body(ir.output,"blocks") in let rows=row_body(ir.output,"owned_rows") in
+    let simple=dv_expect(!ru_contains(blocks,"@neo.init.elements("),"plain records allocated a destructor table") in
+    let owned=dv_expect(ru_contains(rows,"@neo.init.elements("),"nested owning records lost cleanup") in
     let flags=push(push(md_words(),"--opt-level"),"2") in
     let cached=push(push(push(push(flags,"--library-root"),pt_join(root,"lib")),"--library-cache"),pt_join(dir,"cache")) in
     let whole=row_run(tools,source,binary,flags,"") in

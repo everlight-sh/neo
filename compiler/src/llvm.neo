@@ -160,8 +160,10 @@ fn cg_byte_count(move s:CgState, borrow element:CgValue, borrow length:Arr u8 _)
 fn cg_slot_symbol(borrow element:CgValue, retain:bool) -> Arr u8 _
   = concat("@neo.slot.",if retain then "retain." else "release.",
     if element.ty==n_t_rec() then concat("record.",int_text(element.record)) else "array")
-fn cg_array_allocate(move s:CgState, borrow element:CgValue, borrow length:Arr u8 _) -> CgState
-  = let managed=cg_managed(element) in let s=cg_byte_count(s,element,length) in
+fn cg_array_allocate(borrow m:Mods, move s:CgState, borrow element:CgValue, borrow length:Arr u8 _) -> CgState
+  ; Plain records still have an aggregate stride, but a vector of them
+  ; needs neither a destructor header nor a per-slot reference walk.
+  = let managed=cg_counted(m,element) in let s=cg_byte_count(s,element,length) in
     let s=if managed then cg_checked_arithmetic(s,"add",s.value.operand,"32") else s in
     let s=cg_ins(s,n_t_ptr(),concat("call ptr @ax_heap_alloc(i64 ",s.value.operand,")")) in let payload=s.value.operand in
     ; The allocator aligns the reference header. Bit 1 records that the
@@ -185,13 +187,13 @@ fn cg_store_element(move s:CgState, borrow array:CgValue, borrow index:Arr u8 _,
       else s with { value=value } in
     cg_write(s,concat("  store ",cg_typed(s.value),", ptr ",location,", align 1\n"))
 
-fn cg_copy_array(move s:CgState, borrow array:CgValue, borrow target:CgValue, borrow offset:Arr u8 _, borrow length:Arr u8 _) -> CgState
+fn cg_copy_array(borrow m:Mods, move s:CgState, borrow array:CgValue, borrow target:CgValue, borrow offset:Arr u8 _, borrow length:Arr u8 _) -> CgState
   = let s=cg_extract(s,array,0,n_t_ptr()) in let source=s.value.operand in
     let element=cg_element(target) in let s=cg_extract(s,target,0,n_t_ptr()) in
     let s=cg_offset(s,cg_storage(element),s.value.operand,offset) in let destination=s.value.operand in
     let s=cg_byte_count(s,element,length) in
     let s=cg_write(s,concat("  call void @llvm.memcpy.p0.p0.i64(ptr ",destination,", ptr ",source,", i64 ",s.value.operand,", i1 false)\n")) in
-    if !cg_managed(element) then s else cg_write(s,concat("  call void @neo.visit.elements(ptr ",destination,", ptr ",
+    if !cg_counted(m,element) then s else cg_write(s,concat("  call void @neo.visit.elements(ptr ",destination,", ptr ",
       cg_slot_symbol(element,true),", i64 ",cg_stride(element),", i64 ",length,")\n"))
 
 fn cg_bind(name:i64, borrow value:CgValue) -> CgBinding = CgBinding { name=name, value=value, address=tx_empty(), live=tx_empty(), moves=tx_ints(), parts=tx_ints(), unique=tx_empty(), ranged=false, floor= -1, lazy= -1, depth=0 }
@@ -1051,38 +1053,38 @@ fn cg_release_owned(move s:CgState, borrow values:Arr CgValue _, borrow owned:Ar
 type CgCopy = { state:CgState, offset:Arr u8 _ }
 ; Copies the parts from index first on into target at offset start and
 ; releases those this concat owns.
-fn cg_concat_parts(move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr i64 _, borrow target:CgValue,
+fn cg_concat_parts(borrow m:Mods, move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr i64 _, borrow target:CgValue,
                    first:i64, borrow start:Arr u8 _) -> CgState
   = loop (i=first, copy=CgCopy { state=s, offset=start }) while i<len(values)
       next (i+1, let part=cg_arg(values,i) in let measured=cg_extract(copy.state,part,1,n_t_i64()) in
-        let length=measured.value.operand in let copied=cg_copy_array(measured,part,target,copy.offset,length) in
+        let length=measured.value.operand in let copied=cg_copy_array(m,measured,part,target,copy.offset,length) in
         let released=if tx_at(owned,i)!=0 then cg_release(copied,part) else copied in
         let advanced=cg_ins(released,n_t_i64(),concat("add i64 ",copy.offset,", ",length)) in
         CgCopy { state=advanced, offset=advanced.value.operand }) yield copy.state
-fn cg_concat_copy(move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr i64 _, borrow total:Arr u8 _) -> CgState
-  = let s=cg_array_allocate(s,cg_element(cg_arg(values,0)),total) in let result=s.value in
-    cg_concat_parts(s,values,owned,result,0,"0") with { value=result }
+fn cg_concat_copy(borrow m:Mods, move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr i64 _, borrow total:Arr u8 _) -> CgState
+  = let s=cg_array_allocate(m,s,cg_element(cg_arg(values,0)),total) in let result=s.value in
+    cg_concat_parts(m,s,values,owned,result,0,"0") with { value=result }
 ; grow: the first part is a value of this concat's own (a temporary or a
 ; binding's last use). When it holds the only reference to a u8 or u16 buffer with
 ; room for the whole text, the other parts are written after its end, so text
 ; built by repeated concat grows in amortised linear time. Parts that share
 ; that buffer hold references of their own, which rules the case out.
-fn cg_concat(move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr i64 _, grow:bool) -> CgState
+fn cg_concat(borrow m:Mods, move s:CgState, borrow values:Arr CgValue _, borrow owned:Arr i64 _, grow:bool) -> CgState
   = let lengths=loop (i=0, copy=CgCopy { state=s, offset="0" }) while i<len(values)
       next (i+1, let part=cg_extract(copy.state,cg_arg(values,i),1,n_t_i64()) in
         let total=cg_checked_arithmetic(part,"add",copy.offset,part.value.operand) in
         CgCopy { state=total, offset=total.value.operand }) yield copy in
     let total=lengths.offset in let first=cg_arg(values,0) in let element=cg_element(first) in
-    if !grow || len(values)<2 || cg_managed(element) then cg_concat_copy(lengths.state,values,owned,total) else
+    if !grow || len(values)<2 || cg_managed(element) then cg_concat_copy(m,lengths.state,values,owned,total) else
     let bytes=cg_byte_count(lengths.state,element,total) in
     let tested=cg_ins(bytes,n_t_bool(),concat("call i1 @neo_spare(",cg_typed(first),", i64 ",bytes.value.operand,", i64 0)")) in
     let direct=tested.serial in let copy=direct+1 in let done=copy+1 in
     let s=cg_block(cg_branch(tested with { serial=done+1 },tested.value.operand,direct,copy),direct) in
     let s=cg_extract(s,first,1,n_t_i64()) in
-    let s=cg_concat_parts(s,values,owned,first,1,s.value.operand) in
+    let s=cg_concat_parts(m,s,values,owned,first,1,s.value.operand) in
     let s=cg_ins_value(s,first,concat("insertvalue ",cg_typed(first),", i64 ",total,", 1")) in
     let updated=s.value in let direct_end=s.block in
-    let s=cg_concat_copy(cg_block(cg_jump(s,done),copy),values,owned,total) in let result=s.value in let copy_end=s.block in
+    let s=cg_concat_copy(m,cg_block(cg_jump(s,done),copy),values,owned,total) in let result=s.value in let copy_end=s.block in
     cg_phi(cg_block(cg_jump(s,done),done),updated,direct_end,result,copy_end)
 
 ; Whether expression id always yields the only reference to its buffer: a
@@ -1199,7 +1201,7 @@ fn cg_known_unique(borrow m:Mods, borrow env:Arr CgBinding _, id:i64) -> Arr u8 
   = let n=md_node(m,id) in if n.kind!=n_var() then tx_empty() else
     let binding=cg_binding(env,cg_binding_index(m,env,n.a)) in
     if cg_listed(binding.moves,id) then binding.unique else tx_empty()
-fn cg_array_edit(move s:CgState, borrow values:Arr CgValue _, append:bool, sure:bool, borrow known:Arr u8 _) -> CgState
+fn cg_array_edit(borrow m:Mods, move s:CgState, borrow values:Arr CgValue _, append:bool, sure:bool, borrow known:Arr u8 _) -> CgState
   = let fresh=sure || tx_equal(known,"true") in let asked=!append && !fresh && len(known)>0 in
     let original=cg_arg(values,0) in let element=cg_element(original) in
     let s=cg_extract(s,original,1,n_t_i64()) in let length=s.value.operand in
@@ -1207,30 +1209,30 @@ fn cg_array_edit(move s:CgState, borrow values:Arr CgValue _, append:bool, sure:
     let prepared=cg_own_view(s with { value=cg_arg(values,if append then 1 else 2) }) in let value=prepared.value in
     let index=if append then cg_value(n_t_i64(),length) else cg_arg(values,1) in
     if fresh && !append then
-      let s=if !cg_managed(value) then prepared else let old=cg_load_element(prepared,original,index) in cg_release(old,old.value) in
+      let s=if !cg_counted(m,value) then prepared else let old=cg_load_element(prepared,original,index) in cg_release(old,old.value) in
       cg_store_element(s,original,index.operand,value) with { value=original } else
     let tested=if asked then prepared
       else if !append then cg_ins(prepared,n_t_bool(),concat("call i1 @neo_unique(",cg_typed(original),")")) else
       let bytes=cg_byte_count(prepared,element,size) in
       cg_ins(bytes,n_t_bool(),concat("call i1 @neo_spare(",cg_typed(original),", i64 ",bytes.value.operand,
-        ", i64 ",if cg_managed(element) then "32" else "0",")")) in
+        ", i64 ",if cg_counted(m,element) then "32" else "0",")")) in
     let direct=tested.serial in let copy=direct+1 in let done=copy+1 in let probe=done+1 in
     let s=if !asked then cg_block(cg_branch(tested with { serial=done+1 },tested.value.operand,direct,copy),direct) else
       let unsure=cg_block(cg_branch(tested with { serial=probe+1 },known,direct,probe),probe) in
       let counted=cg_ins(unsure,n_t_bool(),concat("call i1 @neo_unique(",cg_typed(original),")")) in
       cg_block(cg_branch(counted,counted.value.operand,direct,copy),direct) in
-    let s=if append || !cg_managed(value) then s else let old=cg_load_element(s,original,index) in cg_release(old,old.value) in
+    let s=if append || !cg_counted(m,value) then s else let old=cg_load_element(s,original,index) in cg_release(old,old.value) in
     let s=cg_store_element(s,original,index.operand,value) in
     let s=if !append then s with { value=original } else
       ; An aggregate block records its element count for the final release.
-      let s=if !cg_managed(element) then s else
+      let s=if !cg_counted(m,element) then s else
         let data=cg_extract(s,original,0,n_t_ptr()) in let slot=cg_offset(data,"i8",data.value.operand,"-16") in
         cg_write(slot,concat("  store i64 ",size,", ptr ",slot.value.operand,", align 8\n")) in
       cg_ins_value(s,original,concat("insertvalue ",cg_typed(original),", i64 ",size,", 1")) in
     let updated=s.value in let direct_end=s.block in
-    let s=cg_array_allocate(cg_block(cg_jump(s,done),copy),element,size) in let result=s.value in
-    let s=cg_copy_array(s,original,result,"0",length) in
-    let s=if append || !cg_managed(value) then s else let old=cg_load_element(s,result,index) in cg_release(old,old.value) in
+    let s=cg_array_allocate(m,cg_block(cg_jump(s,done),copy),element,size) in let result=s.value in
+    let s=cg_copy_array(m,s,original,result,"0",length) in
+    let s=if append || !cg_counted(m,value) then s else let old=cg_load_element(s,result,index) in cg_release(old,old.value) in
     let s=cg_release(cg_store_element(s,result,index.operand,value),original) in let copy_end=s.block in
     cg_phi(cg_block(cg_jump(s,done),done),updated,direct_end,result,copy_end)
 
@@ -1264,8 +1266,8 @@ fn cg_sort_small(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _
       let asked=cg_ins(s,n_t_bool(),concat("call i1 @neo_unique(",cg_typed(array),")")) in
       let copy=asked.serial in let done=copy+1 in let from=asked.block in
       let c=cg_block(cg_branch(asked with { serial=done+1 },asked.value.operand,done,copy),copy) in
-      let c=cg_array_allocate(c,cg_element(array),length) in let result=c.value in
-      let c=cg_release(cg_copy_array(c,array,result,"0",length),array) in let copied=c.block in
+      let c=cg_array_allocate(m,c,cg_element(array),length) in let result=c.value in
+      let c=cg_release(cg_copy_array(m,c,array,result,"0",length),array) in let copied=c.block in
       cg_phi(cg_block(cg_jump(c,done),done),array,from,result,copied) in
     let mine=owned.value in
     let data=cg_extract(owned,mine,0,n_t_ptr()) in
@@ -1305,40 +1307,40 @@ fn cg_byte_read(move s:CgState, borrow bytes:CgValue, borrow offset:Arr u8 _, bo
 ; that shares the buffer holds a reference of its own, so it is never unique.
 ; The result names the buffer to write: the original, or its copy.
 ; known: as for cg_array_edit, the unique operand of a stable loop state.
-fn cg_byte_target(move s:CgState, borrow original:CgValue, borrow length:Arr u8 _, fresh:bool, borrow known:Arr u8 _) -> CgState
+fn cg_byte_target(borrow m:Mods, move s:CgState, borrow original:CgValue, borrow length:Arr u8 _, fresh:bool, borrow known:Arr u8 _) -> CgState
   = if fresh || tx_equal(known,"true") then s with { value=original }
     else if len(known)>0 then
       let direct=s.block in let probe=s.serial in let copy=probe+1 in let done=copy+1 in
       let asked=cg_block(cg_branch(s with { serial=done+1 },known,done,probe),probe) in
       let counted=cg_ins(asked,n_t_bool(),concat("call i1 @neo_unique(",cg_typed(original),")")) in
       let s=cg_block(cg_branch(counted,counted.value.operand,done,copy),copy) in
-      let s=cg_array_allocate(s,cg_element(original),length) in let result=s.value in
-      let s=cg_release(cg_copy_array(s,original,result,"0",length),original) in let copy_end=s.block in
+      let s=cg_array_allocate(m,s,cg_element(original),length) in let result=s.value in
+      let s=cg_release(cg_copy_array(m,s,original,result,"0",length),original) in let copy_end=s.block in
       cg_ins_value(cg_block(cg_jump(s,done),done),original,concat("phi ",cg_type_of(original)," [ ",original.operand,", %",cg_label(direct),
         " ], [ ",original.operand,", %",cg_label(probe)," ], [ ",result.operand,", %",cg_label(copy_end)," ]"))
     else
     let tested=cg_ins(s,n_t_bool(),concat("call i1 @neo_unique(",cg_typed(original),")")) in
     let direct=tested.block in let copy=tested.serial in let done=copy+1 in
     let s=cg_block(cg_branch(tested with { serial=done+1 },tested.value.operand,done,copy),copy) in
-    let s=cg_array_allocate(s,cg_element(original),length) in let result=s.value in
-    let s=cg_release(cg_copy_array(s,original,result,"0",length),original) in let copy_end=s.block in
+    let s=cg_array_allocate(m,s,cg_element(original),length) in let result=s.value in
+    let s=cg_release(cg_copy_array(m,s,original,result,"0",length),original) in let copy_end=s.block in
     cg_phi(cg_block(cg_jump(s,done),done),original,direct,result,copy_end)
 
-fn cg_byte_copy(move s:CgState, borrow original:CgValue, borrow offset:Arr u8 _, borrow source:CgValue, fresh:bool, borrow known:Arr u8 _) -> CgState
+fn cg_byte_copy(borrow m:Mods, move s:CgState, borrow original:CgValue, borrow offset:Arr u8 _, borrow source:CgValue, fresh:bool, borrow known:Arr u8 _) -> CgState
   = let s=cg_extract(s,original,1,n_t_i64()) in let length=s.value.operand in
     let s=cg_extract(s,source,1,n_t_i64()) in let count=s.value.operand in
     let s=cg_ins(s,n_t_i64(),concat("sub i64 ",length,", ",count)) in
     let s=cg_byte_bounds(s,offset,s.value.operand,"byte write bounds") in
-    let s=cg_byte_target(s,original,length,fresh,known) in let result=s.value in
-    cg_release(cg_copy_array(s,source,result,offset,count),source) with { value=result }
+    let s=cg_byte_target(m,s,original,length,fresh,known) in let result=s.value in
+    cg_release(cg_copy_array(m,s,source,result,offset,count),source) with { value=result }
 
-fn cg_byte_write(move s:CgState, borrow original:CgValue, borrow offset:Arr u8 _, borrow number:Arr u8 _, borrow width:Arr u8 _, fresh:bool, borrow known:Arr u8 _) -> CgState
+fn cg_byte_write(borrow m:Mods, move s:CgState, borrow original:CgValue, borrow offset:Arr u8 _, borrow number:Arr u8 _, borrow width:Arr u8 _, fresh:bool, borrow known:Arr u8 _) -> CgState
   = let s=cg_ins(s,n_t_bool(),concat("icmp ugt i64 ",width,", 8")) in
     let s=cg_arithmetic_guard(s,"byte write width") in
     let s=cg_extract(s,original,1,n_t_i64()) in let length=s.value.operand in
     let s=cg_ins(s,n_t_i64(),concat("sub i64 ",length,", ",width)) in
     let s=cg_byte_bounds(s,offset,s.value.operand,"byte write bounds") in
-    let s=cg_byte_target(s,original,length,fresh,known) in let result=s.value in
+    let s=cg_byte_target(m,s,original,length,fresh,known) in let result=s.value in
     let s=cg_extract(s,result,0,n_t_ptr()) in let s=cg_offset(s,"i8",s.value.operand,offset) in let slot=s.value.operand in
     ; A whole word, half or quarter of one is a single store; other widths are written byte by byte.
     let narrow=if tx_equal(width,"4") then "i32" else if tx_equal(width,"2") then "i16" else if tx_equal(width,"1") then "i8" else "" in
@@ -1363,11 +1365,11 @@ fn cg_byte_slice(move s:CgState, borrow bytes:CgValue, borrow lo:Arr u8 _, borro
     let s=cg_ins_value(s,bytes,concat("insertvalue ",cg_typed(s.value),", i64 ",size,", 1")) in
     cg_phi(cg_block(cg_jump(s,done),done),bytes with { operand="zeroinitializer" },empty,s.value,nonempty)
 
-fn cg_byte_builtin(move s:CgState, borrow name:Arr u8 _, borrow values:Arr CgValue _, fresh:bool, borrow known:Arr u8 _) -> CgState
+fn cg_byte_builtin(borrow m:Mods, move s:CgState, borrow name:Arr u8 _, borrow values:Arr CgValue _, fresh:bool, borrow known:Arr u8 _) -> CgState
   = let first=cg_arg(values,0) in let second=cg_arg(values,1) in let third=cg_arg(values,2) in
     if tx_equal(name,"byte_read_le") then cg_byte_read(s,first,second.operand,third.operand,true)
-    else if tx_equal(name,"byte_copy") then cg_byte_copy(s,first,second.operand,third,fresh,known)
-    else if tx_equal(name,"byte_write_le") then cg_byte_write(s,first,second.operand,third.operand,cg_arg(values,3).operand,fresh,known)
+    else if tx_equal(name,"byte_copy") then cg_byte_copy(m,s,first,second.operand,third,fresh,known)
+    else if tx_equal(name,"byte_write_le") then cg_byte_write(m,s,first,second.operand,third.operand,cg_arg(values,3).operand,fresh,known)
     else cg_byte_slice(s,first,second.operand,third.operand)
 
 fn cg_syscall(move s:CgState, borrow values:Arr CgValue _, fork:bool, id:i64) -> CgState
@@ -1877,7 +1879,7 @@ fn cg_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
       s with { value=if tx_equal(name,"addr") then cg_value(n_t_ptr(),cg_symbol(m,decl))
         else cg_declaration(m,n.e) with { operand=cg_symbol(m,decl) } }
     else if tx_equal(name,"function_null") then s with { value=cg_declaration(m,n.e) with { operand="null" } }
-    else if tx_equal(name,"array_null") then cg_array_allocate(s,cg_declaration(m,md_node(m,n.e).a),"0")
+    else if tx_equal(name,"array_null") then cg_array_allocate(m,s,cg_declaration(m,md_node(m,n.e).a),"0")
     else if tx_equal(name,"callback_address") then
       let lowered=cg_expr(m,fns,env,s,ast_list_at(m.ast,n.b,0)) in lowered with { value=cg_value(n_t_ptr(),lowered.value.operand) }
     else if tx_equal(name,"serve") || tx_equal(name,"serve_effect") then
@@ -1904,19 +1906,19 @@ fn cg_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
       cg_extract(bytes,bytes.value,0,n_t_ptr())
     else if tx_equal(name,"byte_uninit") then
       let size=cg_expr(m,fns,env,s,ast_list_at(m.ast,n.b,0)) in
-      if size.error>=0 then size else cg_array_allocate(size,cg_value(n_t_u8(),""),size.value.operand)
+      if size.error>=0 then size else cg_array_allocate(m,size,cg_value(n_t_u8(),""),size.value.operand)
     else if tx_equal(name,"view") then
       let args=cg_arguments(m,fns,env,s,n.b,false) in if args.state.error>=0 then args.state else
       cg_byte_view(args.state,cg_arg(args.values,0),cg_arg(args.values,1))
     else if tx_equal(name,"concat") && !s.runtime && cg_fusable(m,fns,env,s,n.b) then cg_fused_concat(m,fns,env,s,n)
     else if tx_equal(name,"concat") then
       let parts=cg_read_arguments(m,fns,env,s,n.b) in if parts.state.error>=0 then parts.state else
-      cg_concat(parts.state with { line=n.line },parts.values,parts.owned,
+      cg_concat(m,parts.state with { line=n.line },parts.values,parts.owned,
         tx_at(parts.owned,0)==1 && md_node(m,ast_list_at(m.ast,n.b,0)).kind!=n_str())
     else if tx_equal(name,"sort_small") then cg_sort_small(m,fns,env,s,n)
     else if tx_equal(name,"push") || tx_equal(name,"set") then
       let args=cg_arguments(m,fns,env,s,n.b,false) in if args.state.error>=0 then args.state else
-      cg_array_edit(args.state with { line=n.line },args.values,tx_equal(name,"push"),cg_fresh(m,ast_list_at(m.ast,n.b,0)),
+      cg_array_edit(m,args.state with { line=n.line },args.values,tx_equal(name,"push"),cg_fresh(m,ast_list_at(m.ast,n.b,0)),
         cg_known_unique(m,env,ast_list_at(m.ast,n.b,0)))
     else if tx_equal(name,"byte_equal") then cg_byte_equal(m,fns,env,s,n.b)
     else if tx_equal(name,"byte_read_le") then
@@ -1928,7 +1930,7 @@ fn cg_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
       cg_byte_read(width with { line=n.line },source,position,width.value.operand,!bytes.borrowed)
     else if bi_bytes(name) then
       let args=cg_arguments(m,fns,env,s,n.b,false) in if args.state.error>=0 then args.state else
-      cg_byte_builtin(args.state with { line=n.line },name,args.values,cg_fresh(m,ast_list_at(m.ast,n.b,0)),
+      cg_byte_builtin(m,args.state with { line=n.line },name,args.values,cg_fresh(m,ast_list_at(m.ast,n.b,0)),
         cg_known_unique(m,env,ast_list_at(m.ast,n.b,0)))
     else if md_is_builtin(m,name) then
       let signature=bi_signature(name) in if signature.result<=0 then s with { error=id } else
@@ -2564,7 +2566,7 @@ fn cg_arr_lanes(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let trial=cg_lane_sum(m,fns,env,s with { text=tx_empty(), globals=tx_empty() },n,lo,hi,"","") in
     if trial.state.error>=0 || !cg_lane_pays(s,trial.state.text) then s with { error=0 } else
     let s=cg_integer_arithmetic(s with { line=n.line },"sub",hi,lo) in
-    let s=cg_array_allocate(s,cg_value(trial.ty,""),s.value.operand) in let array=s.value in
+    let s=cg_array_allocate(m,s,cg_value(trial.ty,""),s.value.operand) in let array=s.value in
     let s=cg_extract(s,array,0,n_t_ptr()) in
     let blocks=cg_lane_fill(m,fns,env,s,n,lo,hi,s.value.operand,lo) in
     if blocks.state.error>=0 then blocks.state else
@@ -2597,7 +2599,7 @@ fn cg_byte_fill(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let s=if md_node(m,test.b).kind==n_var() then s else cg_ins(s,n_t_i64(),concat("sub i64 ",s.value.operand,", 1")) in
     let s=cg_ins(s,n_t_i64(),concat("sub i64 ",s.value.operand,", ",lo)) in let offset=s.value.operand in
     let s=cg_integer_arithmetic(s with { line=n.line },"sub",hi,lo) in let count=s.value.operand in
-    let s=cg_array_allocate(s,cg_value(n_t_u8(),""),count) in let array=s.value in
+    let s=cg_array_allocate(m,s,cg_value(n_t_u8(),""),count) in let array=s.value in
     let s=cg_extract(s,array,0,n_t_ptr()) in
     let s=cg_write(s,concat("  call void @llvm.memset.p0.i64(ptr ",s.value.operand,", i8 ",int_text(normal),", i64 ",count,", i1 false)\n")) in
     let s=cg_ins(s,n_t_bool(),concat("icmp ult i64 ",offset,", ",count)) in
@@ -2639,7 +2641,7 @@ fn cg_range_at(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, 
     let body=cg_own_view(body) in
     let s=s with { serial=body.serial, globals=concat(s.globals,body.globals), allocas=body.allocas, line=n.line } in
     let s=cg_integer_arithmetic(s,"sub",hi,lo) in
-    let s=cg_array_allocate(s,body.value,s.value.operand) in let array=s.value in
+    let s=cg_array_allocate(m,s,body.value,s.value.operand) in let array=s.value in
     let s=cg_counted_head(cg_sticky_open(s,sticky),range,"") in
     let s=cg_write(s with { block=body.block },body.text) in
     let s=cg_ins(s,n_t_i64(),concat("sub i64 ",iterator,", ",lo)) in
@@ -2829,7 +2831,7 @@ fn cg_par_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let chunks=s.value.operand in
     let s=cg_ins(s,n_t_i64(),concat("mul i64 ",chunks,", ptrtoint (ptr getelementptr (",cg_type_of(element),", ptr null, i64 1) to i64)")) in
     let bytes=s.value.operand in
-    let s=if totals then cg_ins(s,n_t_ptr(),concat("call ptr @ax_alloc(i64 ",bytes,")")) else cg_array_allocate(s,element,difference) in
+    let s=if totals then cg_ins(s,n_t_ptr(),concat("call ptr @ax_alloc(i64 ",bytes,")")) else cg_array_allocate(m,s,element,difference) in
     let output=s.value in let pointer=cg_reg(s.serial) in
     let s=s with { serial=s.serial+1, allocas=concat(s.allocas,"  ",pointer," = alloca ",context,", align 8\n") } in
     let s=cg_par_store(s,context,pointer,0,cg_value(n_t_i64(),lo)) in
@@ -2939,8 +2941,8 @@ fn cg_loop_own(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, 
         let s=a.state in let copy=s.serial in let done=copy+1 in let from=s.block in
         let s=cg_block(cg_branch(s with { serial=done+1 },cg_arg(unique,i).operand,done,copy),copy) in
         let s=cg_extract(s,value,1,n_t_i64()) in let length=s.value.operand in
-        let s=cg_array_allocate(s,cg_element(value),length) in let result=s.value in
-        let s=cg_release(cg_copy_array(s,value,result,"0",length),value) in let copied=s.block in
+        let s=cg_array_allocate(m,s,cg_element(value),length) in let result=s.value in
+        let s=cg_release(cg_copy_array(m,s,value,result,"0",length),value) in let copied=s.block in
         let s=cg_phi(cg_block(cg_jump(s,done),done),value,from,result,copied) in
         CgArgs { state=s, values=push(a.values,s.value) }) yield a in
     let fixed=owned.state.block in
@@ -3505,10 +3507,14 @@ fn cg_preconditions(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBindin
         loop (j=0, checked=code) while checked.error<0 && j<ast_list_len(m.ast,param.c)
           next (j+1,let predicate=ast_list_at(m.ast,param.c,j) in
             cg_assertion(m,fns,env,checked,predicate,cg_show(m,predicate),true)) yield checked) yield code
-; Whether text has at most limit lines.
-fn cg_short(borrow text:Arr u8 _, limit:i64) -> bool
-  = loop (i=0, lines=0) while i<len(text) && lines<=limit
-      next (i+1,lines+(if tx_byte(text,i)==10 then 1 else 0)) yield lines<=limit
+; Charge extra for control flow when deciding whether to suggest inlining.
+; A branch-heavy helper can otherwise expand inside a small predicate and
+; prevent that predicate from being inlined into its caller's loop. Labels
+; in the generated body end in a colon immediately before the newline.
+fn cg_short(borrow text:Arr u8 _, limit:i64, block_cost:i64) -> bool
+  = loop (i=0, cost=0) while i<len(text) && cost<=limit
+      next (i+1,if tx_byte(text,i)!=10 then cost else
+        cost+1+(if block_cost>0 && i>0 && tx_byte(text,i-1)==58 then block_cost else 0)) yield cost<=limit
 
 ; The public/owning signature retains its ordinary aggregate parameters.
 ; Use the same parameter spelling for hidden definitions and imports.
@@ -3627,6 +3633,13 @@ fn cg_function(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, borrow t
       else cg_function_add(word,cg_function_mode(m,fns,id,false,target,views,source_runtime,shared,tx_ints(),2)) in
     if bit_and(bits,4)==0 || app.error>=0 then app
     else cg_function_add(app,cg_function_mode(m,fns,id,false,target,views,source_runtime,shared,tx_ints(),3))
+; Every leaf of a literal choice has immortal storage. State that fact
+; explicitly after the aggregate phi so callers can elide view copies
+; and reference checks even when the branch lengths differ.
+fn cg_literal_result(borrow m:Mods, id:i64) -> bool
+  = let n=md_node(m,id) in n.kind==n_str() ||
+    (n.kind==n_if() && cg_literal_result(m,n.b) && cg_literal_result(m,n.c))
+
 ; par (rg_par_set): an entry calls main's par clone when main has one; any
 ; other function given a non-empty par is lowered as its par clone.
 ; variant: 0 the function, 1 its word copy, 2 its appending copy, 3 its
@@ -3707,7 +3720,10 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
           let back=cg_ins(low,n_t_i64(),concat("sext i64 ",value.operand," to i128")) in
           let bad=cg_ins(back,n_t_bool(),concat("icmp ne i128 ",back.value.operand,", ",whole.value.operand)) in
           cg_arithmetic_guard(bad with { line=f.line },"integer overflow") with { value=value, tails=tx_ints() } in
-        loop (i=len(p.env)-1, s=cg_own_view(lowered)) while i>=0
+        let result_value=if variant==0 && lowered.value.ty==n_t_arr() && md_node(m,f.d).kind==n_if() && cg_literal_result(m,f.d) then
+          cg_ins_value(lowered,lowered.value,concat("insertvalue ",cg_typed(lowered.value),", ptr inttoptr (i64 1 to ptr), 3"))
+          else cg_own_view(lowered) in
+        loop (i=len(p.env)-1, s=result_value) while i>=0
           next (i-1,let binding=cg_binding(owners.env,i) in
             if len(binding.moves)>0 || (lends && cg_parameter_lent(m,ast_list_at(m.ast,f.b,i))) then s else
             cg_cleanup(m,s,binding,md_resource_drop(m,fns,binding.value.record))) yield s in
@@ -3719,7 +3735,7 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
     ; for languages whose helpers are far larger than a Neo expression.
     let policy=if entry || exported then "" else if ast_flag(f,fl_cold()) then " cold noinline"
       else if ast_flag(f,fl_inline()) then " alwaysinline"
-      else if !ast_flag(f,fl_effect()) && cg_short(finish.text,400) then " inlinehint" else "" in
+      else if !ast_flag(f,fl_effect()) && cg_short(finish.text,400,2) then " inlinehint" else "" in
     let lent=if clone then concat(symbol,".lent") else cg_lent_symbol(m,id) in
     let params=if !lends then p.text else loop (i=0, text=tx_empty()) while i<len(p.env)
       next (i+1,let b=cg_binding(p.env,i) in concat(text,if i==0 then "" else ", ",cg_body_parameter(b.address,cg_typed(b.value)))) yield text in
@@ -3733,7 +3749,7 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
     ; comes back here. One call then does the work of that many levels,
     ; without their entries and returns.
     let code=concat(finish.allocas,finish.text,"}\n\n") in let call=concat(" ",symbol,"(") in
-    let levels=if entry || lends || variant>0 || !str_find(finish.allocas,"%tail.total = alloca").present || !cg_short(finish.text,150) then 1
+    let levels=if entry || lends || variant>0 || !str_find(finish.allocas,"%tail.total = alloca").present || !cg_short(finish.text,150,0) then 1
       else cg_deep_levels(cg_occurrences(finish.text,call)) in
     if levels<2 then finish with { text=concat(header,code,wrapper) } else
     let stem=concat(" @neo_deep_",if clone then "p" else "",int_text(id),"_") in

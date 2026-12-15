@@ -350,7 +350,7 @@ effect fn rt_uring_received (d : ptr, meta : ptr, state : ptr, handler : ptr, in
       else if !sending && result <= 1024 && load_i64(state, 16) == 0 && load_i64(state, 48) == 0 then (
         let source = ptr_add(load_ptr(d, 112), bid * 1024) in
         let stamped = rt_http_received(state, 0) in
-        let parsed = rt_prepare_from(state, handler, source, result) in
+        let parsed = rt_prepare_from(state, handler, source, result, load_i64(d, 176) > 1) in
         let given = rt_uring_provide(load_ptr(d, 104), d, bid) in
         rt_uring_after_prepare(d, meta, state, index))
       else if !rt_uring_take(d, state, bid, result) then rt_uring_close(d, meta, state, index)
@@ -510,7 +510,11 @@ effect fn rt_uring_reap (d : ptr, states : ptr, local : ptr, handler : ptr, list
                          worker : i64, workers : i64{workers >= 1}, scratch : ptr) -> unit
   = let mapping = load_ptr(d, 8) in
     let tail = bit_and(i64(atomic_load_i32(mapping, load_i64(d, 80))), 4294967295) in
-    let head = loop (h = load_i64(d, 96)) while h != tail
+    ; Save this drain's size for fresh multishot receives. Use the same
+    ; bounded snapshot as the loop, accounting for 32-bit CQ wraparound.
+    let start = load_i64(d, 96) in
+    let ready = store_i64(d, 176, bit_and(tail - start, 4294967295)) in
+    let head = loop (h = start) while h != tail
       next (let cqe = ptr_add(mapping, load_i64(d, 88) + bit_and(h, load_i64(d, 56)) * 16) in
             let handled = rt_uring_event(d, states, local, handler, listener, control, worker, workers, scratch,
               load_i64(cqe, 0), i64(load_i32(cqe, 8)), i64(load_i32(cqe, 12))) in bit_and(h + 1, 4294967295))

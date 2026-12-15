@@ -10,6 +10,16 @@ effect fn main()->unit
     check compare_rows(left,right)== -3 in
     let block=Block { a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8 } in
     check pick_block(Bundle { first=block,second=block })==9 in
+    let plain=blocks(block) in check len(plain)==3 in
+    let grew=push(plain,plain[2]) in check len(grew)==4 in
+    let edited=set(grew,0,grew[3]) in check len(edited)==4 in
+    check edited[0].first.a==2 && plain[0].first.a==0 in
+    let nested=owned_rows(7) in check len(nested)==3 in
+    let changed=set(nested,1,nested[0]) in check len(changed)==3 in
+    check compare_rows(nested[1].payload,changed[1].payload)==1 in
+    let label=choose_label(1) in check len(label)==5 in
+    let updated=set(label,0,'G') in check len(updated)==5 && updated[0]=='G' && label[0]=='g' in
+    let mixed=mixed_label(2,updated) in check len(mixed)==5 && mixed[0]=='G' in
     let copy=copy_row(make_row(13)) in
     check count_row(copy,100000)==5000350000 in
     let returned=read_row(make_row(42)) in

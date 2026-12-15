@@ -24,3 +24,13 @@ cold fn pick_block(borrow bundle:Bundle) -> i64 = bundle.first.a+bundle.second.h
 cold fn lend_part(move item:Envelope, borrow other:WideRow, replace:bool) -> WideRow
   = check observe_row(item.payload)==7 in
     if replace then other else item.payload
+
+; Plain nested elements and array-owning elements have different cleanup.
+cold fn blocks(borrow x:Block) -> Arr Bundle _
+  = arr(i in 0..3) Bundle { first=x with { a=i }, second=x }
+cold fn owned_rows(n:i64) -> Arr Envelope _
+  = arr(i in 0..3) Envelope { tag=u8(i), payload=make_row(n+i) }
+cold fn choose_label(i:i64) -> Arr u8 _
+  = if i==0 then "a" else if i==1 then "group" else "third"
+cold fn mixed_label(i:i64, name:Arr u8 _) -> Arr u8 _
+  = if i==0 then "fixed" else name

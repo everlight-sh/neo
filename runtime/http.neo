@@ -163,7 +163,7 @@ cold effect fn rt_http_discard(state:ptr) -> unit
     if count==0 then rt_drop(state) else if count<0 then (if rt_retry() then noop() else rt_drop(state)) else
     let total=load_i64(state,120)+count in if total>1048576 then rt_drop(state) else store_i64(state,120,total)
 
-effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset : i64) -> i64
+effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset : i64, batch_sends : bool) -> i64
   = check offset >= 0 && offset <= n in
     let bytes = view(ptr_add(input, offset), n - offset) in
     ; Walk the fields and locate CRLF CRLF in the same pass.
@@ -193,12 +193,13 @@ effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset :
             let closing = rt_connection_token(headers,framing.connection_field,"close") ||
               (framing.old_http && !rt_connection_token(headers,framing.connection_field,"keep-alive")) in
             let length = load_i64(state, 32) in
-            ; Try a nonblocking send for a standalone keep-alive reply.
+            ; A busy ring can submit small replies together. For a lone
+            ; request, send immediately to avoid a second trip through the ring.
             ; Small pipelined replies stay batched and an async owner keeps
             ; its usual write path. Large replies can already bypass the
             ; buffer. A short write queues only the unsent suffix.
             let early = if !closing && length == 0 &&
-              (len(response) >= 16384 || (offset + total == n && load_i64(state,48) == 0))
+              (len(response) >= 16384 || (!batch_sends && offset + total == n && load_i64(state,48) == 0))
               then rt_send_now(load_i64(state, 0), data(response), len(response)) else 0 in
             let skip = if early > 0 then early else 0 in
             let rest = len(response) - skip in
@@ -224,24 +225,24 @@ effect fn rt_http_body_wait(state:ptr, borrow headers:Arr u8 n, framing:RuntimeF
     let sent=store_i64(state,112,bit_or(flags,3)) in 0
 
 type RuntimeBatch = { offset : i64, more : bool, count : i64 }
-effect fn rt_batch_next (state : ptr, handler : ptr, input : ptr, n : i64, batch : RuntimeBatch) -> RuntimeBatch
-  = let consumed = rt_request(state, handler, input, n, batch.offset) in
+effect fn rt_batch_next (state : ptr, handler : ptr, input : ptr, n : i64, batch : RuntimeBatch, batch_sends : bool) -> RuntimeBatch
+  = let consumed = rt_request(state, handler, input, n, batch.offset, batch_sends) in
     RuntimeBatch { offset = batch.offset + consumed,
       more = consumed > 0 && load_i64(state, 0) >= 0 && load_i64(state, 48) == 0,
       count = batch.count + 1 }
 
 effect fn rt_prepare (state : ptr, handler : ptr) -> unit
-  = rt_prepare_from(state, handler, load_ptr(state, 8), load_i64(state, 16))
+  = rt_prepare_from(state, handler, load_ptr(state, 8), load_i64(state, 16), false)
 
 ; The parser borrows either the connection input or one fresh ring buffer.
 ; Keep the connection allocation in the state so drop always frees the owner.
 ; Only unconsumed bytes need to survive the return of a ring buffer.
-effect fn rt_prepare_from (state : ptr, handler : ptr, input : ptr, n : i64) -> unit
+effect fn rt_prepare_from (state : ptr, handler : ptr, input : ptr, n : i64, batch_sends : bool) -> unit
   = check n >= 0 && n <= 16793600 in
     let reset = store_i64(state, 56, 0) in
     let batch = loop (b = RuntimeBatch { offset = 0, more = true, count = 0 })
       while b.more && b.offset < n && b.count < 64 && load_i64(state, 32) < 262144
-      next (rt_batch_next(state, handler, input, n, b)) yield b in
+      next (rt_batch_next(state, handler, input, n, b, batch_sends)) yield b in
     if load_i64(state, 0) < 0 || load_i64(state, 48) >= 3 then noop() else
       let owned = load_ptr(state, 8) in
       let shifted = if batch.offset==n || (batch.offset==0 && owned==input) then owned else
