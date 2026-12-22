@@ -52,17 +52,19 @@ private effect(process,fs,env) fn process_launch(path:Arr u8 n,args:Arr Arr u8 _
     let executable=concat(path,"\0") in
     let argv_blob=loop(i=0,out=executable) while i<m next(i+1,check i>=0 && i<m in concat(out,args[i],"\0")) yield out in
     let env_blob=loop(i=0,out="") while i<k next(i+1,check i>=0 && i<k in concat(out,environment[i],"\0")) yield out in
-    let header=(m+k+3)*8 in let allocation=header+len(argv_blob)+len(env_blob)+d+1 in
-    process_launch_in(byte_uninit(allocation),argv_blob,env_blob,n+1,args,environment,directory,inherit,group)
-; block takes the pointers and strings the child's exec reads.
-private effect(process,fs,env) fn process_launch_in(block:Arr u8 b,argv_blob:Arr u8 v,env_blob:Arr u8 e,first_size:i64,args:Arr Arr u8 _ m,environment:Arr Arr u8 _ k,directory:Arr u8 d,inherit:bool,group:i64) -> Process
-  = let header=(m+k+3)*8 in check b>=header+v+e+d+1 in
-    let argv_ptr=data(block) in let env_ptr=ptr_add(argv_ptr,(m+2)*8) in
+    ; What the child's exec reads is private memory, not the heap: the heap is
+    ; shared with the child, and where fork does not hold the parent back
+    ; (Darwin) the parent could release and reuse it before the exec.
+    ; The working directory is copied into the same block, after the
+    ; environment: the block is fresh from the system, so a zero byte ends it.
+    let header=(m+k+3)*8 in let allocation=header+len(argv_blob)+len(env_blob)+d+1 in let address=rt_private_map(allocation) in
+    if address<0 then Process { token= -12 } else
+    let argv_ptr=ptr_from_i64(address) in let env_ptr=ptr_add(argv_ptr,(m+2)*8) in
     let arg_bytes=ptr_add(argv_ptr,header) in let env_bytes=ptr_add(arg_bytes,len(argv_blob)) in
     let acopy=memcpy(arg_bytes,data(argv_blob),len(argv_blob)) in let ecopy=memcpy(env_bytes,data(env_blob),len(env_blob)) in
-    let place=ptr_add(env_bytes,len(env_blob)) in let dcopy=memcpy(place,data(directory),d) in let ended=store_u8(place,d,u8(0)) in
+    let place=ptr_add(env_bytes,len(env_blob)) in let dcopy=memcpy(place,data(directory),d) in
     let first=store_ptr(argv_ptr,0,arg_bytes) in
-    let a=loop(i=0,offset=first_size) while i<m next(i+1,
+    let a=loop(i=0,offset=n+1) while i<m next(i+1,
       check i>=0 && i<m in let saved=store_ptr(argv_ptr,(i+1)*8,ptr_add(arg_bytes,offset)) in offset+len(args[i])+1) yield offset in
     let ae=store_ptr(argv_ptr,(m+1)*8,null()) in
     let e=loop(i=0,offset=0) while i<k next(i+1,
@@ -74,6 +76,7 @@ private effect(process,fs,env) fn process_launch_in(block:Arr u8 b,argv_blob:Arr
     let ready=if io<0 || err<0 then -1 else if inherit then 0 else let a=rt_cloexec(parent) in let b=rt_cloexec(child) in let c=rt_cloexec(errors) in let d=rt_cloexec(child_error) in
       if a<0 || b<0 || c<0 || d<0 then -1 else 0 in
     let pid=if ready<0 then -1 else rt_spawn_exec_in(arg_bytes,argv_ptr,env_ptr,child,child_error,if d==0 then null() else place,group) in
+    let unmapped=rt_munmap(argv_ptr,allocation) in
     let closed=if child>=0 then rt_close(child) else 0 in let closed=if child_error>=0 then rt_close(child_error) else 0 in
     if pid<0 then let closed=if parent>=0 then rt_close(parent) else 0 in let closed=if errors>=0 then rt_close(errors) else 0 in Process { token= -5 } else
       let input_mode=if inherit then 0 else rt_nonblock(parent) in let error_mode=if inherit then 0 else rt_nonblock(errors) in
