@@ -1,8 +1,16 @@
+import "std:json"
 import "std:io"
 import "std:log"
 import "std:fs"
 
 fn fields() -> Arr LogField _ = arr(i in 0..4) if i==0 then log_text("user","ada") else if i==1 then log_int("status",-503) else if i==2 then log_bool("cached",true) else log_text("note","two words \"quoted\"\n")
+; A value of n bytes with byte b at place k: bare when nothing in it needs
+; quotes, else as json_quote writes it.
+fn placed(b:i64,k:i64,n:i64) -> bool
+  = let value=arr(i in 0..(if n>0 then n else 0)) u8(if i==k then b else 97) in
+    let bare=b>32 && b!=34 && b!=61 && b!=92 && b!=127 in let head="1970-01-01T00:00:00.000Z INFO m k=" in
+    str_equal(log_format(false,0,1,"m",arr(i in 0..1) log_text("k",value)),concat(head,if bare then value else json_quote(value),"\n")) &&
+      (b>=128 || str_equal(log_format(true,0,1,"m",arr(i in 0..1) log_text("k",value)),concat("{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"INFO\",\"msg\":\"m\",\"k\":",json_quote(value),"}\n")))
 effect fn main() -> unit
   = check str_equal(log_time(0),"1970-01-01T00:00:00.000Z") && str_equal(log_time(951782400000),"2000-02-29T00:00:00.000Z") in
     check str_equal(log_time(1796722245123),"2026-12-08T09:30:45.123Z") && str_equal(log_time(253402300799999),"9999-12-31T23:59:59.999Z") && str_equal(log_time(1709251199999),"2024-02-29T23:59:59.999Z") in
@@ -10,6 +18,11 @@ effect fn main() -> unit
     check str_equal(log_format(false,1000,2,"request done",fields()),"1970-01-01T00:00:01.000Z WARN request done user=ada status=-503 cached=true note=\"two words \\\"quoted\\\"\\u000a\"\n") in
     check str_equal(log_format(true,1000,3,"a \"b\"",fields()),"{\"time\":\"1970-01-01T00:00:01.000Z\",\"level\":\"ERROR\",\"msg\":\"a \\\"b\\\"\",\"user\":\"ada\",\"status\":-503,\"cached\":true,\"note\":\"two words \\\"quoted\\\"\\u000a\"}\n") in
     check str_equal(log_format(false,0,0,"x",arr(i in 0..1) log_text("empty","")),"1970-01-01T00:00:00.000Z DEBUG x empty=\"\"\n") in
+    ; Text from outside cannot add a line, a field name or bytes that are not JSON.
+    check str_equal(log_format(false,0,1,"a\nb",arr(i in 0..1) log_text("k y","v")),"1970-01-01T00:00:00.000Z INFO \"a\\u000ab\" \"k y\"=v\n") in
+    check str_equal(log_format(true,0,1,"\xffok\xc3",arr(i in 0..1) log_text("k","caf\xc3\xa9\xe2\x82")),"{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"INFO\",\"msg\":\"\xef\xbf\xbdok\xef\xbf\xbd\",\"k\":\"caf\xc3\xa9\xef\xbf\xbd\xef\xbf\xbd\"}\n") in
+    ; Every byte at every place of values of 1 to 17 bytes.
+    check loop(b=0,right=true) while right && b<256 next(b+1,loop(k=0,right=true) while right && k<17 next(k+1,placed(b,k,17) && placed(b,k,k+1)) yield right) yield right in
     ; Through a file: the level filter and one line per event.
     let path=concat("/tmp/neo-log-test-",int_text(process_id()),".log") in
     let opened=file_open(path,1) in check opened.ok in

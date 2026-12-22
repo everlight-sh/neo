@@ -1,37 +1,55 @@
 import "std:strings"
 ; UTC millisecond timestamps, Gregorian years 0001..9999. Leap seconds and
 ; timezone databases are deliberately outside this numeric RFC3339 codec.
-private fn date_leap(year:i64) -> bool = year%4==0 && (year%100!=0 || year%400==0)
+private fn date_leap(year:i64) -> bool = bit_and(year,3)==0 && (year%100!=0 || bit_and(year,15)==0)
 private fn date_month_days(year:i64,month:i64) -> i64
-  = if month==2 then if date_leap(year) then 29 else 28 else if month==4 || month==6 || month==9 || month==11 then 30 else 31
-private fn date_days_before_year(year:i64) -> i64 = (year-1)*365+(year-1)/4-(year-1)/100+(year-1)/400
-private fn date_part(text:Arr u8 n,start:i64,count:i64) -> i64
-  = loop(i=0,value=0,valid=true) while valid && i<count next(i+1,value*10+str_byte(text,start+i)-48,str_byte(text,start+i)>=48 && str_byte(text,start+i)<=57) yield if valid then value else -1
+  = if month==2 then if date_leap(year) then 29 else 28 else 30+bit_and(bit_xor(month,shift_right(month,3)),1)
+; Days from 1970-01-01 to a date, and back, counting years from 1 March so
+; that a leap day is a year's last: the days before month m of such a year,
+; March being 0, are (153m+2)/5.
+private fn date_days(year:i64,month:i64,day:i64) -> i64
+  = let y=if month<3 then year-1 else year in let m=if month<3 then month+9 else month-3 in
+    y*365+y/4-y/100+y/400+(153*m+2)/5+day-719469
+private type DateParts = { year:i64,month:i64,day:i64 }
+; `days` counts from 0000-03-01.
+private fn date_civil(days:i64) -> DateParts
+  = let era=days/146097 in let rest=days-era*146097 in
+    let year=(rest-rest/1460+rest/36524-rest/146096)/365 in let left=rest-(year*365+year/4-year/100) in
+    let m=(5*left+2)/153 in let month=if m<10 then m+3 else m-9 in
+    DateParts { year=era*400+year+(if month<3 then 1 else 0),month=month,day=left-(153*m+2)/5+1 }
+; The number two digits spell at bit `at` of a word of text, -1 when they are not digits.
+private inline fn date_two(word:i64,at:i64) -> i64
+  = let a=bit_and(shift_right(word,at),255)-48 in let b=bit_and(shift_right(word,at+8),255)-48 in
+    if a<0 || a>9 || b<0 || b>9 then -1 else a*10+b
+private inline fn date_byte(word:i64,at:i64) -> i64 = bit_and(shift_right(word,at),255)
 fn rfc3339_parse(text:Arr u8 n) -> IntResult
-  = let year=date_part(text,0,4) in let month=date_part(text,5,2) in let day=date_part(text,8,2) in
-    let hour=date_part(text,11,2) in let minute=date_part(text,14,2) in let second=date_part(text,17,2) in
-    if n<20 || str_byte(text,4)!=45 || str_byte(text,7)!=45 || (str_byte(text,10)!=84 && str_byte(text,10)!=116) || str_byte(text,13)!=58 || str_byte(text,16)!=58 ||
-      year<1 || year>9999 || month<1 || month>12 || day<1 || day>date_month_days(year,month) || hour<0 || hour>23 || minute<0 || minute>59 || second<0 || second>59 then int_error(22,"invalid RFC3339 date",0) else
-    let fraction=if str_byte(text,19)==46 then loop(i=20,ms=0,digits=0) while str_byte(text,i)>=48 && str_byte(text,i)<=57
+  = if n<20 then int_error(22,"invalid RFC3339 date",0) else
+    ; YYYY-MM- DDTHH:MM and M:SS?, the last from byte 12.
+    let a=byte_read_le(text,0,8) in let b=byte_read_le(text,8,8) in let c=byte_read_le(text,12,8) in
+    let century=date_two(a,0) in let rest=date_two(a,16) in let year=if century<0 || rest<0 then -1 else century*100+rest in
+    let month=date_two(a,40) in let day=date_two(b,0) in let hour=date_two(b,24) in let minute=date_two(b,48) in let second=date_two(c,40) in
+    if date_byte(a,32)!=45 || date_byte(a,56)!=45 || bit_or(date_byte(b,16),32)!=116 || date_byte(b,40)!=58 || date_byte(c,32)!=58 ||
+      year<1 || month<1 || month>12 || day<1 || day>date_month_days(year,month) || hour<0 || hour>23 || minute<0 || minute>59 || second<0 || second>59 then int_error(22,"invalid RFC3339 date",0) else
+    let fraction=if date_byte(c,56)!=46 then WriteDateFraction { end=19,millis=0,valid=true } else
+      loop(i=20,ms=0,digits=0) while str_byte(text,i)>=48 && str_byte(text,i)<=57
       next(i+1,if digits<3 then ms*10+str_byte(text,i)-48 else ms,digits+1) yield
-        WriteDateFraction { end=i,millis=if digits==1 then ms*100 else if digits==2 then ms*10 else ms,valid=digits>0 } else WriteDateFraction { end=19,millis=0,valid=true } in
-    let at=fraction.end in let z=str_byte(text,at) in let oh=date_part(text,at+1,2) in let om=date_part(text,at+4,2) in
-    let offset=if z==90 || z==122 then 0 else (oh*60+om)*(if z==45 then -1 else 1) in
-    let valid=if z==90 || z==122 then at+1==n else (z==43 || z==45) && at+6==n && str_byte(text,at+3)==58 && oh>=0 && oh<=23 && om>=0 && om<=59 in
+        WriteDateFraction { end=i,millis=if digits==1 then ms*100 else if digits==2 then ms*10 else ms,valid=digits>0 } in
+    let at=fraction.end in let z=str_byte(text,at) in let utc=z==90 || z==122 in
+    let zone=if !utc && at+6==n then bit_or(bit_and(byte_read_le(text,at+1,4),4294967295),shift_left(byte_read_le(text,at+5,1),32)) else 0 in
+    let oh=date_two(zone,0) in let om=date_two(zone,24) in
+    let offset=if utc then 0 else (oh*60+om)*(if z==45 then -1 else 1) in
+    let valid=if utc then at+1==n else (z==43 || z==45) && date_byte(zone,16)==58 && oh>=0 && oh<=23 && om>=0 && om<=59 in
     if !fraction.valid || !valid then int_error(22,"invalid RFC3339 offset or fraction",at) else
-      let days=date_days_before_year(year)-719162+loop(m=1,total=0) while m<month next(m+1,total+date_month_days(year,m)) yield total in
-      int_ok(((days+day-1)*86400+hour*3600+minute*60+second-offset*60)*1000+fraction.millis)
+      int_ok((date_days(year,month,day)*86400+hour*3600+minute*60+second-offset*60)*1000+fraction.millis)
 private type WriteDateFraction = { end:i64,millis:i64,valid:bool }
-private fn date_pad(value:i64,width:i64) -> Arr u8 _
-  = let text=int_text(value) in check width>=0 in arr(i in 0..width) u8(if i<width-len(text) then 48 else str_byte(text,i-width+len(text)))
+; Two digits as text in a word, the first in its low byte.
+private inline fn date_digits(value:i64) -> i64 = bit_or(value/10,shift_left(value%10,8))+12336
 fn rfc3339_format(milliseconds:i64) -> BytesResult
   = if milliseconds< -62135596800000 || milliseconds>253402300799999 then bytes_error(22,"timestamp outside years 0001..9999",0) else
-    let days=milliseconds/86400000-(if milliseconds<0 && milliseconds%86400000!=0 then 1 else 0) in
-    let absolute=days+719162 in
-    let year=loop(lo=1,hi=10000) while lo+1<hi next(let mid=(lo+hi)/2 in if date_days_before_year(mid)<=absolute then mid else lo,
-      let mid=(lo+hi)/2 in if date_days_before_year(mid)>absolute then mid else hi) yield lo in
-    let day_of_year=absolute-date_days_before_year(year) in
-    let date=loop(month=1,rest=day_of_year) while rest>=date_month_days(year,month) next(month+1,rest-date_month_days(year,month)) yield
-      concat(date_pad(year,4),"-",date_pad(month,2),"-",date_pad(rest+1,2)) in
-    let clock=milliseconds-days*86400000 in
-    bytes_ok(concat(date,"T",date_pad(clock/3600000,2),":",date_pad(clock/60000%60,2),":",date_pad(clock/1000%60,2),".",date_pad(clock%1000,3),"Z"))
+    ; From 0000-03-01, 719468 days before 1970: never negative.
+    let whole=milliseconds+62162035200000 in let days=whole/86400000 in let clock=whole-days*86400000 in
+    let date=date_civil(days) in let seconds=clock/1000 in let millis=clock-seconds*1000 in let minutes=seconds/60 in let hour=minutes/60 in
+    let a=bit_or(bit_or(date_digits(date.year/100),shift_left(date_digits(date.year%100),16)),bit_or(shift_left(date_digits(date.month),40),3242591924980285440)) in
+    let b=bit_or(bit_or(date_digits(date.day),shift_left(date_digits(hour),24)),bit_or(shift_left(date_digits(minutes-hour*60),48),63771679916032)) in
+    let c=bit_or(bit_or(58,shift_left(date_digits(seconds-minutes*60),8)),bit_or(bit_or(771751936,shift_left(millis/100+48,32)),bit_or(shift_left(date_digits(millis%100),40),6485183463413514240))) in
+    bytes_ok(byte_write_le(byte_write_le(byte_write_le(arr(i in 0..24) u8(0),0,a,8),8,b,8),16,c,8))

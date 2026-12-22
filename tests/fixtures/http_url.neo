@@ -1,5 +1,10 @@
 import "std:io"
 import "std:http_fetch"
+import "std:http_client"
+import "std:url"
+import "std:dns"
+import "std:numbers"
+import "std:strings"
 
 ; URL parsing, printing and reference resolution.
 
@@ -21,4 +26,15 @@ effect fn main() -> unit
     check resolves("http://a.test/b/c/d?q","","http://a.test/b/c/d?q") && resolves("https://a.test/b","//b.test/z","https://b.test/z") in
     check resolves("http://a.test/b","https://[::1]:9/z#f","https://[::1]:9/z") && resolves("http://a.test/b/c","../../../g","http://a.test/g") in
     check str_equal(http_authority("::1",80),"[::1]:80") && str_equal(http_authority("example.org",8080),"example.org:8080") && str_equal(http_bare_host("[::1]"),"::1") in
+    ; Host carries a port only where it is not the scheme's own.
+    check str_equal(http_host_value("example.org",80,false),"example.org") && str_equal(http_host_value("example.org",443,true),"example.org") in
+    check str_equal(http_host_value("example.org",443,false),"example.org:443") && str_equal(http_host_value("example.org",80,true),"example.org:80") in
+    check str_equal(http_host_value("::1",80,false),"[::1]") && str_equal(http_host_value("::1",8443,true),"[::1]:8443") in
+    check http_host_plain("a.test") && !http_host_plain("") && !http_host_plain("a.test\r\nX: y") && !http_host_plain("a b") && !http_host_plain("a/b") in
+    ; A port is digits: no sign, no space.
+    check !url_parse_http("http://a.test:+80/").ok && !url_parse_http("http://a.test:-1/").ok && !url_parse_http("http://a.test: 80/").ok && url_parse_http("http://a.test:81/").port==81 in
+    ; Name servers of a resolv.conf: at most three, in order.
+    let servers=dns_config_servers("# x\nnameserver 192.0.2.1\nsearch a\nnameserver nonsense\nnameserver 2001:db8::1\n nameserver 192.0.2.3\nnameserver 192.0.2.4\n") in
+    check dns_server_count(servers)==3 && str_equal(dns_server(servers,0),"192.0.2.1") && str_equal(dns_server(servers,1),"2001:db8::1") && str_equal(dns_server(servers,3),"192.0.2.1") in
+    check len(dns_config_servers("search a\n"))==0 && str_equal(float_show(-0.0),"-0") && str_equal(float_show(0.0),"0") in
     let done=print_out("http url OK\n") in noop()

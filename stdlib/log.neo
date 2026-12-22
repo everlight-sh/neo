@@ -25,8 +25,8 @@ type Logger = { level:i64,json:bool,fd:i64 }
 fn log_default() -> Logger = Logger { level=1,json=false,fd=2 }
 fn log_to(fd:i64,level:i64,json:bool) -> Logger = Logger { level=level,json=json,fd=fd }
 
-private fn log_put(move out:Arr u8 n,at:i64,digit:i64) -> Arr u8 _ = if at<0 || at>=n || digit<0 then out else set(out,at,u8(48+digit%10))
-private fn log_put2(move out:Arr u8 n,at:i64,value:i64) -> Arr u8 _ = log_put(log_put(out,at,value/10),at+1,value)
+; Two digits as two bytes of a little-endian word.
+private fn log_two(value:i64) -> i64 = value/10+shift_left(value%10,8)+12336
 ; 2026-12-08T09:30:00.123Z for milliseconds since 1970 (0 and up, to year 9999).
 fn log_time(milliseconds:i64) -> Arr u8 _
   = let ms=if milliseconds<0 then 0 else if milliseconds>253402300799999 then 253402300799999 else milliseconds in
@@ -36,32 +36,58 @@ fn log_time(milliseconds:i64) -> Arr u8 _
     let doy=doe-(365*yoe+yoe/4-yoe/100) in let mp=(5*doy+2)/153 in
     let day=doy-(153*mp+2)/5+1 in let month=if mp<10 then mp+3 else mp-9 in
     let year=yoe+era*400+(if month<=2 then 1 else 0) in
-    let blank=arr(i in 0..24) u8(if i==4 || i==7 then 45 else if i==10 then 84 else if i==13 || i==16 then 58 else if i==19 then 46 else if i==23 then 90 else 48) in
-    let date=log_put2(log_put2(log_put2(log_put2(blank,0,year/100),2,year),5,month),8,day) in
-    let time=log_put2(log_put2(log_put2(date,11,clock/3600000),14,clock/60000%60),17,clock/1000%60) in
-    log_put2(log_put(time,20,clock/100%10),21,clock%100)
+    let date=bit_or(bit_or(log_two(year/100),shift_left(log_two(year%100),16)),bit_or(shift_left(log_two(month),40),3242591924980285440)) in
+    let time=bit_or(bit_or(log_two(day),shift_left(log_two(clock/3600000),24)),bit_or(shift_left(log_two(clock/60000%60),48),63771679916032)) in
+    let rest=bit_or(bit_or(shift_left(log_two(clock/1000%60),8),shift_left(clock/100%10+48,32)),bit_or(shift_left(log_two(clock%100),40),6485183464185266234)) in
+    byte_write_le(byte_write_le(byte_write_le(arr(i in 0..24) u8(0),0,date,8),8,time,8),16,rest,8)
 fn log_level_name(level:i64) -> Arr u8 _ = if level<=0 then "DEBUG" else if level==1 then "INFO" else if level==2 then "WARN" else "ERROR"
 ; A text value stands bare unless it is empty or holds a space, a quote, an
 ; equals sign, a backslash or a control byte.
 private fn log_bare(borrow value:Arr u8 n) -> bool
-  = n>0 && loop(i=0,bare=true) while bare && i<n next(i+1,let c=str_byte(value,i) in c>32 && c!=34 && c!=61 && c!=92 && c!=127) yield bare
+  = n>0 && loop(i=0,bare=true) while bare && i<n next(i+8,let w=log_eight(value,i) in
+      log_none_high(bit_or(bit_or(log_below(w,2387225703656530209),log_equal(w,34)),bit_or(bit_or(log_equal(w,61),log_equal(w,92)),log_equal(w,127))))) yield bare
+; Eight bytes at a time: bit 7 of a byte is set when the byte is below the
+; limit (given eight times) or is the one looked for. The last word of a text
+; starts early enough to be whole; one of a shorter text repeats bytes. Bytes above a set one
+; may be set too, so only "none is set" is told exactly.
+private fn log_eight(borrow text:Arr u8 n,i:i64) -> i64
+  = if i+8<=n then byte_read_le(text,i,8) else if n>=8 then byte_read_le(text,n-8,8) else
+    if n>=4 then bit_or(byte_read_le(text,0,4),shift_left(byte_read_le(text,n-4,4),32)) else
+    bit_or(bit_or(str_byte(text,0),shift_left(str_byte(text,n/2),8)),bit_or(shift_left(str_byte(text,n-1),16),8825501086237327360))
+private fn log_below(word:i64,limit:i64) -> i64 = bit_and(wrapping_sub(word,limit),bit_xor(word,-1))
+private fn log_equal(word:i64,byte:i64) -> i64 = log_below(bit_xor(word,wrapping_mul(byte,72340172838076673)),72340172838076673)
+private fn log_none_high(word:i64) -> bool = bit_and(word,-9187201950435737472)==0
 private fn log_field_text(move out:Arr u8 n,borrow field:LogField) -> Arr u8 _
-  = if field.raw || log_bare(field.value) then concat(out," ",field.key,"=",field.value) else
+  = if !log_bare(field.key) then concat(out," ",json_quote(field.key),"=",if field.raw || log_bare(field.value) then str_slice(field.value,0,len(field.value)) else json_quote(field.value)) else
+    if field.raw || log_bare(field.value) then concat(out," ",field.key,"=",field.value) else
     if log_plain(field.value) then concat(out," ",field.key,"=\"",field.value,"\"") else concat(out," ",field.key,"=",json_quote(field.value))
-; No byte that JSON would escape.
-private fn log_plain(borrow text:Arr u8 n) -> bool = loop(i=0,plain=true) while plain && i<n next(i+1,let c=str_byte(text,i) in c>=32 && c!=34 && c!=92) yield plain
+; ASCII with no byte that JSON would escape.
+private fn log_plain(borrow text:Arr u8 n) -> bool = loop(i=0,plain=true) while plain && i<n next(i+8,let w=log_eight(text,i) in
+      log_none_high(bit_or(bit_or(log_below(w,2314885530818453536),w),bit_or(log_equal(w,34),log_equal(w,92))))) yield plain
+; JSON text must be UTF-8: a byte that is not becomes U+FFFD.
+private fn log_width(borrow text:Arr u8 n,i:i64) -> i64
+  = let c=str_byte(text,i) in let width=if c<128 then 1 else if c<194 then 0 else if c<224 then 2 else if c<240 then 3 else if c<245 then 4 else 0 in
+    if i+width<=n && utf8_valid_range(text,i,i+width) then width else 0
+private fn log_string(borrow text:Arr u8 n) -> Arr u8 _
+  = if utf8_valid(text) then json_quote(text) else
+    json_quote(loop(i=0,out="") while i<n next((let width=log_width(text,i) in if width>0 then i+width else i+1),
+      let width=log_width(text,i) in if width>0 then concat(out,str_slice(text,i,i+width)) else concat(out,"\xef\xbf\xbd")) yield out)
+; A message on a text line: quoted when a control byte in it could start a line
+; of its own or drive a terminal.
+private fn log_message(borrow text:Arr u8 n) -> Arr u8 _
+  = let safe=loop(i=0,safe=true) while safe && i<n next(i+8,let w=log_eight(text,i) in log_none_high(bit_or(log_below(w,2314885530818453536),log_equal(w,127)))) yield safe in if safe then str_slice(text,0,n) else json_quote(text)
 private fn log_field_json(move out:Arr u8 n,borrow field:LogField) -> Arr u8 _
   = if log_plain(field.key) && (field.raw || log_plain(field.value)) then
       (if field.raw then concat(out,",\"",field.key,"\":",field.value) else concat(out,",\"",field.key,"\":\"",field.value,"\""))
-    else if field.raw then concat(out,",",json_quote(field.key),":",field.value) else concat(out,",",json_quote(field.key),":",json_quote(field.value))
+    else if field.raw then concat(out,",",log_string(field.key),":",field.value) else concat(out,",",log_string(field.key),":",log_string(field.value))
 ; The line for one event, with its newline.
 fn log_format(json:bool,milliseconds:i64,level:i64,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> Arr u8 _
   = if json then
       let head=if log_plain(message) then concat("{\"time\":\"",log_time(milliseconds),"\",\"level\":\"",log_level_name(level),"\",\"msg\":\"",message,"\"")
-        else concat("{\"time\":\"",log_time(milliseconds),"\",\"level\":\"",log_level_name(level),"\",\"msg\":",json_quote(message)) in
+        else concat("{\"time\":\"",log_time(milliseconds),"\",\"level\":\"",log_level_name(level),"\",\"msg\":",log_string(message)) in
       concat(loop(i=0,out=head) while i<n next(i+1,check i>=0 in log_field_json(out,fields[i])) yield out,"}\n")
     else
-      let head=concat(log_time(milliseconds)," ",log_level_name(level)," ",message) in
+      let head=concat(log_time(milliseconds)," ",log_level_name(level)," ",log_message(message)) in
       concat(loop(i=0,out=head) while i<n next(i+1,check i>=0 in log_field_text(out,fields[i])) yield out,"\n")
 ; Writes the event unless its level is below the logger's.
 effect(fs,time) fn log_at(borrow logger:Logger,level:i64,borrow message:Arr u8 m,borrow fields:Arr LogField n) -> unit

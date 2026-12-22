@@ -1,0 +1,11 @@
+import "std:aes"
+import "std:base64"
+import "std:deflate"
+import "std:io"
+import "std:sha256"
+import "std:strings"
+; AES-GCM, CRC-32 and the hashes in one program: their kernels share intrinsics,
+; which a module may declare only once.
+effect fn main() -> unit
+  = let sealed_text=aes128_gcm_seal("0123456789abcdef","0123456789ab","","kernels") in
+    let shown=print_out(concat(base64_encode(sha256(sealed_text.value))," ",int_text(crc32(sealed_text.value)),"\n")) in noop()

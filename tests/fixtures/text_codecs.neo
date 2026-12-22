@@ -1,0 +1,42 @@
+import "std:io"
+import "std:strings"
+import "std:datetime"
+import "std:numbers"
+import "std:sha256"
+import "std:url"
+; Dates, URL escapes and shortest decimals against Python: the digests are over
+; the texts tests/fixtures/text_codecs.py makes from the same numbers.
+fn hex(borrow bytes:Arr u8 _) -> Arr u8 _
+  = loop (i=0,out="") while i<len(bytes)
+      next (i+1,let b=str_byte(bytes,i) in concat(out,str_slice("0123456789abcdef",b/16,b/16+1),str_slice("0123456789abcdef",b%16,b%16+1))) yield out
+fn mix(i:i64) -> i64 = let x=wrapping_mul(i+1,-7046029254386353131) in bit_xor(x,shift_right(x,29))
+fn moment(i:i64) -> i64
+  = if i<8000 then (i*456-719162)*86400000+(if i%2==0 then 0 else 86399999) else shift_right(mix(i),1)%315537897600000-62135596800000
+fn letters(i:i64) -> Arr u8 _
+  = let size=i%40 in check size>=0 in arr(k in 0..size) let r=shift_right(mix(i*64+k),40) in u8(if r%3==0 then bit_and(shift_right(r,8),255) else if r%3==1 then 97+shift_right(r,8)%26 else if r%7==0 then 43 else 32)
+fn decimal(i:i64) -> f64 = let m=shift_right(mix(i),11) in let d=i%19 in
+  let limit=loop(k=0,p=10) while k<i/7%15 next(k+1,p*10) yield p in check limit>0 in
+  f64(m%limit)/loop(k=0,p=1.0) while k<d next(k+1,p*10.0) yield p
+effect(fs) fn main() -> unit
+  = let dates=loop(i=0,s=sha256_stream_start(),bad=0) while i<40000
+      next(i+1,sha256_stream_add(s,rfc3339_format(moment(i)).value),bad+(let back=rfc3339_parse(rfc3339_format(moment(i)).value) in if back.ok && back.value==moment(i) then 0 else 1))
+      yield concat(hex(sha256_stream_finish(s))," bad ",int_text(bad)) in
+    let p=print_out(concat("dates ",dates,"\n")) in
+    let urls=loop(i=0,s=sha256_stream_start(),bad=0) while i<20000
+      next(i+1,sha256_stream_add(s,concat(url_encode(letters(i),false),"&",url_encode(letters(i),true),"\n")),
+        bad+(if str_equal(url_decode(url_encode(letters(i),false),false).value,letters(i)) && str_equal(url_decode(url_encode(letters(i),true),true).value,letters(i)) &&
+          !url_decode(concat(url_encode(letters(i),true),"%4"),true).ok && !url_decode(concat("%g0",url_encode(letters(i),true)),true).ok then 0 else 1))
+      yield concat(hex(sha256_stream_finish(s))," bad ",int_text(bad)) in
+    let p=print_out(concat("urls ",urls,"\n")) in
+    let floats=loop(i=0,s=sha256_stream_start(),bad=0) while i<60000
+      next(i+1,sha256_stream_add(s,concat(float_show(decimal(i)),"\n")),bad+(if float_parse(float_show(decimal(i))).value==decimal(i) then 0 else 1))
+      yield concat(hex(sha256_stream_finish(s))," bad ",int_text(bad)) in
+    let p=print_out(concat("floats ",floats,"\n")) in
+    let wrong=loop(i=0,out="") while i<18
+      next(i+1,let text=if i==0 then "2024-02-30T00:00:00Z" else if i==1 then "2023-02-29T00:00:00Z" else if i==2 then "2024-02-29t23:59:59z" else
+        if i==3 then "2024-02-29T23:59:60Z" else if i==4 then "2024-02-29T24:00:00Z" else if i==5 then "2024-02-29T23:59:59.Z" else if i==6 then "2024-02-29T23:59:59.1234Z" else
+        if i==7 then "2024-02-29T23:59:59+05:30" else if i==8 then "2024-02-29T23:59:59.5-23:59" else if i==9 then "2024-02-29T23:59:59+24:00" else if i==10 then "2024-02-29T23:59:59+0530" else
+        if i==11 then "2024-02-29T23:59:59" else if i==12 then "0000-01-01T00:00:00Z" else if i==13 then "2024-13-01T00:00:00Z" else if i==14 then "2024-1a-01T00:00:00Z" else
+        if i==15 then "2024-02-29T23:59:59Zx" else if i==16 then "2024-02-29 23:59:59Z" else "0001-01-01T00:00:00Z" in
+        let r=rfc3339_parse(text) in concat(out,if r.ok then int_text(r.value) else "no"," ")) yield out in
+    let p=print_out(concat("parsed ",wrong,"\n")) in noop()

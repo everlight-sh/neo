@@ -48,7 +48,7 @@ type Http2Slot = { id:i64,queued:bool,sending:bool,window:i64,consumed:i64,recei
 ; the connection.
 type Http2 = { active:bool,started:bool,upcoming:i64,buffer:Arr u8 _,at:i64,table:HpackTable,frame:i64,window:i64,credit:i64,consumed:i64,goaway:i64,reason:i64,
   limit:i64,settled:bool,streams:Arr Http2Slot _,open:i64,waiting:i64,uploading:i64,turn:i64,highest:i64,out:Arr u8 _,
-  block:Arr u8 _,owner:i64,ending:bool,continuing:bool,finishing:i64,sweeping:bool,failure:Error }
+  block:Arr u8 _,owner:i64,ending:bool,continuing:bool,pieces:i64,finishing:i64,sweeping:bool,failure:Error }
 ; A started request: its stream id, or why it could not start. retry: the
 ; connection is going away and the request can be sent on another one.
 type Http2Started = { conn:Http2,ok:bool,stream:i64,error:Error,retry:bool }
@@ -99,7 +99,7 @@ private fn http2_free() -> Http2Slot
 fn http2_connection() -> Http2
   = Http2 { active=false,started=false,upcoming=1,buffer="",at=0,table=hpack_table(4096),frame=16384,window=65535,credit=65535,consumed=0,goaway=-1,reason=0,
       limit=1,settled=false,streams=arr(i in 0..0) http2_free(),open=0,waiting=0,uploading=0,turn=0,highest=0,out="",
-      block="",owner=0,ending=false,continuing=false,finishing=-1,sweeping=false,failure=no_error() }
+      block="",owner=0,ending=false,continuing=false,pieces=0,finishing=-1,sweeping=false,failure=no_error() }
 fn http2_event_idle() -> i64 = 0
 fn http2_event_headers() -> i64 = 1
 fn http2_event_data() -> i64 = 2
@@ -133,14 +133,14 @@ private fn http2_request_block(method:Arr u8 m,path:Arr u8 k,authority:Arr u8 h,
 private fn http2_name_valid(name:Arr u8 n) -> bool
   = n>0 && !str_equal(name,"connection") && !str_equal(name,"keep-alive") && !str_equal(name,"proxy-connection") &&
     !str_equal(name,"transfer-encoding") && !str_equal(name,"upgrade") &&
-    loop(i=0,valid=true) while valid && i<n next(i+1,let c=str_byte(name,i) in !(c>=65 && c<=90) && c>32 && c!=127) yield valid
+    loop(i=0,valid=true) while valid && i<n next(i+1,let c=str_byte(name,i) in !(c>=65 && c<=90) && c>32 && c<127 && c!=58) yield valid
 private fn http2_status(value:Arr u8 n) -> i64
   = if n!=3 then -1 else let parsed=int_parse(value) in if parsed.ok && parsed.value>=100 && parsed.value<=599 && str_byte(value,0)!=43 then parsed.value else -1
 private fn http2_response_fields(headers:Arr HttpHeader n) -> Http2Fields
   = loop(i=0,status=0,regular=false,fields=hpack_no_fields()) while i<n && status>=0
       next(i+1,check i>=0 && i<n in
         if str_starts(headers[i].name,":") then (if regular || status!=0 || !str_equal(headers[i].name,":status") then -1 else http2_status(headers[i].value)) else
-        if http2_name_valid(headers[i].name) then status else -1,
+        if http2_name_valid(headers[i].name) && http_field_value(headers[i].value) then status else -1,
         check i>=0 && i<n in regular || !str_starts(headers[i].name,":"),
         check i>=0 && i<n in if str_starts(headers[i].name,":") then fields else push(fields,headers[i]))
       yield Http2Fields { status=if status==0 then -1 else status,fields=fields }
@@ -267,10 +267,11 @@ private fn http2_headers(move conn:Http2,flags:i64,stream:i64,payload:Arr u8 siz
     let start=(if padded then 1 else 0)+(if bit_and(flags,32)!=0 then 5 else 0) in
     if stream==0 || bit_and(stream,1)==0 || stream>conn.highest || start>size-pad then http2_broken(conn,"invalid HTTP/2 HEADERS frame") else
     let conn=conn with { block=str_slice(payload,start,size-pad),owner=stream,ending=bit_and(flags,1)!=0 } in
-    if bit_and(flags,4)!=0 then http2_block(conn) else http2_none(conn with { continuing=true })
+    if bit_and(flags,4)!=0 then http2_block(conn) else http2_none(conn with { continuing=true,pieces=0 })
 private fn http2_continuation(move conn:Http2,flags:i64,stream:i64,payload:Arr u8 size) -> Http2Event
-  = if stream!=conn.owner || len(conn.block)+size>http2_header_list_limit() then http2_broken(conn,"invalid or oversized HTTP/2 CONTINUATION") else
-    let block=conn.block in let conn=conn with { block=concat(block,payload) } in
+  ; Only a sender that means to exhaust its peer needs more frames than this.
+  = if stream!=conn.owner || conn.pieces>=64 || len(conn.block)+size>http2_header_list_limit() then http2_broken(conn,"invalid or oversized HTTP/2 CONTINUATION") else
+    let block=conn.block in let pieces=conn.pieces+1 in let conn=conn with { block=concat(block,payload),pieces=pieces } in
     if bit_and(flags,4)!=0 then http2_block(conn) else http2_none(conn)
 
 ; DATA: the whole payload counts against flow control, padding included, on the

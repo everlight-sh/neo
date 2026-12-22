@@ -13,10 +13,18 @@ fn journal_valid (bytes: Arr u8 n) -> bool
       next (journal_line_end(bytes, i) + 1, json_parse(str_slice(bytes, i, journal_line_end(bytes, i))).ok) yield valid
 effect(fs) fn journal_fail (fd: i64, error: Error) -> Journal
   = let closed = if fd >= 0 then file_close(fd) else int_ok(0) in Journal { ok = false, fd = -1, bytes = "", error = error }
+; A file's name is an entry of its directory, which needs a sync of its own to
+; outlast a power cut. Done while the journal is still empty; file systems that
+; cannot sync a directory are left alone.
+effect(fs) fn journal_entry_sync (path: Arr u8 n) -> unit
+  = let slash = loop (i = n) while i > 0 && str_byte(path, i - 1) != 47 next (i - 1) yield i in
+    let opened = file_open(if slash == 0 then "." else str_slice(path, 0, slash), 0) in
+    if !opened.ok then noop() else let synced = file_sync(opened.value) in let closed = file_close(opened.value) in noop()
 effect(fs) fn journal_begin (path: Arr u8 n) -> Journal
   = let opened = file_open(path, 3) in if !opened.ok then journal_fail(-1, opened.error) else
     let locked = file_lock(opened.value, true) in if !locked.ok then journal_fail(opened.value, locked.error) else
       let read = file_read(opened.value, 16777216) in if !read.ok then journal_fail(opened.value, read.error) else
+        let named = if len(read.value) == 0 then journal_entry_sync(path) else noop() in
         let end = journal_good_end(read.value) in let complete = str_slice(read.value, 0, end) in
         if !journal_valid(complete) then journal_fail(opened.value, Error { code = 1, message = "corrupt committed journal record", position = 0 }) else
           let repaired = if end == len(read.value) then int_ok(0) else file_truncate(opened.value, end) in

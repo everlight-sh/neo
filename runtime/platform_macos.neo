@@ -55,6 +55,8 @@ effect fn rt_serve_worker (listener : i64, handler : ptr, control : ptr, worker 
   = let fallback = rt_getenv_legacy(data("NEO_HTTP_POLL\0"), data("AXON_HTTP_POLL\0")) in
     if load_i64(control,16)==0 && fallback != null() && load_u8(fallback, 0) == '1' then rt_http_worker(listener, handler, control, worker, workers, parent)
     else rt_http_kqueue_worker(listener, handler, control, worker, workers, parent)
+; Closing a descriptor takes it out of its kqueue.
+effect fn rt_http_unwatch (fd : i64) -> unit = noop()
 effect fn rt_socketpair_raw (p : ptr) -> i64 = rt_result(syscall6(135, 1, 1, 0, ptr_to_i64(p), 0, 0))
 effect fn rt_wait (pid : i64) -> i64
   = let status = stack_alloc(24) in
@@ -183,6 +185,7 @@ effect fn rt_getcwd(out: ptr, n: i64) -> i64
 fn rt_file_remap_each_write() -> bool = true
 
 ; Subprocess primitives. argv/envp are prepared before fork; no child heap work.
+effect fn rt_spawn_clone() -> i64 = fork_syscall()
 effect fn rt_exec(path:ptr,argv:ptr,envp:ptr) -> i64 = rt_result(syscall6(59,ptr_to_i64(path),ptr_to_i64(argv),ptr_to_i64(envp),0,0,0))
 effect fn rt_dup_stdio(source:i64,destination:i64) -> i64 = if source==destination then rt_fcntl(source,2,0) else rt_result(syscall6(90,source,destination,0,0,0,0))
 effect fn rt_chdir(path:ptr) -> i64 = rt_result(syscall6(12,ptr_to_i64(path),0,0,0,0,0))

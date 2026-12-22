@@ -28,8 +28,8 @@ effect(process) fn async_fail(code:i64)->unit
 type AsyncStats={live:i64,waiting:i64,completed:i64,capture_bytes:i64,result_bytes:i64}
 effect(process) fn async_stats()->AsyncStats
   = let slots=load_ptr(runtime_state(),1744) in
-    let waiting=if slots==null() then 0 else loop(i=0,count=0) while i<256 next(i+1,count+(if load_i64(slots,i*384+248)==2 then 1 else 0)) yield count in
-    let complete=if slots==null() then 0 else loop(i=0,count=0) while i<256 next(i+1,count+(if load_i64(slots,i*384+248)==3 then 1 else 0)) yield count in
+    let waiting=if slots==null() then 0 else loop(i=0,count=0) while i<2048 next(i+1,count+(if load_i64(slots,i*384+248)==2 then 1 else 0)) yield count in
+    let complete=if slots==null() then 0 else loop(i=0,count=0) while i<2048 next(i+1,count+(if load_i64(slots,i*384+248)==3 then 1 else 0)) yield count in
     AsyncStats {live=load_i64(runtime_state(),1784),waiting=waiting,completed=complete,capture_bytes=load_i64(runtime_state(),1824),result_bytes=load_i64(runtime_state(),1832)}
 
 effect(process) fn async_yield()->unit = rt_fiber_yield()

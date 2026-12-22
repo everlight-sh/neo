@@ -31,6 +31,22 @@ effect(net,time) fn hl_wire(port:i64, borrow request:Arr u8 _) -> Arr u8 _
     let wire=nw_until_closed(socket,deadline.value) in
     if wire.ok then wire.value else concat("<error: ",wire.error.message,">")
 
+; The same with the request sent 5000 bytes at a time, a moment apart.
+effect(net,time) fn hl_pieces(port:i64, borrow request:Arr u8 _) -> Arr u8 _
+  = let deadline=deadline_after(10000) in
+    using socket=tcp_connect_ipv4("127.0.0.1",port,deadline.value) in
+    let sent=loop (at=0, ok=true) while ok && at<len(request)
+      next (at+5000,let w=socket_write(socket,pt_slice(request,at,if at+5000<len(request) then at+5000 else len(request)),deadline.value) in
+        let paused=sleep_ms(5) in w.ok) yield ok in
+    let wire=nw_until_closed(socket,deadline.value) in
+    if sent && wire.ok then wire.value else concat("<error: ",wire.error.message,">")
+; The same with the sending side closed after the request.
+effect(net,time) fn hl_half(port:i64, borrow request:Arr u8 _) -> Arr u8 _
+  = let deadline=deadline_after(10000) in
+    using socket=tcp_connect_ipv4("127.0.0.1",port,deadline.value) in
+    let sent=socket_write(socket,request,deadline.value) in let ended=socket_close_write(socket) in
+    let wire=nw_until_closed(socket,deadline.value) in
+    if sent.ok && wire.ok then wire.value else concat("<error: ",wire.error.message,">")
 effect fn hl_refusal(port:i64, borrow headers:Arr u8 _, status:i64) -> Arr u8 _
   = let wire=hl_wire(port,concat("POST /echo HTTP/1.1\r\nHost: x\r\n",headers,"\r\n\r\n")) in
     nw_note("",hl_status(wire,status) && nw_contains(wire,"Connection: close\r\n"),
@@ -43,6 +59,19 @@ effect fn hl_refusals(port:i64) -> Arr u8 _
     let d=hl_refusal(port,"Content-Length: 0\r\nTransfer-Encoding: chunked",400) in
     let e=hl_refusal(port,"Content-Length: 16777217",413) in
     let f=hl_refusal(port,"Content-Length: 9999999999999999999999999",413) in
+    ; A name that is not one to every reader: white space before the colon, a
+    ; folded line, a line that ends without a carriage return.
+    let w=concat(hl_refusal(port,"Content-Length : 5",400),hl_refusal(port,"Transfer-Encoding : chunked",400),
+      hl_refusal(port,"X-A: 1\r\n Content-Length: 5",400),hl_refusal(port,"X-A: 1\nContent-Length: 5",400)) in
+    let lf=hl_wire(port,"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n") in
+    ; More chunks than any fixed count, arriving in several pieces.
+    let grains=loop (i=0, out="") while i<9000 next (i+1,concat(out,"1\r\nx\r\n")) yield out in
+    let fine=hl_pieces(port,concat("POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",grains,"0\r\n\r\n")) in
+    ; A client that sends three requests and finishes sending gets three answers.
+    let three=hl_half(port,"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n") in
+    let early=nw_note(nw_note(nw_note(w,hl_status(lf,400),concat("chunk size line without a carriage return: ",hl_show(lf))),
+      hl_status(fine,200) && nw_ends(fine,"\r\n\r\n9000"),concat("9000 one-byte chunks: ",hl_show(fine))),
+      hl_occurrences(three,hl_hello())==3,concat("three requests, then half-closed: ",hl_show(three))) in
     ; Headers over 16 KiB, with and without their end.
     let big=arr(i in 0..17000) u8(97) in
     let g=hl_wire(port,concat("GET / HTTP/1.1\r\nHost: x\r\nX-Big: ",big)) in
@@ -53,7 +82,7 @@ effect fn hl_refusals(port:i64) -> Arr u8 _
     let m=hl_wire(port,"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n") in
     ; Pipelined: the good request is answered, then the bad one is refused.
     let n=hl_wire(port,"GET / HTTP/1.1\r\nHost: x\r\n\r\nPOST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: x\r\n\r\n") in
-    let p=nw_note(nw_note(concat(a,b,c,d,e,f),hl_status(g,431),concat("17000-byte header without its end: ",hl_show(g))),
+    let p=nw_note(nw_note(concat(a,b,c,d,e,f,early),hl_status(g,431),concat("17000-byte header without its end: ",hl_show(g))),
       hl_status(h,431),concat("17000-byte header: ",hl_show(h))) in
     let q=nw_note(nw_note(p,hl_status(k,413),concat("413 mid-upload: ",hl_show(k))),hl_status(m,400),concat("bad chunk size: ",hl_show(m))) in
     nw_note(q,hl_status(n,200) && nw_contains(n,"Hello, World!HTTP/1.1 400 "),concat("pipelined refusal: ",hl_show(n)))

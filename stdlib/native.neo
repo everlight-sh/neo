@@ -1,0 +1,43 @@
+; Work the processor has instructions for: SHA-1 and SHA-256 rounds, carry-less
+; multiplication for CRC-32, 32-byte vectors for base64 and SHA-512, and two
+; carry chains for P-256. MD5 is here for the order of its additions. On x86-64 the
+; compiler gives these functions other bodies (compiler/src/native_kernels.neo);
+; the ones below are what every other target gets. A module calls one only
+; where native_level() has its bit, and has portable code for the rest:
+;   1  native_md5
+;   2  native_sha1 and native_sha256
+;   4  native_crc32
+;   8  native_base64_encode and native_base64_decode
+;  16  native_sha512 and native_p256
+; This is the standard library's own: use std:sha256, std:p256, std:base64 and so on.
+fn native_level() -> i64 = 0
+type NativeState = { a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64 }
+; The state after `blocks` 64-byte blocks of text from byte `at`; words below 2^32.
+cold fn native_sha256(borrow text:Arr u8 _,at:i64,blocks:i64,a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64) -> NativeState
+  = NativeState { a=a,b=b,c=c,d=d,e=e,f=f,g=g,h=h }
+cold fn native_sha1(borrow text:Arr u8 _,at:i64,blocks:i64,a:i64,b:i64,c:i64,d:i64,e:i64) -> NativeState
+  = NativeState { a=a,b=b,c=c,d=d,e=e,f=0,g=0,h=0 }
+; The same for 128-byte blocks and words of 64 bits, and for MD5.
+cold fn native_sha512(borrow text:Arr u8 _,at:i64,blocks:i64,a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64) -> NativeState
+  = NativeState { a=a,b=b,c=c,d=d,e=e,f=f,g=g,h=h }
+cold fn native_md5(borrow text:Arr u8 _,at:i64,blocks:i64,a:i64,b:i64,c:i64,d:i64) -> NativeState
+  = NativeState { a=a,b=b,c=c,d=d,e=0,f=0,g=0,h=0 }
+; P-256: 96 bytes, a point's Jacobian X, Y and Z, or for the inverses one value
+; and zeros. Every number is four little-endian 64-bit words below its modulus;
+; coordinates and what is inverted are in Montgomery form.
+;   0  k*G, 0 < k < 2^255             table: std:p256's base table; input: k
+;   1  u*G + v*Q, for public numbers  table: its odd multiples; input: u, v, Q's x and y
+;   2  k*Q, 0 < k < n                 input: k, Q's x and y
+;   3  a^-1 mod p   4  a^-1 mod n     input: a
+; Another length of table or input gives zeros. Only 1 depends on its input in time.
+cold fn native_p256(kind:i64,borrow table:Arr u8 _,borrow input:Arr u8 _) -> Arr u8 _ = ""
+; The inverted CRC-32 register after `count` bytes from `at`: 64 or more, in sixteens.
+cold fn native_crc32(borrow bytes:Arr u8 _,at:i64,count:i64,crc:i64) -> i64 = crc
+; An array of `length` bytes that starts with the text of the whole 24-byte
+; steps of bytes, a step being taken while 28 bytes can be read. The caller
+; writes the rest, which holds anything until then.
+cold fn native_base64_encode(borrow bytes:Arr u8 _,length:i64,url:i64) -> Arr u8 _ = ""
+; An array of `length` bytes that starts with what the first `count` characters
+; stand for: whole 32-character steps, up to one that is not all valid.
+type NativeBytes = { bytes:Arr u8 _,count:i64 }
+cold fn native_base64_decode(borrow text:Arr u8 _,useful:i64,length:i64,url:i64) -> NativeBytes = NativeBytes { bytes="",count=0 }

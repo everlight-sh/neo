@@ -1,0 +1,90 @@
+import "std:io"
+import "std:strings"
+import "std:time"
+import "std:base64"
+import "std:sha1"
+import "std:sha256"
+import "std:sha512"
+import "std:md5"
+import "std:chacha20"
+import "std:pbkdf2"
+import "std:p256"
+import "std:x25519"
+import "std:url"
+import "std:numbers"
+import "std:csv"
+import "std:datetime"
+import "std:deflate"
+import "std:json"
+import "std:hashmap"
+
+; Everyday library calls, each repeated until it takes some milliseconds; the
+; least of five rounds counts. Prints "name checksum milliseconds"; basics.go
+; is the same program on Go's standard library.
+
+effect fn report(borrow name:Arr u8 n,result:i64,best:i64) -> unit
+  = let shown=print_out(concat(name," ",int_text(result)," ",int_text(best/1000000),".",int_text(best/10000%100/10),int_text(best/10000%10),"\n")) in noop()
+type Best = { i:i64,least:i64,result:i64 }
+effect fn timed(borrow name:Arr u8 k,which:i64,borrow d:Inputs) -> unit
+  = let best=loop(b=Best { i=0,least= -1,result=0 }) while b.i<5 next(
+      let start=monotonic_ns() in let result=work(which,d) in let end=monotonic_ns() in let took=end.value-start.value in
+      Best { i=b.i+1,least=if b.least<0 || took<b.least then took else b.least,result=result }) yield b in
+    report(name,best.result,best.least)
+
+; bytes: 1 MiB of a fixed pseudo-random sequence; the rest is made from it.
+type Inputs = { bytes:Arr u8 _,small:Arr u8 _,base64:Arr u8 _,escaped:Arr u8 _,csv:Arr u8 _,text:Arr u8 _,json:Arr u8 _,key:Arr u8 _,public:Arr u8 _,signature:Arr u8 _,edpublic:Arr u8 _,edsignature:Arr u8 _ }
+fn mixed(n:i64{n>=0}) -> Arr u8 _ = loop(i=0,x=1,out=arr(k in 0..n) u8(0)) while i<n next(i+1,(x*1103515245+12345)%2147483648,check i>=0 && i<len(out) in set(out,i,u8(x/65536%256))) yield out
+fn table(rows:i64) -> Arr u8 _ = loop(i=0,out="") while i<rows next(i+1,concat(out,int_text(i),",name ",int_text(i*7919%1000),",\"a \"\"quoted\"\" field, ",int_text(i),"\",",int_text(i%97),".5\n")) yield out
+fn prose(rows:i64) -> Arr u8 _ = loop(i=0,out="") while i<rows next(i+1,concat(out,"caf\xc3\xa9 number ",int_text(i)," costs 5 \xe2\x82\xac, plain words follow it here; ")) yield out
+fn objects(rows:i64) -> Arr u8 _ = concat(loop(i=0,out="[") while i<rows next(i+1,concat(out,if i>0 then "," else "","{\"id\":",int_text(i),",\"name\":\"user ",int_text(i),"\",\"score\":",int_text(i%100),".25,\"tags\":[\"a\",\"b\"],\"ok\":true}")) yield out,"]")
+fn inputs() -> Inputs
+  = let bytes=mixed(1048576) in let key=str_slice(bytes,100,132) in
+    Inputs { bytes=bytes,small=str_slice(bytes,0,64),base64=base64_encode(bytes),escaped=url_encode(prose(4000),true),csv=table(20000),text=prose(16000),json=objects(10000),
+      key=key,public=p256_public(key).value,signature=ecdsa_p256_sign_sha256(key,"message").value,edpublic=ed25519_public(key).value,edsignature=ed25519_sign(key,"message").value }
+
+fn first(borrow bytes:Arr u8 n) -> i64 = str_byte(bytes,0)+256*str_byte(bytes,n-1)
+fn floats(count:i64,show:bool) -> i64
+  = loop(i=0,total=0) while i<count next(i+1,
+      if show then total+len(float_show(f64(i*7919%1000003)/1000.0)) else let got=float_parse(concat(int_text(i%1000),".",int_text(i*7919%1000003))) in total+i64(got.value)) yield total
+fn json_total(borrow raw:Arr u8 n) -> i64
+  = let doc=json_parse(raw) in check doc.ok in let rows=json_array_values(doc.value) in
+    loop(i=0,total=0) while i<len(rows) next(i+1,check i>=0 && i<len(rows) in let id=json_get(rows[i],"id") in total+json_int(id.value).value) yield total
+fn counted(count:i64) -> i64
+  = let map=loop(i=0,map=hashmap_empty::<i64,i64>(1,2)) while i<count next(i+1,hashmap_put(map,i*7919%1000003,i)) yield map in
+    loop(i=0,total=hashmap_len(map)) while i<count next(i+1,total+(match hashmap_get(map,i*7919%1000003) { None => 0,Some(v) => v%7 })) yield total
+fn work(which:i64,borrow d:Inputs) -> i64
+  = if which==0 then len(base64_encode(d.bytes)) else
+    if which==1 then len(base64_decode(d.base64).value) else
+    if which==2 then first(sha1(d.bytes)) else
+    if which==3 then first(sha256(d.bytes)) else
+    if which==4 then first(sha512(d.bytes)) else
+    if which==5 then first(md5(d.bytes)) else
+    if which==6 then loop(i=0,total=0) while i<20000 next(i+1,total+first(sha256(d.small))) yield total else
+    if which==7 then loop(i=0,total=0) while i<20000 next(i+1,total+first(hmac_sha256(d.key,d.small))) yield total else
+    if which==8 then loop(i=0,total=0) while i<16 next(i+1,total+len(chacha20_poly1305_seal(d.key,str_slice(d.bytes,0,12),"",str_slice(d.bytes,0,65536)))) yield total else
+    if which==9 then first(pbkdf2_sha256("password","salt",10000,32).value) else
+    if which==10 then len(url_encode(d.text,true)) else
+    if which==11 then len(url_decode(d.escaped,true).value) else
+    if which==12 then floats(200000,false) else
+    if which==13 then floats(200000,true) else
+    if which==14 then let t=csv_parse(d.csv) in csv_rows(t)+len(t.cells) else
+    if which==15 then loop(i=0,total=0) while i<20 next(i+1,total+(if utf8_valid(d.text) then 1 else 0)) yield total else
+    if which==16 then loop(i=0,total=0) while i<100000 next(i+1,total+rfc3339_parse(rfc3339_format(1700000000000+i*1234567).value).value%1000) yield total else
+    if which==17 then crc32(d.bytes) else
+    if which==18 then json_total(d.json) else
+    if which==19 then loop(i=0,total=0) while i<100 next(i+1,total+(if ecdsa_p256_verify_sha256(d.public,"message",d.signature) then 1 else 0)) yield total else
+    if which==20 then loop(i=0,total=0) while i<100 next(i+1,total+(if len(ecdsa_p256_sign_sha256(d.key,"message").value)>60 then 1 else 0)) yield total else
+    if which==21 then loop(i=0,total=0) while i<100 next(i+1,total+(if ed25519_verify(d.edpublic,"message",d.edsignature) then 1 else 0)) yield total else
+    ; Like Go's PrivateKey, a signer holds the expanded key.
+    if which==22 then let signer=ed25519_signer(d.key) in loop(i=0,total=0) while i<100 next(i+1,total+first(ed25519_signer_sign(signer,"message").value)) yield total else
+    if which==23 then loop(i=0,total=0) while i<100 next(i+1,total+first(x25519_public(d.key).value)) yield total else
+    if which==24 then counted(200000) else
+    loop(i=0,total=0) while i<500000 next(i+1,total+int_parse(int_text(i*7919)).value%10) yield total
+fn name(which:i64) -> Arr u8 _
+  = let all=arr(i in 0..26) if i==0 then "base64-encode" else if i==1 then "base64-decode" else if i==2 then "sha1" else if i==3 then "sha256" else if i==4 then "sha512" else if i==5 then "md5" else
+      if i==6 then "sha256-64" else if i==7 then "hmac-sha256-64" else if i==8 then "chacha20-poly1305" else if i==9 then "pbkdf2" else if i==10 then "url-encode" else if i==11 then "url-decode" else
+      if i==12 then "float-parse" else if i==13 then "float-text" else if i==14 then "csv-parse" else if i==15 then "utf8-valid" else if i==16 then "rfc3339" else if i==17 then "crc32" else if i==18 then "json-objects" else
+      if i==19 then "p256-verify" else if i==20 then "p256-sign" else if i==21 then "ed25519-verify" else if i==22 then "ed25519-sign" else if i==23 then "x25519" else if i==24 then "hashmap" else "int-text-parse" in
+    check which>=0 && which<26 in all[which]
+effect fn main() -> unit
+  = let d=inputs() in loop(i=0) while i<26 next(let done=timed(name(i),i,d) in i+1) yield (let last=i in noop())

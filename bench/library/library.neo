@@ -36,7 +36,7 @@ fn formatted(count:i64) -> i64
 
 ; Runs /bin/true to its end, count times.
 effect fn once() -> i64
-  = using child=process_start_inherit("/bin/true",arr(k in 0..1) "true",arr(k in 0..0) "") in
+  = using child=process_start_inherit("/bin/true",arr(k in 0..0) "",arr(k in 0..0) "") in
     let status=process_join(child) in if status.ok && !status.running && status.exit_code==0 then 1 else 0
 effect fn spawned(count:i64) -> i64 = loop(i=0,total=0) while i<count next(i+1,total+once()) yield total
 

@@ -505,6 +505,24 @@ func raw(port, which string) {
 		w.send(1, 5, 1, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
 		w.goaway("an undecodable header block", 9)
 		fmt.Println("ok an undecodable header block ends the connection (COMPRESSION_ERROR)")
+	case "names":
+		w := open(port, nil)
+		for i, fields := range [][]byte{block("GET", "/hello", "x: y", "1"), block("GET", "/hello", "x-a", "1\r\nx-b: 2"), block("GET", "/hello HTTP/1.1\r\nx: y")} {
+			w.send(1, 5, uint32(2*i+1), fields)
+			w.reset("a field that would add a line", uint32(2*i+1), 1)
+		}
+		w.send(1, 5, 7, block("GET", "/hello"))
+		w.response("a sound request after them", 7, 0x88)
+		fmt.Println("ok names, values and paths that would add a line end their stream")
+		w.conn.Close()
+	case "flood":
+		w := open(port, nil)
+		w.send(1, 1, 1, block("GET", "/hello"))
+		for i := 0; i < 65; i++ {
+			w.send(9, 0, 1, nil)
+		}
+		w.goaway("65 empty CONTINUATION frames", 11)
+		fmt.Println("ok a header block in endless pieces ends the connection (ENHANCE_YOUR_CALM)")
 	case "many":
 		w := open(port, nil)
 		for i := 0; i < 101; i++ {

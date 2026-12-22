@@ -83,7 +83,9 @@ fn csv_field(borrow value:Arr u8 n, separator:i64) -> Arr u8 _
       next (i+1,if csv_byte(value,i)==34 then i else from,
         if i==n then concat(out,str_slice(value,from,n),"\"") else if csv_byte(value,i)==34 then concat(out,str_slice(value,from,i+1)) else out) yield out
 fn csv_line(borrow fields:Arr Arr u8 _ n, separator:i64) -> Arr u8 _
-  = check separator>=0 && separator<=255 in let mark=arr(i in 0..1) u8(separator) in
+  = check separator>=0 && separator<=255 in
+    ; One empty field alone would be an empty line, which reads back as no row.
+    if n==1 && (check n>0 in len(fields[0])==0) then "\"\"\r\n" else let mark=arr(i in 0..1) u8(separator) in
     loop (i=0, out="") while i<n next (i+1,check i>=0 in concat(out,if i==0 then "" else mark,csv_field(fields[i],separator))) yield concat(out,"\r\n")
 fn csv_text(borrow table:CsvTable, separator:i64) -> Arr u8 _
   = loop (row=0, out="") while row<csv_rows(table) next (row+1,concat(out,csv_line(csv_row(table,row),separator))) yield out

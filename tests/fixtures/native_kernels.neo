@@ -1,0 +1,59 @@
+; The hashes, CRC-32 and base64 at every short length and at lengths around
+; the kernels' steps, each checked against a plain version written here.
+import "std:sha256"
+import "std:sha1"
+import "std:sha512"
+import "std:md5"
+import "std:base64"
+import "std:deflate"
+import "std:strings"
+import "std:io"
+import "std:numbers"
+fn noise(n:i64, seed:i64) -> Arr u8 _
+  = check n>=0 in arr(i in 0..n) u8(shift_right(wrapping_mul(i+seed,-7046029254386353131),56))
+fn hex(bytes:Arr u8 n) -> Arr u8 _
+  = check n<=1000 in arr(i in 0..n*2) check i/2<n in let v=i64(bytes[i/2]) in let d=if i%2==0 then v/16 else v%16 in u8(if d<10 then 48+d else 87+d)
+fn crc_plain(bytes:Arr u8 n) -> i64
+  = bit_xor(loop(i=0,c=4294967295) while i<n
+      next(i+1,loop(k=0,c=bit_xor(c,byte_read_le(bytes,i,1))) while k<8 next(k+1,if c%2==1 then bit_xor(c/2,3988292384) else c/2) yield c) yield c,4294967295)
+fn letter(v:i64,url:bool) -> i64
+  = if v<26 then v+65 else if v<52 then v+71 else if v<62 then v-4 else if v==62 then (if url then 45 else 43) else if url then 95 else 47
+fn byte_at(bytes:Arr u8 n,i:i64) -> i64 = if i>=0 && i<n then byte_read_le(bytes,i,1) else 0
+fn encode_plain(bytes:Arr u8 n,url:bool) -> Arr u8 _
+  = check n<=1000000 in let size=if url then (n*4+2)/3 else (n+2)/3*4 in check size>=0 in
+    arr(i in 0..size) if i>=(n*4+2)/3 then '=' else
+      let g=i/4*3 in let word=byte_at(bytes,g)*65536+byte_at(bytes,g+1)*256+byte_at(bytes,g+2) in u8(letter(bit_and(shift_right(word,18-i%4*6),63),url))
+fn round_trip(n:i64,url:bool) -> bool
+  = let bytes=noise(n,n*7) in let text=if url then base64url_encode(bytes) else base64_encode(bytes) in
+    let back=if url then base64url_decode(text) else base64_decode(text) in
+    str_equal(text,encode_plain(bytes,url)) && back.ok && str_equal(back.value,bytes)
+fn lengths(k:i64) -> i64 = if k<300 then k else (k-300)*977+300
+; Every byte at every place of a text of 96 characters: valid exactly for the alphabet.
+fn placed(at:i64,url:bool) -> bool
+  = loop(b=0,ok=true) while ok && b<256
+      next(b+1,let text=arr(i in 0..96) if i==at then u8(b) else 'A' in
+        let good=(b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==(if url then 45 else 43) || b==(if url then 95 else 47) in
+        let read=if url then base64url_decode(text) else base64_decode(text) in
+        read.ok==(good || (!url && at==95 && b==61))) yield ok
+effect fn main() -> unit
+  = let trips=loop(k=0,ok=true) while ok && k<330 next(k+1,round_trip(lengths(k),false) && round_trip(lengths(k),true)) yield ok in
+    let a=print_out(concat("base64 ",if trips then "ok" else "WRONG","\n")) in
+    let places=loop(at=0,ok=true) while ok && at<96 next(at+1,placed(at,false) && placed(at,true)) yield ok in
+    let a=print_out(concat("base64 bytes ",if places then "ok" else "WRONG","\n")) in
+    let crcs=loop(k=0,ok=true) while ok && k<330 next(k+1,let bytes=noise(lengths(k),k) in crc32(bytes)==crc_plain(bytes)) yield ok in
+    let a=print_out(concat("crc32 ",if crcs then "ok" else "WRONG","\n")) in
+    ; One digest over the digests of every length; the expected ones are from Python's hashlib.
+    let all=loop(k=0,out=arr(i in 0..0) u8(0)) while k<330 next(k+1,concat(out,sha256(noise(lengths(k),k)))) yield out in
+    let a=print_out(concat("sha256 ",hex(sha256(all)),"\n")) in
+    let all=loop(k=0,out=arr(i in 0..0) u8(0)) while k<330 next(k+1,concat(out,sha1(noise(lengths(k),k)))) yield out in
+    let a=print_out(concat("sha1 ",hex(sha1(all)),"\n")) in
+    let all=loop(k=0,out=arr(i in 0..0) u8(0)) while k<330 next(k+1,concat(out,sha512(noise(lengths(k),k)),sha384(noise(lengths(k),k)))) yield out in
+    let a=print_out(concat("sha512 ",hex(sha512(all)),"\n")) in
+    let all=loop(k=0,out=arr(i in 0..0) u8(0)) while k<330 next(k+1,concat(out,md5(noise(lengths(k),k)))) yield out in
+    let a=print_out(concat("md5 ",hex(md5(all)),"\n")) in
+    let all=loop(k=0,out=arr(i in 0..0) u8(0)) while k<200 next(k+1,concat(out,hmac_sha512(noise(k,1),noise(k*3,2)),hmac_sha384(noise(k,1),noise(k*3,2)),hmac_md5(noise(k,1),noise(k*3,2)))) yield out in
+    let a=print_out(concat("hmac ",hex(sha512(all)),"\n")) in
+    let all=loop(k=0,out=arr(i in 0..0) u8(0)) while k<200 next(k+1,concat(out,hmac_sha256(noise(k,1),noise(k*3,2)),hmac_sha1(noise(k,1),noise(k*3,2)))) yield out in
+    let a=print_out(concat("hmac ",hex(sha256(all)),"\n")) in
+    let pieces=loop(k=0,s=sha256_stream_start(),whole=arr(i in 0..0) u8(0)) while k<200 next(k+1,sha256_stream_add(s,noise(k,k)),concat(whole,noise(k,k))) yield str_equal(sha256_stream_finish(s),sha256(whole)) in
+    let a=print_out(concat("stream ",if pieces then "ok" else "WRONG","\n")) in noop()

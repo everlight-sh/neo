@@ -38,5 +38,11 @@ fn hash_bytes_range(text:Arr u8 n,start:i64,finish:i64,seed0:i64,seed1:i64) -> i
     sip_finish(state,bit_or(shift_left(bit_and(length,255),56),bit_or(first,bit_or(middle,final))))
 fn hash_bytes(text:Arr u8 n,seed0:i64,seed1:i64) -> i64 = hash_bytes_range(text,0,n,seed0,seed1)
 
+; Integers take two folded multiplications by the seed words instead of eight
+; SipHash rounds: a product's high and low halves xored, as wyhash does and as
+; Go hashes map keys where it has no AES. Which keys collide depends on both
+; seeds, so random seeds protect a map from chosen keys here too.
+private inline fn hash_fold(a: i64, b: i64) -> i64 = bit_xor(wrapping_mul(a,b),mul_high(a,b))
 fn hash_integer(value: i64, seed0: i64, seed1: i64) -> i64
-  = sip_finish(sip_block(sip_initial(seed0,seed1),value),shift_left(8,56))
+  = let mixed = hash_fold(bit_xor(value,bit_xor(seed0,-6884282663029611473)),bit_xor(seed1,-1800455987208640293)) in
+    hash_fold(bit_xor(mixed,seed1),bit_xor(seed0,-8161530843051276573))

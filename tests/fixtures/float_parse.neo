@@ -1,0 +1,20 @@
+; float_parse against Python's float(): lines "TEXT BITS" on standard input.
+; Then the errors, and that parsing is not done by big integers for ordinary
+; numbers: 200,000 of them take a moment.
+import "std:numbers"
+import "std:strings"
+import "std:io"
+fn refuses(borrow text:Arr u8 n) -> bool = !float_parse(text).ok
+effect(fs) fn main() -> unit
+  = let input=file_read(0,1048576) in check input.ok in let text=input.value in
+    let lines=loop(at=0,count=0) while at<len(text) next(
+      (let end=loop(i=at) while i<len(text) && str_byte(text,i)!=10 next(i+1) yield i in end+1),
+      let end=loop(i=at) while i<len(text) && str_byte(text,i)!=10 next(i+1) yield i in
+      let gap=loop(i=at) while str_byte(text,i)!=32 next(i+1) yield i in
+      let got=float_parse(str_slice(text,at,gap)) in let want=int_parse(str_slice(text,gap+1,end)) in
+      let fine=got.ok && want.ok && float_bits(got.value)==want.value in
+      let told=if fine then noop() else (let shown=file_write(2,concat(str_slice(text,at,end),"\n")) in noop()) in check fine in count+1) yield count in
+    check refuses("") && refuses("-") && refuses(".") && refuses("1e") && refuses("1e+") && refuses("1x") && refuses("1e5x") && refuses("1.2.3") && refuses("1e999") && refuses("-1e310") && refuses(" 1") && refuses("+-1") && refuses("e5") in
+    let many=loop(i=0,total=0.0) while i<200000 next(i+1,total+float_parse(concat("0.",int_text(100000+i%900000))).value) yield total in
+    check many>30000.0 && many<60000.0 in
+    let done=print_out(concat("float parse OK ",int_text(lines),"\n")) in noop()

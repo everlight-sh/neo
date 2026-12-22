@@ -131,7 +131,7 @@ effect(process) fn event_queue_open()->IntResult
       if atomic_compare_exchange_i64(p,8,0,1)!=0 then int_error(11,"Queue busy",0) else
       let id=generation*64+slot in let next_id=store_i64(root,56,generation) in
       let reserved=atomic_store_i64(p,0,-1) in let head=store_i64(p,24,0) in let tail=store_i64(p,40,0) in
-      let flags=store_i64(p,48,0) in let owner=atomic_store_i64(p,64,id) in let lease=atomic_store_i64(p,56,id) in
+      let flags=store_i64(p,48,0) in let owner=atomic_store_i64(p,64,id) in let holder=store_i64(p,72,rt_getpid()) in let lease=atomic_store_i64(p,56,id) in
       let released=event_unlock(p,false) in int_ok(id) in
     let unlocked=atomic_store_i64(root,40,0) in result
 ; Explicit release for unbound queues. A bound response retires its own
@@ -142,7 +142,7 @@ effect(process) fn event_queue_bind(q:EventQueue)->bool
   = let p=event_queue_address(q) in let job=rt_async_current_job() in
     if p==null() || job==null() || load_ptr(job,160)!=null() then false else
     if atomic_compare_exchange_i64(p,64,q.id,0)!=q.id then false else
-    let address=store_ptr(job,160,ptr_add(p,56)) in let id=store_i64(job,168,q.id) in
+    let holder=store_i64(p,72,rt_getpid()) in let address=store_ptr(job,160,ptr_add(p,56)) in let id=store_i64(job,168,q.id) in
     ; Check for a message that arrived before admission on the first tick.
     rt_async_watch(ptr_add(p,16),-1,true)
 

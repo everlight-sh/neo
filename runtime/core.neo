@@ -386,6 +386,8 @@ export effect fn calloc (n : i64, size : i64) -> ptr
 ; A forked child must not reuse a parent's shared allocator slab or free lists.
 effect fn rt_fork () -> i64
   = let pid = fork_syscall() in
+    ; Word 1816: this process has had a child, which may hold its sockets.
+    let parent = if pid > 0 then store_i64(runtime_state(), 1816, 1) else noop() in
     if pid != 0 then pid else
       let signal_mask=if load_i64(runtime_state(),1728)==0 then 0 else rt_signal_mask(rt_signal_restore_mode(),ptr_add(runtime_state(),1736),null()) in
       let slab = memset(ptr_add(runtime_state(), 24), i32(0), 16) in
@@ -601,7 +603,7 @@ effect fn rt_spawn_exec(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64) -> i64
 ; directory before exec; group!=0 makes the child the leader of a new process
 ; group. Either failing ends the child with exit 127, as a failed exec does.
 effect fn rt_spawn_exec_in(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64,directory:ptr,group:i64) -> i64
-  = let pid=rt_result(fork_syscall()) in if pid!=0 then pid else
+  = let pid=rt_result(rt_spawn_clone()) in if pid!=0 then pid else
     let unblocked=if load_i64(runtime_state(),1728)==0 then 0 else
       let mask=stack_alloc(8) in let set=store_i64(mask,0,16386) in rt_signal_mask(rt_signal_unblock_mode(),mask,null()) in
     let grouped=if group==0 then 0 else rt_setpgid(0,0) in

@@ -2,6 +2,7 @@
 ; were written by tests/generate_crypto_fields.py, which was removed with the
 ; Python tests; it is in the v0.2.3 tag. Edit those regions by hand now.
 import "std:strings"
+import "std:native"
 
 type Sha256State = { a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64 }
 ; Sixteen message-schedule words of one block, oldest first.
@@ -15,8 +16,6 @@ private fn sha_u32(value:i64) -> i64 = bit_and(value,4294967295)
 private fn sha_rotr(value:i64,bits:i64) -> i64 = let low=sha_u32(value) in sha_u32(bit_or(shift_right(low,bits),shift_left(low,32-bits)))
 private fn sha_small0(value:i64) -> i64 = let low=sha_u32(value) in bit_xor(bit_xor(sha_rotr(low,7),sha_rotr(low,18)),shift_right(low,3))
 private fn sha_small1(value:i64) -> i64 = let low=sha_u32(value) in bit_xor(bit_xor(sha_rotr(low,17),sha_rotr(low,19)),shift_right(low,10))
-private fn sha_word(s:Sha256State,index:i64) -> i64
-  = if index==0 then s.a else if index==1 then s.b else if index==2 then s.c else if index==3 then s.d else if index==4 then s.e else if index==5 then s.f else if index==6 then s.g else s.h
 ; generated: begin sha_compress
 private inline fn sha_schedule(w:ShaWords) -> ShaWords
   = let n0=wrapping_add(wrapping_add(wrapping_add(sha_small1(w.w14),w.w9),sha_small0(w.w1)),w.w0) in
@@ -140,39 +139,44 @@ private fn sha_compress(s:Sha256State,w:ShaWords) -> Sha256State
     Sha256State { a=sha_u32(wrapping_add(s.a,r.a)),b=sha_u32(wrapping_add(s.b,r.b)),c=sha_u32(wrapping_add(s.c,r.c)),d=sha_u32(wrapping_add(s.d,r.d)),e=sha_u32(wrapping_add(s.e,r.e)),f=sha_u32(wrapping_add(s.f,r.f)),g=sha_u32(wrapping_add(s.g,r.g)),h=sha_u32(wrapping_add(s.h,r.h)) }
 ; generated: end sha_compress
 private fn sha_high(value:i64) -> i64 = shift_right(value,32)
-; A big-endian word of the padded message: text, the 0x80 marker, zeros, and
-; the bit length in the last 8 bytes. padded leaves at least nine bytes after
-; the text, so the length words never share a word with text or the marker.
-; Only the word that holds the end of the text is assembled byte by byte.
-private fn sha_pad_word(borrow text:Arr u8 n,at:i64,padded:i64) -> i64
-  = check n<=1152921504606846975 in
-    if at>=0 && at<=n-4 then sha_high(byte_swap64(byte_read_le(text,at,4)))
-    else if at==padded-8 then shift_right(n*8,32)
-    else if at==padded-4 then sha_u32(n*8)
-    else if at>n then 0
-    else loop(k=0,value=0) while k<4
-      next(k+1,let p=at+k in
-        let byte=if p>=0 && p<n then i64(text[p]) else if p==n then 128 else 0 in
-        bit_or(shift_left(value,8),byte)) yield value
-private fn sha_block(state:Sha256State,borrow text:Arr u8 n,block:i64,padded:i64) -> Sha256State
-  = let at=block*64 in
-    let w=if at>=0 && at+64<=n then
-      let v0=byte_swap64(byte_read_le(text,at,8)) in let v1=byte_swap64(byte_read_le(text,at+8,8)) in
-      let v2=byte_swap64(byte_read_le(text,at+16,8)) in let v3=byte_swap64(byte_read_le(text,at+24,8)) in
-      let v4=byte_swap64(byte_read_le(text,at+32,8)) in let v5=byte_swap64(byte_read_le(text,at+40,8)) in
-      let v6=byte_swap64(byte_read_le(text,at+48,8)) in let v7=byte_swap64(byte_read_le(text,at+56,8)) in
-      ShaWords { w0=sha_high(v0),w1=sha_u32(v0),w2=sha_high(v1),w3=sha_u32(v1),w4=sha_high(v2),w5=sha_u32(v2),w6=sha_high(v3),w7=sha_u32(v3),
-        w8=sha_high(v4),w9=sha_u32(v4),w10=sha_high(v5),w11=sha_u32(v5),w12=sha_high(v6),w13=sha_u32(v6),w14=sha_high(v7),w15=sha_u32(v7) }
-    else ShaWords { w0=sha_pad_word(text,at,padded),w1=sha_pad_word(text,at+4,padded),w2=sha_pad_word(text,at+8,padded),w3=sha_pad_word(text,at+12,padded),
-      w4=sha_pad_word(text,at+16,padded),w5=sha_pad_word(text,at+20,padded),w6=sha_pad_word(text,at+24,padded),w7=sha_pad_word(text,at+28,padded),
-      w8=sha_pad_word(text,at+32,padded),w9=sha_pad_word(text,at+36,padded),w10=sha_pad_word(text,at+40,padded),w11=sha_pad_word(text,at+44,padded),
-      w12=sha_pad_word(text,at+48,padded),w13=sha_pad_word(text,at+52,padded),w14=sha_pad_word(text,at+56,padded),w15=sha_pad_word(text,at+60,padded) } in
-    sha_compress(state,w)
-fn sha256(text:Arr u8 n) -> Arr u8 _
-  = check n<=1152921504606846975 in let padded=(n+72)/64*64 in
-    let initial=Sha256State { a=1779033703,b=3144134277,c=1013904242,d=2773480762,e=1359893119,f=2600822924,g=528734635,h=1541459225 } in
-    let result=loop(i=0,state=initial) while i<padded/64 next(i+1,sha_block(state,text,i,padded)) yield state in
-    arr(i in 0..32) u8(shift_right(sha_word(result,i/4),(3-i%4)*8))
+private fn sha_block(state:Sha256State,borrow text:Arr u8 n,at:i64) -> Sha256State
+  = check at>=0 && at+64<=n in
+    let v0=byte_swap64(byte_read_le(text,at,8)) in let v1=byte_swap64(byte_read_le(text,at+8,8)) in
+    let v2=byte_swap64(byte_read_le(text,at+16,8)) in let v3=byte_swap64(byte_read_le(text,at+24,8)) in
+    let v4=byte_swap64(byte_read_le(text,at+32,8)) in let v5=byte_swap64(byte_read_le(text,at+40,8)) in
+    let v6=byte_swap64(byte_read_le(text,at+48,8)) in let v7=byte_swap64(byte_read_le(text,at+56,8)) in
+    sha_compress(state,ShaWords { w0=sha_high(v0),w1=sha_u32(v0),w2=sha_high(v1),w3=sha_u32(v1),w4=sha_high(v2),w5=sha_u32(v2),w6=sha_high(v3),w7=sha_u32(v3),
+      w8=sha_high(v4),w9=sha_u32(v4),w10=sha_high(v5),w11=sha_u32(v5),w12=sha_high(v6),w13=sha_u32(v6),w14=sha_high(v7),w15=sha_u32(v7) })
+; Whole blocks [from, to) of text, by the processor's SHA instructions where it has them.
+private fn sha_run(state:Sha256State,borrow text:Arr u8 n,from:i64,to:i64) -> Sha256State
+  = if from<0 || to<=from || to>n/64 then state else
+    if bit_and(native_level(),2)!=0 then
+      let s=native_sha256(text,from*64,to-from,state.a,state.b,state.c,state.d,state.e,state.f,state.g,state.h) in
+      Sha256State { a=s.a,b=s.b,c=s.c,d=s.d,e=s.e,f=s.f,g=s.g,h=s.h }
+    else loop(i=from,state=state) while i<to next(i+1,sha_block(state,text,i*64)) yield state
+; The digest of a message that ends with text: state holds the `before` bytes
+; ahead of text, whole blocks, and text's first `from` blocks.
+private fn sha_close(state:Sha256State,borrow text:Arr u8 n,from:i64,before:i64) -> Arr u8 _
+  = check n<=576460752303423487 && before>=0 && before<=576460752303423487 && from>=0 && from<=n/64 in
+    let state=sha_run(state,text,from,n/64) in let last=sha_tail(text,n/64*64,wrapping_mul(before+n,8)) in
+    sha_bytes(sha_run(state,last,0,len(last)/64))
+; A digest's state words in message order, eight bytes at a time.
+private fn sha_pair(high:i64,low:i64) -> i64 = byte_swap64(bit_or(shift_left(high,32),sha_u32(low)))
+private fn sha_put(move out:Arr u8 _,state:Sha256State) -> Arr u8 _
+  = byte_write_le(byte_write_le(byte_write_le(byte_write_le(out,0,sha_pair(state.a,state.b),8),8,sha_pair(state.c,state.d),8),
+      16,sha_pair(state.e,state.f),8),24,sha_pair(state.g,state.h),8)
+private fn sha_bytes(state:Sha256State) -> Arr u8 _ = sha_put(arr(i in 0..32) u8(0),state)
+; What follows a message's whole blocks: its last bytes, from `start`, the 0x80
+; marker, zeros and the length in bits.
+private fn sha_tail(borrow text:Arr u8 n,start:i64,bits:i64) -> Arr u8 _
+  = check start>=0 && start<=n && n-start<64 in let left=n-start in let size=if left<56 then 64 else 128 in
+    let out=arr(i in 0..size) u8(0) in
+    let out=loop(i=0,out=out) while i+8<=left next(i+8,byte_write_le(out,i,byte_read_le(text,start+i,8),8)) yield out in
+    let from=left/8*8 in
+    let word=loop(i=from,word=shift_left(128,(left-from)*8)) while i<left
+      next(i+1,bit_or(word,shift_left(byte_read_le(text,start+i,1),(i-from)*8))) yield word in
+    byte_write_le(byte_write_le(out,from,word,8),size-8,byte_swap64(bits),8)
+fn sha256(text:Arr u8 n) -> Arr u8 _ = sha_close(sha256_start().state,text,0,0)
 ; SHA-256 of a message that grows by appending, such as a TLS transcript: the state
 ; after the message's first `blocks` 64-byte blocks. sha256_absorb compresses the
 ; whole blocks text adds; sha256_finish pads and digests text from there, so digests
@@ -182,15 +186,11 @@ type Sha256Running = { state:Sha256State,blocks:i64 }
 fn sha256_start() -> Sha256Running
   = Sha256Running { state=Sha256State { a=1779033703,b=3144134277,c=1013904242,d=2773480762,e=1359893119,f=2600822924,g=528734635,h=1541459225 },blocks=0 }
 fn sha256_absorb(running:Sha256Running,text:Arr u8 n) -> Sha256Running
-  = check n<=1152921504606846975 in let padded=(n+72)/64*64 in
+  = check n<=1152921504606846975 in
     let from=if running.blocks<0 || running.blocks>n/64 then sha256_start() else running in
-    let state=loop(i=from.blocks,state=from.state) while i<n/64 next(i+1,sha_block(state,text,i,padded)) yield state in
-    Sha256Running { state=state,blocks=n/64 }
+    Sha256Running { state=sha_run(from.state,text,from.blocks,n/64),blocks=n/64 }
 fn sha256_finish(running:Sha256Running,text:Arr u8 n) -> Arr u8 _
-  = check n<=1152921504606846975 in let padded=(n+72)/64*64 in
-    if running.blocks<0 || running.blocks>n/64 then sha256(text) else
-    let result=loop(i=running.blocks,state=running.state) while i<padded/64 next(i+1,sha_block(state,text,i,padded)) yield state in
-    arr(i in 0..32) u8(shift_right(sha_word(result,i/4),(3-i%4)*8))
+  = if running.blocks<0 || running.blocks>n/64 then sha256(text) else sha_close(running.state,text,running.blocks,0)
 ; Incremental hashing of disjoint chunks. Only the last partial block
 ; stays buffered between calls.
 type Sha256Stream = { state:Sha256State, tail:Arr u8 _, size:i64 }
@@ -201,18 +201,15 @@ fn sha256_stream_add(borrow stream:Sha256Stream, borrow bytes:Arr u8 n) -> Sha25
     let step=sha256_absorb(Sha256Running { state=stream.state, blocks=0 },text) in
     Sha256Stream { state=step.state, tail=str_slice(text,step.blocks*64,len(text)), size=wrapping_add(stream.size,n) }
 fn sha256_stream_finish(borrow stream:Sha256Stream) -> Arr u8 _
-  = let size=if len(stream.tail)<56 then 64 else 128 in
-    let padding=arr(i in 0..size) if i<len(stream.tail) then u8(str_byte(stream.tail,i))
-      else if i==len(stream.tail) then u8(128) else if i<size-8 then u8(0)
-      else u8(shift_right(wrapping_mul(stream.size,8),(size-1-i)*8)) in
-    let block=sha_block(stream.state,padding,0,size) in
-    let final=if size==64 then block else sha_block(block,padding,1,size) in
-    arr(i in 0..32) u8(shift_right(sha_word(final,i/4),(3-i%4)*8))
-fn hmac_sha256(key:Arr u8 n,message:Arr u8 m) -> Arr u8 _
-  = let bounded=if n>64 then sha256(key) else key in
-    let inner=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,54)) in
-    let outer=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,92)) in
-    sha256(concat(outer,sha256(concat(inner,message))))
+  = let last=sha_tail(stream.tail,0,wrapping_mul(stream.size,8)) in sha_bytes(sha_run(stream.state,last,0,len(last)/64))
+; The state after a key's block xored with `pad` in every byte, the start of
+; both hashes of an HMAC.
+private fn sha_pad_state(borrow key:Arr u8 n,pad:i64) -> Sha256State
+  = check n<=64 in
+    let block=arr(i in 0..64) u8(pad) in
+    let block=loop(i=0,block=block) while i<n && i<len(block) next(i+1,byte_write_le(block,i,bit_xor(byte_read_le(key,i,1),pad),1)) yield block in
+    sha_run(sha256_start().state,block,0,1)
+fn hmac_sha256(key:Arr u8 n,message:Arr u8 m) -> Arr u8 _ = hmac_sha256_prepared(hmac_sha256_prepare(key),message)
 type HkdfState = { previous:Arr u8 _,out:Arr u8 _,index:i64 }
 private fn hkdf_step(move state:HkdfState,key:Arr u8 n,info:Arr u8 m) -> HkdfState
   = let block=hmac_sha256(key,concat(state.previous,info,arr(i in 0..1) u8(state.index))) in
@@ -226,16 +223,14 @@ fn hkdf_label(key:Arr u8 n,label:Arr u8 m,context:Arr u8 k,count:i64{count>=0 &&
     hkdf_expand(key,concat(header,"tls13 ",label,arr(i in 0..1) u8(k),context),count)
 
 
-; Reusable HMAC key schedule for KDFs and protocols with repeated MACs.
-; Prehash the ipad/opad blocks once; every message keeps its own hash state.
-sealed type HMACSHA256 = { inner:Sha256Running,outer:Sha256Running,ipad:Arr u8 _,opad:Arr u8 _ }
+; Reusable HMAC key schedule for KDFs and protocols with repeated MACs: the
+; states after the ipad and opad blocks. Every message starts from them.
+sealed type HMACSHA256 = { inner:Sha256State,outer:Sha256State }
 fn hmac_sha256_prepare(key:Arr u8 n) -> HMACSHA256
-  = let bounded=if n>64 then sha256(key) else key in
-    let ipad=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,54)) in
-    let opad=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,92)) in
-    HMACSHA256 {inner=sha256_absorb(sha256_start(),ipad),outer=sha256_absorb(sha256_start(),opad),ipad=ipad,opad=opad}
+  = let bounded=if n>64 then sha256(key) else key in check len(bounded)<=64 in
+    HMACSHA256 { inner=sha_pad_state(bounded,54),outer=sha_pad_state(bounded,92) }
 fn hmac_sha256_prepared(key:HMACSHA256,message:Arr u8 n) -> Arr u8 _
-  = sha256_finish(key.outer,concat(key.opad,sha256_finish(key.inner,concat(key.ipad,message))))
+  = sha_close(key.outer,sha_close(key.inner,message,0,64),0,64)
 
 ; Chained MACs for key derivation. Each round MACs the previous 32-byte digest,
 ; so digests stay as state words and both compressions hash one fixed layout:
@@ -254,14 +249,24 @@ private fn sha_digest_block(state:Sha256State,m:Sha256State) -> Sha256State
 private fn sha_state_xor(x:Sha256State,y:Sha256State) -> Sha256State
   = Sha256State { a=bit_xor(x.a,y.a),b=bit_xor(x.b,y.b),c=bit_xor(x.c,y.c),d=bit_xor(x.d,y.d),
       e=bit_xor(x.e,y.e),f=bit_xor(x.f,y.f),g=bit_xor(x.g,y.g),h=bit_xor(x.h,y.h) }
+; The rounds below with the block kept as bytes, for native_sha256.
+private type ShaChain = { mac:Sha256State,total:Sha256State,block:Arr u8 _ }
+private fn sha_chain_step(move chain:ShaChain,inner:Sha256State,outer:Sha256State) -> ShaChain
+  = let previous=chain.mac in let earlier=chain.total in let block=sha_put(chain.block,previous) in
+    let half=sha_run(inner,block,0,1) in let block=sha_put(block,half) in let mac=sha_run(outer,block,0,1) in
+    ShaChain { mac=mac,total=sha_state_xor(earlier,mac),block=block }
+private fn sha_chain_native(inner:Sha256State,outer:Sha256State,first:Sha256State,rounds:i64) -> Arr u8 _
+  = let block=byte_write_le(byte_write_le(arr(i in 0..64) u8(0),32,128,8),56,byte_swap64(768),8) in
+    loop(round=1,chain=ShaChain { mac=first,total=first,block=block }) while round<rounds
+      next(round+1,sha_chain_step(chain,inner,outer)) yield sha_bytes(chain.total)
 ; XOR of the chained MACs U1..U(rounds), where U1=first and each later MAC keys
 ; the digest before it: PBKDF2's block function after its first MAC. first must
 ; be a 32-byte digest; fewer than two rounds return it unchanged.
 fn hmac_sha256_xor_chain(key:HMACSHA256,first:Arr u8 n,rounds:i64) -> Arr u8 _
-  = check n==32 && key.inner.blocks==1 && key.outer.blocks==1 in
-    let inner=key.inner.state in let outer=key.outer.state in let start=sha_digest_state(first) in
+  = check n==32 in
+    let inner=key.inner in let outer=key.outer in let start=sha_digest_state(first) in
     let none=Sha256State { a=0,b=0,c=0,d=0,e=0,f=0,g=0,h=0 } in
+    if bit_and(native_level(),2)!=0 then sha_chain_native(inner,outer,start,rounds) else
     let total=loop(round=1,previous=start,earlier=none) while round<rounds
       next(round+1,sha_digest_block(outer,sha_digest_block(inner,previous)),sha_state_xor(earlier,previous))
-      yield sha_state_xor(earlier,previous) in
-    arr(i in 0..32) u8(shift_right(sha_word(total,i/4),(3-i%4)*8))
+      yield sha_state_xor(earlier,previous) in sha_bytes(total)

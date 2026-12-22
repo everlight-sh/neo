@@ -44,6 +44,11 @@ private effect(net) fn tls_store(ctx:ptr,offset:i64,bytes:Arr u8 n) -> unit
   = check offset>=0 && offset<=131072 && n<=131072-offset in let copied=memcpy(ptr_add(ctx,offset),data(bytes),n) in noop()
 private effect(net) fn tls_error(ctx:ptr,code:i64,message:Arr u8 n) -> BytesResult
   = let saved=store_i64(ctx,8,code) in bytes_error(code,message,0)
+; A read that ran out of time (110) or was cancelled (125) leaves an open
+; session as it was: what has arrived stays in the wire buffer, and the next
+; read goes on from there. During the handshake it ends the session.
+private effect(net) fn tls_read_error(ctx:ptr,code:i64,message:Arr u8 n) -> BytesResult
+  = if (code==110 || code==125) && load_i64(ctx,16)!=0 then bytes_error(code,message,0) else tls_error(ctx,code,message)
 private effect(net) fn tls_bad_record(ctx:ptr,code:i64,message:Arr u8 n) -> TlsRecord
   = let failed=tls_error(ctx,code,message) in TlsRecord { ok=false,record_type=0,bytes="",error=failed.error }
 ; One nonblocking read straight into the wire buffer. The socket is waited on
@@ -74,7 +79,7 @@ private effect(net,time) fn tls_fill(socket:Socket,ctx:ptr,deadline:i64) -> Byte
     let reads=load_i64(ctx,280) in let counted=store_i64(ctx,280,if reads>=7 || reads<0 then 0 else reads+1) in
     let read=loop(result=int_error(4,"interrupted",0)) while !result.ok && result.error.code==4
       next(tls_wire_read(fd,ptr_add(ctx,4096+count),36864-count,deadline,identity,reads<=0)) yield result in
-    if !read.ok then tls_error(ctx,read.error.code,read.error.message) else
+    if !read.ok then tls_read_error(ctx,read.error.code,read.error.message) else
     if read.value==0 then tls_error(ctx,5,"TLS transport closed without an authenticated close") else
     if read.value>36864-count then tls_error(ctx,27,"TLS wire buffer exceeds limit") else
       let saved=store_i64(ctx,24,count+read.value) in bytes_ok("")
@@ -86,7 +91,7 @@ private effect(net) fn tls_raw_ready(ctx:ptr) -> bool
 ; wire buffer until tls_consume.
 private effect(net,time) fn tls_wire_record(socket:Socket,ctx:ptr,deadline:i64) -> TlsWire
   = let received=loop(result=bytes_ok("")) while result.ok && !tls_raw_ready(ctx) next(tls_fill(socket,ctx,deadline)) yield result in
-    if !received.ok then let failed=tls_error(ctx,received.error.code,received.error.message) in TlsWire { ok=false,record_type=0,size=0,error=failed.error } else
+    if !received.ok then TlsWire { ok=false,record_type=0,size=0,error=received.error } else
       let at=tls_rx(ctx) in let kind=i64(load_u8(ctx,at)) in let size=i64(load_u8(ctx,at+3))*256+i64(load_u8(ctx,at+4)) in
       ; The minor version is legacy and ignored (RFC 8446 5.1): alerts from older
       ; servers arrive as 0x0301.
@@ -105,7 +110,7 @@ private fn tls_nonce(iv:Arr u8 n,sequence:i64) -> Arr u8 _
 ; A protected TLS 1.3 record, opened where it lies in the wire buffer.
 private effect(net) fn tls_open_record(ctx:ptr,count:i64) -> TlsRecord
   = let sequence=load_i64(ctx,40) in
-    if sequence<0 || sequence>=16777216 || count<0 || count>16640 then let consumed=tls_consume(ctx,count) in tls_bad_record(ctx,75,"TLS read key usage limit") else
+    if sequence<0 || count<0 || count>16640 then let consumed=tls_consume(ctx,count) in tls_bad_record(ctx,75,"TLS read key usage limit") else
       let size=tls_key_size(ctx) in let key=tls_bytes(ctx,96,size) in let iv=tls_bytes(ctx,144,12) in
       let aad=concat("\x17\x03\x03",tls_word(count)) in let protected=view(ptr_add(ctx,tls_rx(ctx)+5),count) in
       let plaintext=if size!=16 then chacha20_poly1305_open(key,tls_nonce(iv,sequence),aad,protected) else aes128_gcm_open_kept(tls_kept_read(ctx),key,tls_nonce(iv,sequence),aad,protected) in
@@ -154,7 +159,12 @@ private effect(net) fn tls13_frame(ctx:ptr,size:i64,key:Arr u8 _,iv:Arr u8 _,seq
     concat(header,chacha20_poly1305_seal(key,nonce,header,plain))
 private effect(net,time) fn tls_send_record(socket:Socket,ctx:ptr,kind:i64,bytes:Arr u8 n,deadline:i64) -> IntResult
   = let sequence=load_i64(ctx,48) in
-    if n>16384 || sequence<0 || sequence>=16777216 then let failed=tls_error(ctx,75,"TLS write key usage or record limit") in int_error(75,failed.error.message,0) else
+    ; AES-GCM keys protect 2^24 records and no more (RFC 8446 5.5). TLS 1.3
+    ; moves to the next key shortly before that; TLS 1.2 has to stop.
+    if kind==23 && sequence>=16777200 && tls_key_size(ctx)==16 && load_i64(ctx,248)==772 && load_i64(ctx,16)!=0 then
+      let updated=tls_update_write(socket,ctx,deadline) in if !updated.ok then int_error(updated.error.code,updated.error.message,0) else
+      tls_send_record(socket,ctx,kind,bytes,deadline) else
+    if n>16384 || sequence<0 || sequence>=16777216 && tls_key_size(ctx)==16 then let failed=tls_error(ctx,75,"TLS write key usage or record limit") in int_error(75,failed.error.message,0) else
       let size=tls_key_size(ctx) in let key=tls_bytes(ctx,64,size) in let iv=tls_bytes(ctx,128,12) in
       let wire=if load_i64(ctx,248)==771 then tls12_seal(tls_kept_write(ctx),size,key,iv,sequence,kind,bytes) else
         tls13_frame(ctx,size,key,iv,sequence,kind,bytes) in
@@ -358,7 +368,7 @@ private effect(net,time) fn tls12_receive(socket:Socket,ctx:ptr,deadline:i64) ->
     if phase!=2 then
       if kind==21 && len(record.bytes)==2 then tls_bad_record(ctx,71,tls_alert(str_byte(record.bytes,1))) else
       if kind==22 && phase==0 && len(record.bytes)<=16384 then record else tls_bad_record(ctx,71,"unexpected plaintext TLS 1.2 record") else
-    let sequence=load_i64(ctx,40) in if sequence<0 || sequence>=16777216 then tls_bad_record(ctx,75,"TLS read key usage limit") else
+    let sequence=load_i64(ctx,40) in
     let size=tls_key_size(ctx) in let count=len(record.bytes) in let explicit=if size==16 then 8 else 0 in
     if count<explicit+16 then tls_bad_record(ctx,74,"TLS record authentication failed") else
       let key=tls_bytes(ctx,96,size) in let iv=tls_bytes(ctx,144,12) in
@@ -483,12 +493,19 @@ private effect(net,time) fn tls12_handshake(socket:Socket,ctx:ptr,host:Arr u8 n,
       let grouped=store_i64(ctx,240,group) in let selected=store_i64(ctx,106512,tls12_alpn(server,h2)) in let ready=store_i64(ctx,16,1) in int_ok(0)
 ; The TLS 1.3 transcript so far and its running SHA-256, so that each transcript hash
 ; compresses only the messages added since the previous one.
-private type TlsTranscript = { ok:bool,error:Error,bytes:Arr u8 _,running:Sha256Running }
+; asked: the server sent a CertificateRequest.
+private type TlsTranscript = { ok:bool,error:Error,bytes:Arr u8 _,running:Sha256Running,asked:bool }
 private fn tls_transcript_error(code:i64,message:Arr u8 n) -> TlsTranscript
-  = TlsTranscript { ok=false,error=Error { code=code,message=message,position=0 },bytes="",running=sha256_start() }
+  = TlsTranscript { ok=false,error=Error { code=code,message=message,position=0 },bytes="",running=sha256_start(),asked=false }
 ; Certificate and CertificateVerify (skipped when a PSK was accepted); returns the transcript with them.
+; A CertificateRequest may come first: this client has no certificate, which
+; tls13_finish says, and the server decides whether it goes on without one.
 private effect(net,time,process) fn tls13_server_auth(socket:Socket,ctx:ptr,host:Arr u8 n,roots:Arr Certificate m,deadline:i64,transcript:Arr u8 t,running:Sha256Running) -> TlsTranscript
-  = let certificates=tls_handshake_message(socket,ctx,true,deadline) in if !certificates.ok then tls_transcript_error(certificates.error.code,certificates.error.message) else
+  = let first=tls_handshake_message(socket,ctx,true,deadline) in if !first.ok then tls_transcript_error(first.error.code,first.error.message) else
+    let asked=str_byte(first.value,0)==13 in
+    if asked && (str_byte(first.value,4)!=0 || dns_u16(first.value,5)!=len(first.value)-7) then tls_transcript_error(71,"invalid TLS CertificateRequest") else
+    let transcript=if asked then concat(transcript,first.value) else transcript in
+    let certificates=if asked then tls_handshake_message(socket,ctx,true,deadline) else first in if !certificates.ok then tls_transcript_error(certificates.error.code,certificates.error.message) else
     let chain=tls_certificates(certificates.value) in let now=rt_now_ms() in
     if !chain.valid || len(chain.chain)<1 || now<0 || !x509_verify(chain.chain,roots,host,now/1000) then tls_transcript_error(74,"TLS certificate chain, time or hostname rejected") else
     let transcript=concat(transcript,certificates.value) in let running=sha256_absorb(running,transcript) in
@@ -497,9 +514,9 @@ private effect(net,time,process) fn tls13_server_auth(socket:Socket,ctx:ptr,host
     let scheme=dns_u16(verified.value,4) in
     if str_byte(verified.value,0)!=15 || tls_get24(verified.value,1)!=len(verified.value)-4 || dns_u16(verified.value,6)!=len(verified.value)-8 ||
       !(check len(chain.chain)>0 in x509_tls13_signature_valid(chain.chain[0],scheme,proof,str_slice(verified.value,8,len(verified.value)))) then tls_transcript_error(74,"TLS CertificateVerify rejected") else
-      TlsTranscript { ok=true,error=no_error(),bytes=concat(transcript,verified.value),running=running }
+      TlsTranscript { ok=true,error=no_error(),bytes=concat(transcript,verified.value),running=running,asked=asked }
 ; The server Finished, the client Finished, application keys and the resumption master secret.
-private effect(net,time,process) fn tls13_finish(socket:Socket,ctx:ptr,deadline:i64,transcript:Arr u8 t,running:Sha256Running,handshake:Arr u8 h,client_hs:Arr u8 c,server_hs:Arr u8 s) -> IntResult
+private effect(net,time,process) fn tls13_finish(socket:Socket,ctx:ptr,deadline:i64,transcript:Arr u8 t,running:Sha256Running,handshake:Arr u8 h,client_hs:Arr u8 c,server_hs:Arr u8 s,asked:bool) -> IntResult
   = let finished=tls_handshake_message(socket,ctx,true,deadline) in if !finished.ok then int_error(finished.error.code,finished.error.message,0) else
     let running=sha256_absorb(running,transcript) in
     let expected=hmac_sha256(hkdf_label(server_hs,"finished","",32),sha256_finish(running,transcript)) in
@@ -507,7 +524,10 @@ private effect(net,time,process) fn tls13_finish(socket:Socket,ctx:ptr,deadline:
     let transcript=concat(transcript,finished.value) in let running=sha256_absorb(running,transcript) in let hash=sha256_finish(running,transcript) in
     let master=hkdf_extract(hkdf_label(handshake,"derived",sha256(""),32),arr(i in 0..32) u8(0)) in
     let client_app=hkdf_label(master,"c ap traffic",hash,32) in let server_app=hkdf_label(master,"s ap traffic",hash,32) in
-    let own=tls_message(20,hmac_sha256(hkdf_label(client_hs,"finished","",32),hash)) in
+    ; Asked for a certificate, the client answers with an empty list of them.
+    let none=if asked then "\x0b\0\0\x04\0\0\0\0" else "" in
+    let proven=if !asked then hash else let answered=concat(transcript,none) in sha256_finish(sha256_absorb(running,answered),answered) in
+    let own=concat(none,tls_message(20,hmac_sha256(hkdf_label(client_hs,"finished","",32),proven))) in
     let sent=tls_send_record(socket,ctx,22,own,deadline) in if !sent.ok then sent else
       let a=tls_store(ctx,160,server_app) in let b=tls_store(ctx,192,client_app) in let keys=tls_install(ctx,client_app,server_app) in
       let whole=concat(transcript,own) in
@@ -532,9 +552,9 @@ private effect(net,time,process) fn tls13_handshake(socket:Socket,ctx:ptr,host:A
     let extensions=tls_handshake_message(socket,ctx,true,deadline) in if !extensions.ok then int_error(extensions.error.code,extensions.error.message,0) else
     let alpn=tls_encrypted_extensions(extensions.value,load_i64(ctx,106504)==1) in if alpn<0 then int_error(71,"invalid encrypted TLS extensions",0) else
     let selected=store_i64(ctx,106512,alpn) in let transcript=concat(transcript,extensions.value) in
-    let authenticated=if resumed then TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=running } else tls13_server_auth(socket,ctx,host,roots,deadline,transcript,running) in
+    let authenticated=if resumed then TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=running,asked=false } else tls13_server_auth(socket,ctx,host,roots,deadline,transcript,running) in
     if !authenticated.ok then int_error(authenticated.error.code,authenticated.error.message,0) else
-      tls13_finish(socket,ctx,deadline,authenticated.bytes,authenticated.running,handshake,client_hs,server_hs)
+      tls13_finish(socket,ctx,deadline,authenticated.bytes,authenticated.running,handshake,client_hs,server_hs,authenticated.asked)
 private effect(net,time,process) fn tls_handshake(socket:Socket,ctx:ptr,host:Arr u8 n,roots:Arr Certificate m,deadline:i64,ticket:TlsTicket) -> IntResult
   = let entropy=random_bytes(160) in if !entropy.ok then int_error(entropy.error.code,entropy.error.message,0) else
     let secret=str_slice(entropy.value,0,32) in let public=x25519_public(secret) in
@@ -586,6 +606,13 @@ private effect(net,time) fn tls_new_ticket(ctx:ptr,message:Arr u8 n) -> BytesRes
       let a=tls_store(ctx,107120,str_slice(message,at+2,at+2+size)) in let b=tls_store(ctx,106608,str_slice(message,13,at)) in
       let c=store_i64(ctx,106560,nonce) in let d=store_i64(ctx,106536,lifetime) in let e=store_i64(ctx,106544,tls_get32(message,8)) in
       let f=store_i64(ctx,106552,now.value) in let g=store_i64(ctx,106528,size) in bytes_ok("")
+; KeyUpdate (RFC 8446 4.6.3) for what this side writes: the message goes out
+; under the old key, everything after it under the next.
+private effect(net,time) fn tls_update_write(socket:Socket,ctx:ptr,deadline:i64) -> BytesResult
+  = let sent=tls_send_record(socket,ctx,22,"\x18\0\0\x01\0",deadline) in if !sent.ok then tls_error(ctx,sent.error.code,sent.error.message) else
+    let write_secret=tls_bytes(ctx,192,32) in let next_write=hkdf_label(write_secret,"traffic upd","",32) in
+    let a=tls_store(ctx,192,next_write) in let b=tls_store(ctx,64,hkdf_label(next_write,"key","",tls_key_size(ctx))) in let c=tls_store(ctx,128,hkdf_label(next_write,"iv","",12)) in
+    let reset=store_i64(ctx,48,0) in bytes_ok("")
 private effect(net,time) fn tls_post_handshake(socket:Socket,ctx:ptr,bytes:Arr u8 n,deadline:i64) -> BytesResult
   = let count=load_i64(ctx,32) in
     if count+n>65536 then tls_error(ctx,27,"TLS post-handshake exceeds limit") else
@@ -601,10 +628,7 @@ private effect(net,time) fn tls_post_handshake(socket:Socket,ctx:ptr,bytes:Arr u
           let read_secret=tls_bytes(ctx,160,32) in let next_read=hkdf_label(read_secret,"traffic upd","",32) in
           let a=tls_store(ctx,160,next_read) in let b=tls_store(ctx,96,hkdf_label(next_read,"key","",tls_key_size(ctx))) in let c=tls_store(ctx,144,hkdf_label(next_read,"iv","",12)) in let reset=store_i64(ctx,40,0) in
           if str_byte(message,4)==0 then bytes_ok("") else
-            let response=tls_send_record(socket,ctx,22,"\x18\0\0\x01\0",deadline) in if !response.ok then tls_error(ctx,response.error.code,response.error.message) else
-            let write_secret=tls_bytes(ctx,192,32) in let next_write=hkdf_label(write_secret,"traffic upd","",32) in
-            let a=tls_store(ctx,192,next_write) in let b=tls_store(ctx,64,hkdf_label(next_write,"key","",tls_key_size(ctx))) in let c=tls_store(ctx,128,hkdf_label(next_write,"iv","",12)) in
-            let reset=store_i64(ctx,48,0) in bytes_ok("")) yield result
+            tls_update_write(socket,ctx,deadline)) yield result
 ; What reading application data makes of an opened record: its bytes, or ""
 ; after a post-handshake message or the peer's close_notify.
 private effect(net,time) fn tls_application(socket:Socket,ctx:ptr,record:TlsRecord,deadline:i64) -> BytesResult
@@ -615,6 +639,14 @@ private effect(net,time) fn tls_application(socket:Socket,ctx:ptr,record:TlsReco
       let closed=store_i64(ctx,16,if load_i64(ctx,16)==3 then 4 else 2) in bytes_ok("") else tls_error(ctx,71,"TLS peer sent an alert")
 private effect(net,time) fn tls_read_step(socket:Socket,ctx:ptr,deadline:i64) -> BytesResult
   = tls_application(socket,ctx,tls_receive(socket,ctx,true,deadline),deadline)
+; Whether an open session with no answer outstanding can carry another
+; request: the peer has not closed it and has sent no application data. What
+; it may send between answers (session tickets, key updates) is taken in.
+effect(net,time) fn tls_idle(socket:Socket,session:TlsSession) -> bool
+  = let address=tls_context(socket,session) in if address<0 then false else
+    let ctx=ptr_from_i64(address) in if load_i64(ctx,16)!=1 then false else
+    if load_i64(ctx,24)==load_i64(ctx,288) && rt_wait_ready_kernel(rt_handle_fd(socket_identity(socket),2),1,0)==0 then true else
+    let soon=deadline_after(2) in let read=tls_read(socket,session,soon.value) in !read.ok && read.error.code==110
 effect(net,time) fn tls_read(socket:Socket,session:TlsSession,deadline:i64) -> BytesResult
   = let address=tls_context(socket,session) in if address<0 then bytes_error(9,"invalid TLS session or socket",0) else
     let ctx=ptr_from_i64(address) in
@@ -636,7 +668,7 @@ private effect(net,time) fn tls_read_into_step(socket:Socket,ctx:ptr,dst:ptr,roo
     let wire=if direct then tls_wire_record(socket,ctx,deadline) else TlsWire { ok=true,record_type=0,size=0,error=no_error() } in
     if !wire.ok then int_error(wire.error.code,wire.error.message,0) else
     let count=wire.size in let sequence=load_i64(ctx,40) in
-    if !direct || wire.record_type!=23 || count<17 || count-16>room || sequence<0 || sequence>=16777216 then tls_copy_into(ctx,tls_read_step(socket,ctx,deadline),dst,room) else
+    if !direct || wire.record_type!=23 || count<17 || count-16>room || sequence<0 then tls_copy_into(ctx,tls_read_step(socket,ctx,deadline),dst,room) else
       let opened=aes128_gcm_open_into_kept(tls_kept_read(ctx),tls_bytes(ctx,96,16),tls_nonce(tls_bytes(ctx,144,12),sequence),concat("\x17\x03\x03",tls_word(count)),
         view(ptr_add(ctx,tls_rx(ctx)+5),count),dst) in
       let consumed=tls_consume(ctx,count) in
@@ -842,7 +874,7 @@ private effect(net,time) fn tls_accept_retry(socket:Socket,ctx:ptr,first:Arr u8 
 ; position is the alert to send: certificate_required 116, bad_certificate 42,
 ; decrypt_error 51, or the one that answers a failed read.
 private fn tls_client_auth_error(alert:i64,code:i64,message:Arr u8 n) -> TlsTranscript
-  = TlsTranscript { ok=false,error=Error { code=code,message=message,position=alert },bytes="",running=sha256_start() }
+  = TlsTranscript { ok=false,error=Error { code=code,message=message,position=alert },bytes="",running=sha256_start(),asked=false }
 private effect(net,time,process) fn tls13_client_auth(socket:Socket,ctx:ptr,config:TlsServerConfig,deadline:i64,transcript:Arr u8 t,running:Sha256Running) -> TlsTranscript
   = let certificates=tls_handshake_message(socket,ctx,true,deadline) in
     if !certificates.ok then tls_client_auth_error(tls_read_alert(certificates.error.code),certificates.error.code,certificates.error.message) else
@@ -851,7 +883,7 @@ private effect(net,time,process) fn tls13_client_auth(socket:Socket,ctx:ptr,conf
     if !chain.valid then tls_client_auth_error(50,71,"malformed client Certificate") else
     let transcript=concat(transcript,certificates.value) in let running=sha256_absorb(running,transcript) in
     if len(chain.chain)==0 then
-      (if config.clients==2 then tls_client_auth_error(116,13,"the client sent no certificate") else TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=running }) else
+      (if config.clients==2 then tls_client_auth_error(116,13,"the client sent no certificate") else TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=running,asked=false }) else
     let leaf=check len(chain.chain)>0 in chain.chain[0] in
     if now<0 || !x509_verify_client(chain.chain,config.roots,now/1000) then tls_client_auth_error(42,74,"client certificate chain or time rejected") else
     if len(leaf.der)>15000 then tls_client_auth_error(42,27,"client certificate exceeds 15,000 bytes") else
@@ -862,7 +894,7 @@ private effect(net,time,process) fn tls13_client_auth(socket:Socket,ctx:ptr,conf
     if len(verified.value)<8 || tls_get24(verified.value,1)!=len(verified.value)-4 || dns_u16(verified.value,6)!=len(verified.value)-8 then tls_client_auth_error(50,71,"malformed client CertificateVerify") else
     if !x509_tls13_signature_valid(leaf,dns_u16(verified.value,4),proof,str_slice(verified.value,8,len(verified.value))) then tls_client_auth_error(51,74,"client CertificateVerify rejected") else
       let kept=tls_store(ctx,115880,leaf.der) in let sized=store_i64(ctx,115872,len(leaf.der)) in
-      let transcript=concat(transcript,verified.value) in TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=sha256_absorb(running,transcript) }
+      let transcript=concat(transcript,verified.value) in TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=sha256_absorb(running,transcript),asked=false }
 ; Whether the ClientHello resumes a session of this configuration: 0 no (a
 ; full handshake follows: no ticket key, no ticket of ours, an expired one, or
 ; one for another name or protocol), 1 yes with `psk`, 2 the ticket is ours
@@ -930,7 +962,7 @@ private effect(net,time,process) fn tls13_accept(socket:Socket,ctx:ptr,config:Tl
     let master=hkdf_extract(hkdf_label(handshake,"derived",sha256(""),32),zeros) in
     let client_app=hkdf_label(master,"c ap traffic",hash,32) in let server_app=hkdf_label(master,"s ap traffic",hash,32) in
     let writing=tls_install_write(ctx,server_app) in
-    let client=if asking then tls13_client_auth(socket,ctx,config,deadline,transcript,running) else TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=running } in
+    let client=if asking then tls13_client_auth(socket,ctx,config,deadline,transcript,running) else TlsTranscript { ok=true,error=no_error(),bytes=transcript,running=running,asked=false } in
     if !client.ok then tls_reject(socket,ctx,true,client.error.position,client.error.code,client.error.message,deadline) else
     let peer=tls_handshake_message(socket,ctx,true,deadline) in
     if !peer.ok then tls_reject(socket,ctx,true,tls_read_alert(peer.error.code),peer.error.code,peer.error.message,deadline) else

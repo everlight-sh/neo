@@ -69,7 +69,8 @@ if ! darwin_stack && stack_limits; then
   esac
 fi
 
-if [ -n "${NEOC:-}" ]; then
+# NEOC naming this launcher would run it again without end.
+if [ -n "${NEOC:-}" ] && [ ! "$NEOC" -ef "$self" ]; then
   exec "$NEOC" "$@"
 elif [ -x "$launcher_root/bin/neoc" ]; then
   exec "$launcher_root/bin/neoc" "$@"

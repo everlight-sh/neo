@@ -10,6 +10,7 @@ import "check.neo"
 import "intrinsics.neo"
 import "native_asm.neo"
 import "native_crypto.neo"
+import "native_kernels.neo"
 import "regions.neo"
 import "sort_kernel.neo"
 import "fuse.neo"
@@ -791,6 +792,16 @@ fn cg_binary(move s:CgState, op:i64, borrow a:CgValue, borrow b:CgValue) -> CgSt
         let s=cg_ins(s,n_t_bool(),concat("icmp eq i64 ",b.operand,", -1")) in
         let s=cg_ins(s,n_t_bool(),concat("and i1 ",minimum,", ",s.value.operand)) in
         let s=cg_arithmetic_guard(s,"integer division overflow") in cg_ins(s,a.ty,concat("s",word," ",cg_typed(a),", ",b.operand))
+    else if a.ty==n_t_ref() then
+      ; A reference is two words: the same owner in the same arena.
+      let s=cg_ins(s,n_t_i64(),concat("extractvalue ",cg_typed(a),", 0")) in let x=s.value.operand in
+      let s=cg_ins(s,n_t_i64(),concat("extractvalue ",cg_typed(b),", 0")) in
+      let s=cg_ins(s,n_t_bool(),concat("icmp eq i64 ",x,", ",s.value.operand)) in let first=s.value.operand in
+      let s=cg_ins(s,n_t_i64(),concat("extractvalue ",cg_typed(a),", 1")) in let y=s.value.operand in
+      let s=cg_ins(s,n_t_i64(),concat("extractvalue ",cg_typed(b),", 1")) in
+      let s=cg_ins(s,n_t_bool(),concat("icmp eq i64 ",y,", ",s.value.operand)) in
+      let s=cg_ins(s,n_t_bool(),concat("and i1 ",first,", ",s.value.operand)) in
+      if op==6 then s else cg_ins(s,n_t_bool(),concat("xor i1 ",s.value.operand,", true"))
     else
       let prefix=if float then "o" else if a.ty==n_t_u8() || a.ty==n_t_u16() || a.ty==n_t_u32() || a.ty==n_t_u64() then "u" else "s" in
       let predicate=if op==6 then (if float then "oeq" else "eq") else if op==7 then (if float then "une" else "ne")
@@ -1388,8 +1399,12 @@ fn cg_syscall(move s:CgState, borrow values:Arr CgValue _, fork:bool, id:i64) ->
       else "={rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},{rax},~{rcx},~{r11},~{memory},~{cc}" in
     let operands=loop (i=1, out=tx_empty()) while i<7
       next (i+1,concat(out,cg_typed(cg_arg(args,i)),", ")) yield out in
+    ; clone may return a second time on this very stack (rt_spawn_clone), so
+    ; LLVM must not let the two paths share a stack slot.
+    let number=cg_arg(args,0).operand in
+    let twice=fork || (!darwin && tx_equal(number,if arm then "220" else "56")) in
     let result=cg_ins(s,n_t_i64(),concat("call ",if darwin then "{ i64, i64 }" else "i64", " asm sideeffect \"",code,
-      "\", \"",constraints,"\"(",operands,cg_typed(cg_arg(args,0)),")")) in
+      "\", \"",constraints,"\"(",operands,cg_typed(cg_arg(args,0)),")",if twice then " returns_twice" else "")) in
     if darwin then cg_ins(result,n_t_i64(),concat("extractvalue { i64, i64 } ",result.value.operand,", 0")) else result
 
 fn cg_byte_view(move s:CgState, borrow data:CgValue, borrow size:CgValue) -> CgState
@@ -2022,12 +2037,18 @@ fn cg_sticky_close(move s:CgState, borrow slot:Arr u8 _) -> CgState
 ; term's sign bit so that both halves are unsigned (t + 2^63: one xor, and
 ; only shifts and masks every vector unit has); neither total can overflow
 ; within 2^31 terms. After each block of that many,
-; total + high * 2^32 + low - terms * 2^63 is formed in 128 bits and must
-; fit. So an integer sum traps when its total does not fit in an i64 (a
-; sum of more than 2^31 terms also when a total up to the end of one of its
-; blocks does not), and no longer whenever a partial total overflows.
-fn cg_sum_wide(move s:CgState, move body:CgState, borrow r:CgRange, borrow accumulator:Arr u8 _, borrow sticky:Arr u8 _) -> CgState
-  = let term=body.value.operand in let result=body.value with { operand=accumulator } in let k=body.serial in
+; total + high * 2^32 + low - terms * 2^63 is formed in 128 bits, where it
+; always fits, and the last total must fit in an i64 (cg_sum_fit). So an
+; integer sum traps when its total does not fit, never for a partial total.
+; An open sum is part of a larger one, a chunk of a parallel sum or what lanes
+; left over: its value is the 128-bit total, and the whole is checked once.
+fn cg_sum_fit(move s:CgState, borrow wide:Arr u8 _, borrow total:Arr u8 _) -> CgState
+  = let low=cg_write(s,concat("  ",total," = trunc i128 ",wide," to i64\n")) in
+    let back=cg_ins(low,n_t_i64(),concat("sext i64 ",total," to i128")) in
+    let bad=cg_ins(back,n_t_bool(),concat("icmp ne i128 ",back.value.operand,", ",wide)) in
+    cg_arithmetic_guard(bad,"integer overflow") with { value=cg_value(n_t_i64(),total) }
+fn cg_sum_wide(move s:CgState, move body:CgState, borrow r:CgRange, borrow accumulator:Arr u8 _, borrow sticky:Arr u8 _, open:bool) -> CgState
+  = let term=body.value.operand in let whole=concat(accumulator,".wide") in let k=body.serial in
     let low_sum=cg_reg(k) in let high_sum=cg_reg(k+1) in let low_next=cg_reg(k+2) in let high_next=cg_reg(k+3) in
     let base=cg_reg(k+6) in let total=cg_reg(k+7) in let limit=cg_reg(k+12) in let total_next=cg_reg(k+20) in
     let outer=k+23 in let setup=k+24 in let combine=k+25 in
@@ -2035,20 +2056,17 @@ fn cg_sum_wide(move s:CgState, move body:CgState, borrow r:CgRange, borrow accum
       "  ",cg_reg(k+13)," = xor i64 ",term,", -9223372036854775808\n",
       "  ",cg_reg(k+4)," = and i64 ",cg_reg(k+13),", 4294967295\n","  ",low_next," = add i64 ",low_sum,", ",cg_reg(k+4),"\n",
       "  ",cg_reg(k+5)," = lshr i64 ",cg_reg(k+13),", 32\n","  ",high_next," = add i64 ",high_sum,", ",cg_reg(k+5),"\n")) in
-    let wide=cg_write(s with { text=tx_empty(), globals=tx_empty(), serial=k+30, block=combine, allocas=body.allocas },concat(
+    let checked=cg_write(s with { text=tx_empty(), globals=tx_empty(), serial=k+30, block=combine, allocas=body.allocas },concat(
       "  ",cg_reg(k+14)," = zext i64 ",high_sum," to i128\n","  ",cg_reg(k+15)," = shl i128 ",cg_reg(k+14),", 32\n",
       "  ",cg_reg(k+16)," = zext i64 ",low_sum," to i128\n","  ",cg_reg(k+26)," = add i128 ",cg_reg(k+15),", ",cg_reg(k+16),"\n",
       "  ",cg_reg(k+27)," = zext i64 ",cg_reg(k+11)," to i128\n","  ",cg_reg(k+28)," = shl i128 ",cg_reg(k+27),", 63\n",
       "  ",cg_reg(k+17)," = sub i128 ",cg_reg(k+26),", ",cg_reg(k+28),"\n",
-      "  ",cg_reg(k+18)," = sext i64 ",total," to i128\n","  ",cg_reg(k+19)," = add i128 ",cg_reg(k+17),", ",cg_reg(k+18),"\n",
-      "  ",total_next," = trunc i128 ",cg_reg(k+19)," to i64\n","  ",cg_reg(k+21)," = sext i64 ",total_next," to i128\n",
-      "  ",cg_reg(k+22)," = icmp ne i128 ",cg_reg(k+21),", ",cg_reg(k+19),"\n")) in
-    let checked=cg_arithmetic_guard(wide with { value=cg_value(n_t_bool(),cg_reg(k+22)) },"integer overflow") in
+      "  ",total_next," = add i128 ",cg_reg(k+17),", ",total,"\n")) in
     let s=cg_sticky_open(s with { serial=checked.serial, allocas=checked.allocas, globals=concat(s.globals,body.globals,checked.globals) },sticky) in
     let origin=s.block in
     let s=cg_write(cg_block(cg_jump(s,outer),outer),concat(
       "  ",base," = phi i64 [ ",r.lo,", %",cg_label(origin)," ], [ ",limit,", %",cg_label(checked.block)," ]\n",
-      "  ",total," = phi i64 [ 0, %",cg_label(origin)," ], [ ",total_next,", %",cg_label(checked.block)," ]\n",
+      "  ",total," = phi i128 [ 0, %",cg_label(origin)," ], [ ",total_next,", %",cg_label(checked.block)," ]\n",
       "  ",cg_reg(k+8)," = icmp slt i64 ",base,", ",r.hi,"\n")) in
     let s=cg_write(cg_block(cg_branch(s,cg_reg(k+8),setup,r.done),setup),concat(
       "  ",cg_reg(k+9)," = sub i64 ",r.hi,", ",base,"\n","  ",cg_reg(k+10)," = icmp ult i64 ",cg_reg(k+9),", 2147483648\n",
@@ -2060,8 +2078,9 @@ fn cg_sum_wide(move s:CgState, move body:CgState, borrow r:CgRange, borrow accum
       "  ",high_sum," = phi i64 [ 0, %",cg_label(setup)," ], [ ",high_next,", %",cg_label(r.latch)," ]\n")) in
     let s=cg_counted_tail(cg_write(s with { block=tail.block },tail.text),inner) in
     let s=cg_write(s,checked.text) with { block=checked.block } in
-    let s=cg_write(cg_block(cg_jump(s,outer),r.done),concat("  ",accumulator," = phi i64 [ ",total,", %",cg_label(outer)," ]\n")) in
-    cg_sticky_close(s,sticky) with { value=result }
+    let s=cg_write(cg_block(cg_jump(s,outer),r.done),concat("  ",whole," = phi i128 [ ",total,", %",cg_label(outer)," ]\n")) in
+    let s=cg_sticky_close(s,sticky) in
+    if open then s with { value=cg_value(n_t_i64(),whole) } else cg_sum_fit(s,whole,accumulator)
 
 ; A sum has no evaluation order, so its float total may be regrouped: that is
 ; what lets LLVM add several terms per step.
@@ -2104,19 +2123,20 @@ fn cg_predicate_count(borrow m:Mods, n:Node) -> bool
     yes.kind==n_num() && yes.b==0 && (yes.a==0 || yes.a==1) &&
     no.kind==n_num() && no.b==0 && (no.a==0 || no.a==1)
 
-fn cg_sum_range(borrow m:Mods, move s:CgState, move body:CgState, borrow r:CgRange, borrow accumulator:Arr u8 _, borrow sticky:Arr u8 _, predicate:bool) -> CgState
+fn cg_sum_range(borrow m:Mods, move s:CgState, move body:CgState, borrow r:CgRange, borrow accumulator:Arr u8 _, borrow sticky:Arr u8 _, predicate:bool, open:bool) -> CgState
   = let ty=body.value.ty in let result=body.value with { operand=accumulator } in
     let body=body with { line=s.line } in
     let count=predicate && ty==n_t_i64() && !s.runtime && len(sticky)==0 in
     if ty==n_t_rec() then cg_sum_slot(m,s,body,r,accumulator)
-    else if ty==n_t_i64() && !s.runtime && !count then cg_sum_wide(s,body,r,accumulator,sticky) else
+    else if ty==n_t_i64() && !s.runtime && !count then cg_sum_wide(s,body,r,accumulator,sticky,open) else
     let updated=if count then cg_ins(body,ty,concat("add nuw nsw i64 ",accumulator,", ",body.value.operand)) else
       cg_sum_add(body,ty,accumulator,body.value.operand) in
     let initial=if ty==n_t_i64() then "0" else if ty==n_t_f64() then "0.0" else "zeroinitializer" in
     let phi=concat("  ",accumulator," = phi ",cg_type_of(result)," [ ",initial,
       ", %",cg_label(s.block)," ], [ ",updated.value.operand,", %",cg_label(r.latch)," ]\n") in
     let head=cg_counted_head(s with { serial=updated.serial,allocas=updated.allocas,globals=concat(s.globals,updated.globals) },r,phi) in
-    cg_counted_tail(cg_write(head with { block=updated.block },updated.text),r) with { value=result }
+    let ended=cg_counted_tail(cg_write(head with { block=updated.block },updated.text),r) with { value=result } in
+    if open && ty==n_t_i64() then cg_ins(ended,ty,concat("sext i64 ",accumulator," to i128")) else ended
 
 ; Lanes. A sum whose term, or a comprehension whose element, is a loop of its
 ; own over scalars (a call to a pure function whose body is one loop, or the
@@ -2241,8 +2261,16 @@ fn cg_lane_expr(borrow m:Mods, borrow env:Arr CgBinding _, borrow lanes:Arr CgBi
       cg_ins(s,left.ty,concat("select <8 x i1> ",cond,", ",cg_lane_ty(left.ty)," ",left.operand,", ",cg_lane_ty(left.ty)," ",right.operand))
     else if kind==n_bin() then
       let left=cg_lane_expr(m,env,lanes,s,n.b) in if left.error>=0 then left else let a=left.value in
-      let right=cg_lane_expr(m,env,lanes,left,n.c) in if right.error>=0 then right else
-      cg_lane_binary(m,right,n,a,right.value)
+      let short=n.a==10 || n.a==11 in let held=left.pending in
+      let right=cg_lane_expr(m,env,lanes,if short then left with { pending=tx_empty() } else left,n.c) in if right.error>=0 then right else
+      let b=right.value in let bad=right.pending in
+      ; The right side of && and || counts only in the lanes that reach it.
+      let right=if !short then right else let s=right with { pending=held } in
+        if len(bad)==0 || a.ty!=n_t_bool() then s else
+        let reached=if n.a==10 then s with { value=a } else
+          cg_ins(s,n_t_bool(),concat("xor <8 x i1> ",a.operand,", ",cg_lane_all(n_t_bool(),"true"))) in
+        let chosen=cg_ins(reached,n_t_bool(),concat("and <8 x i1> ",reached.value.operand,", ",bad)) in cg_lane_bad(chosen,chosen.value.operand) in
+      cg_lane_binary(m,right,n,a,b)
     else s with { error=id }
 ; One loop over lanes. It ends in the block after the loop with the yield's
 ; value; a lane that overflowed has trapped by then.
@@ -2512,14 +2540,10 @@ fn cg_lane_fill(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
 fn cg_lane_after(move s:CgState, borrow l:CgLanes) -> CgState
   = cg_write(s with { serial=l.state.serial, allocas=l.state.allocas, block=l.state.block, globals=concat(s.globals,l.state.globals) },l.state.text)
 ; The whole total: what the blocks added plus the ordinary loop's total (s.value).
-fn cg_lane_total(move s:CgState, borrow l:CgLanes) -> CgState
+fn cg_lane_total(move s:CgState, borrow l:CgLanes, open:bool) -> CgState
   = if l.ty==n_t_f64() then cg_ins(s,n_t_f64(),concat("fadd reassoc double ",l.total,", ",s.value.operand)) else
-    let rest=cg_ins(s,n_t_i64(),concat("sext i64 ",s.value.operand," to i128")) in
-    let wide=cg_ins(rest,n_t_i64(),concat("add i128 ",l.total,", ",rest.value.operand)) in
-    let low=cg_ins(wide,n_t_i64(),concat("trunc i128 ",wide.value.operand," to i64")) in let result=low.value in
-    let back=cg_ins(low,n_t_i64(),concat("sext i64 ",result.operand," to i128")) in
-    let bad=cg_ins(back,n_t_bool(),concat("icmp ne i128 ",back.value.operand,", ",wide.value.operand)) in
-    cg_arithmetic_guard(bad,"integer overflow") with { value=result }
+    let wide=cg_ins(s,n_t_i64(),concat("add i128 ",l.total,", ",s.value.operand)) in let both=wide.value.operand in
+    if open then wide else cg_sum_fit(wide,both,concat(both,".total"))
 
 ; End checks. The lets and checks at the top of a comprehension or sum body
 ; that are linear in the index (sums, differences and products with at most
@@ -2708,8 +2732,8 @@ fn cg_range_at(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, 
     let body=cg_ends_body(m,fns,inner,s with { text=tx_empty(), globals=tx_empty(), serial=done+4, block=work },n.d,rest,cg_sticky_slot(done)) in
     let sticky=body.pending in let body=body with { pending=tx_empty() } in
     if body.error>=0 then body else if n.kind==n_sum() then
-      let total=cg_sum_range(m,s with { line=n.line },body,range,accumulator,sticky,cg_predicate_count(m,n)) in
-      if lanes then cg_lane_total(total,blocks) else total
+      let total=cg_sum_range(m,s with { line=n.line },body,range,accumulator,sticky,cg_predicate_count(m,n),lanes) in
+      if lanes then cg_lane_total(total,blocks,false) else total
     else if !cg_supported(body.value) then s with { error=id }
     ; An empty array is a constant, like an empty string: nothing to allocate.
     else if cg_range_empty(m,n) then let empty=cg_string(s,tx_empty()) in
@@ -2826,10 +2850,10 @@ fn cg_par_region(borrow m:Mods, borrow fns:Arr i64 _, borrow captured:Arr CgBind
     if body.error>=0 || !cg_supported(body.value) || (!totals && cg_counted(m,body.value)) then
       CgRegion { state=body, ok=false, element=element, code=tx_empty() } else
     let r=if totals then
-        let total=cg_sum_range(m,r with { line=n.line },body,range,accumulator,sticky,cg_predicate_count(m,n)) in
-        let total=if lanes then cg_lane_total(total,blocks) else total in let value=total.value in
-        let at=cg_offset(total,cg_type_of(element),output,"%chunk") in
-        cg_write(at,concat("  store ",cg_typed(value),", ptr ",at.value.operand,", align 8\n"))
+        let total=cg_sum_range(m,r with { line=n.line },body,range,accumulator,sticky,cg_predicate_count(m,n),true) in
+        let total=if lanes then cg_lane_total(total,blocks,true) else total in let value=total.value in
+        let slot=cg_total_type(element) in let at=cg_offset(total,slot,output,"%chunk") in
+        cg_write(at,concat("  store ",slot," ",value.operand,", ptr ",at.value.operand,", align 8\n"))
       else
         let body=cg_own_view(body) in
         let r=r with { serial=body.serial, globals=concat(r.globals,body.globals), allocas=body.allocas } in
@@ -2842,6 +2866,10 @@ fn cg_par_region(borrow m:Mods, borrow fns:Arr i64 _, borrow captured:Arr CgBind
         cg_block(cg_branch(more with { serial=over+1 },more.value.operand,blocks.again,over),over) in
     CgRegion { state=r, ok=true, element=element,
       code=concat("define internal void ",symbol,"(ptr %ctx, i64 %chunk) {\nentry:\n",r.allocas,r.text,"  ret void\n}\n\n") }
+
+; What a chunk of a parallel sum leaves: a chunk's integer total need not fit
+; in an i64 when the whole does, so it is kept in 128 bits.
+fn cg_total_type(borrow element:CgValue) -> Arr u8 _ = if element.ty==n_t_i64() then "i128" else cg_type_of(element)
 
 ; A region whose body cannot be outlined (an unsupported or counted element)
 ; is lowered sequentially, as is everything inside it.
@@ -2889,7 +2917,12 @@ fn cg_par_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let s=s with { serial=if laned.state.serial>region.state.serial then laned.state.serial else region.state.serial, line=n.line,
       globals=concat(s.globals,region.state.globals,if whole then laned.state.globals else tx_empty(),region.code,clone,widest) } in
     ; The count is max(hi-lo, 0); the difference is checked, as the sequential array's length is.
-    let s=cg_integer_arithmetic(s,"sub",hi,lo) in let difference=s.value.operand in
+    ; A sum has no length: an empty range is empty however far apart its bounds are.
+    let s=if !totals then cg_integer_arithmetic(s,"sub",hi,lo) else cg_ins(s,n_t_i64(),concat("sub i64 ",hi,", ",lo)) in let difference=s.value.operand in
+    let s=if !totals then s else
+      let ahead=cg_ins(s,n_t_bool(),concat("icmp sgt i64 ",hi,", ",lo)) in
+      let wrapped=cg_ins(ahead,n_t_bool(),concat("icmp slt i64 ",difference,", 0")) in
+      cg_arithmetic_guard(cg_ins(wrapped,n_t_bool(),concat("and i1 ",ahead.value.operand,", ",wrapped.value.operand)),"integer overflow") in
     let s=cg_ins(s,n_t_bool(),concat("icmp sgt i64 ",hi,", ",lo)) in
     let s=cg_ins(s,n_t_i64(),concat("select i1 ",s.value.operand,", i64 ",difference,", i64 0")) in let count=s.value.operand in
     ; Fewer than 32 turns are one chunk without asking, and are run by a plain
@@ -2905,7 +2938,7 @@ fn cg_par_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let s=cg_block(cg_jump(s,known),known) in
     let s=cg_ins(s,n_t_i64(),concat("phi i64 [ ",few,", %",cg_label(before)," ], [ ",asked_chunks,", %",cg_label(sized)," ]")) in
     let chunks=s.value.operand in
-    let s=cg_ins(s,n_t_i64(),concat("mul i64 ",chunks,", ptrtoint (ptr getelementptr (",cg_type_of(element),", ptr null, i64 1) to i64)")) in
+    let s=cg_ins(s,n_t_i64(),concat("mul i64 ",chunks,", ptrtoint (ptr getelementptr (",if totals then cg_total_type(element) else cg_type_of(element),", ptr null, i64 1) to i64)")) in
     let bytes=s.value.operand in
     let s=if totals then cg_ins(s,n_t_ptr(),concat("call ptr @ax_alloc(i64 ",bytes,")")) else cg_array_allocate(m,s,element,difference) in
     let output=s.value in let pointer=cg_reg(s.serial) in
@@ -2951,9 +2984,17 @@ fn cg_par_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _,
     let header=s.serial in let work=header+1 in let latch=work+1 in let done=latch+1 in
     let range=CgRange { header=header, work=work, latch=latch, done=done, iterator=cg_reg(done+1),
       successor=cg_reg(done+2), lo="0", hi=chunks } in
-    let at=cg_offset(s with { text=tx_empty(), globals=tx_empty(), serial=done+4, block=work },cg_type_of(element),output.operand,range.iterator) in
+    let at=cg_offset(s with { text=tx_empty(), globals=tx_empty(), serial=done+4, block=work },cg_total_type(element),output.operand,range.iterator) in
+    if element.ty==n_t_i64() then
+      let running=cg_reg(done+3) in
+      let term=cg_ins(at,n_t_i64(),concat("load i128, ptr ",at.value.operand,", align 8")) in
+      let added=cg_ins(term,n_t_i64(),concat("add i128 ",running,", ",term.value.operand)) in
+      let head=cg_counted_head(s with { serial=added.serial },range,
+        concat("  ",running," = phi i128 [ 0, %",cg_label(s.block)," ], [ ",added.value.operand,", %",cg_label(latch)," ]\n")) in
+      let ended=cg_counted_tail(cg_write(head with { block=added.block },added.text),range) in
+      cg_sum_fit(cg_write(ended,concat("  call void @ax_free(ptr ",output.operand,", i64 ",bytes,")\n")),running,concat(running,".total")) else
     let term=cg_ins_value(at,element,concat("load ",cg_type_of(element),", ptr ",at.value.operand,", align 8")) in
-    let total=cg_sum_range(m,s,term,range,cg_reg(done+3),tx_empty(),false) in
+    let total=cg_sum_range(m,s,term,range,cg_reg(done+3),tx_empty(),false,false) in
     cg_write(total,concat("  call void @ax_free(ptr ",output.operand,", i64 ",bytes,")\n"))
 
 ; Whether expression id edits the array named name in place on every path: a
@@ -3595,8 +3636,12 @@ fn cg_short(borrow text:Arr u8 _, limit:i64, block_cost:i64) -> bool
 ; The public/owning signature retains its ordinary aggregate parameters.
 ; Use the same parameter spelling for hidden definitions and imports.
 fn cg_input(i:i64) -> Arr u8 _ = concat("%in.",int_text(i))
+; A lent record is never written while the call runs, so noalias holds even
+; when two parameters forward the same slot: LLVM may keep a field in a
+; register across stores to arrays. Every such record has at least
+; cg_indirect_threshold() (64) bytes.
 fn cg_body_parameter(borrow address:Arr u8 _, borrow normal:Arr u8 _) -> Arr u8 _
-  = if len(address)>0 then concat("ptr nocapture readonly ",address) else normal
+  = if len(address)>0 then concat("ptr noalias nocapture nonnull readonly dereferenceable(64) ",address) else normal
 type CgForward = { setup:Arr u8 _, args:Arr u8 _ }
 ; The owning entry of a lending function: it forwards its arguments, then
 ; releases those the lowered body only borrowed.
@@ -3716,6 +3761,70 @@ fn cg_literal_result(borrow m:Mods, id:i64) -> bool
   = let n=md_node(m,id) in n.kind==n_str() ||
     (n.kind==n_if() && cg_literal_result(m,n.b) && cg_literal_result(m,n.c))
 
+; The functions of std:native, whose bodies on x86-64 call the kernels in
+; native_kernels.neo. A kernel trusts its arguments, so what it reads and
+; writes is checked here first. env holds the parameters.
+fn cg_native_owner(borrow m:Mods, id:i64, borrow target:Arr u8 _, borrow name:Arr u8 _) -> bool
+  = str_starts(name,"native_") && str_starts(target,"x86_64-") && len(m.stdlib)>0 &&
+    tx_equal(md_path(m,tx_at(m.owners,id)),pt_join(m.stdlib,"native.neo"))
+fn cg_native_within(move s:CgState, borrow left:Arr u8 _, borrow right:Arr u8 _) -> CgState
+  = cg_arithmetic_guard(cg_ins(s,n_t_bool(),concat("icmp ugt i64 ",left,", ",right)),"native kernel bounds")
+fn cg_native_address(move s:CgState, borrow array:CgValue, borrow at:Arr u8 _) -> CgState
+  = let s=cg_extract(s,array,0,n_t_ptr()) in let s=cg_offset(s,"i8",s.value.operand,at) in
+    cg_ins(s,n_t_i64(),concat("ptrtoint ptr ",s.value.operand," to i64"))
+; The address of byte `at` of array, after which `count` units of 2^shift bytes follow.
+fn cg_native_span(move s:CgState, borrow array:CgValue, borrow at:Arr u8 _, borrow count:Arr u8 _, shift:i64) -> CgState
+  = let s=cg_extract(s,array,1,n_t_i64()) in let size=s.value.operand in let s=cg_native_within(s,at,size) in
+    let s=cg_ins(s,n_t_i64(),concat("sub i64 ",size,", ",at)) in
+    let s=cg_ins(s,n_t_i64(),concat("lshr i64 ",s.value.operand,", ",int_text(shift))) in
+    cg_native_address(cg_native_within(s,count,s.value.operand),array,at)
+fn cg_native_hash(move s:CgState, borrow env:Arr CgBinding _, borrow name:Arr u8 _, borrow result:CgValue) -> CgState
+  = let s=s with { allocas=concat(s.allocas,"  %native.state = alloca [8 x i64], align 16\n") } in
+    let s=loop (i=0, s=s) while i<8
+      next (i+1,let at=cg_offset(s,"i64","%native.state",int_text(i)) in let slot=at.value.operand in
+        cg_write(at,concat("  store i64 ",if i+3<len(env) then cg_binding(env,i+3).value.operand else "0",", ptr ",slot,", align 8\n"))) yield s in
+    let blocks=cg_binding(env,2).value.operand in
+    let s=cg_native_span(s,cg_binding(env,0).value,cg_binding(env,1).value.operand,blocks,if tx_equal(name,"native_sha512") then 7 else 6) in
+    let source=s.value.operand in let s=cg_ins(s,n_t_i64(),"ptrtoint ptr %native.state to i64") in
+    let s=cg_ins(s,n_t_i64(),concat("call i64 @neo_",name,"(i64 ",s.value.operand,", i64 ",source,", i64 ",blocks,")")) in
+    loop (i=0, s=s with { value=result with { operand="poison" } }) while i<8
+      next (i+1,let whole=s.value in let at=cg_offset(s,"i64","%native.state",int_text(i)) in
+        let word=cg_ins(at,n_t_i64(),concat("load i64, ptr ",at.value.operand,", align 8")) in
+        cg_ins_value(word,whole,concat("insertvalue ",cg_typed(whole),", i64 ",word.value.operand,", ",int_text(i)))) yield s
+fn cg_native(borrow m:Mods, move s:CgState, borrow env:Arr CgBinding _, borrow name:Arr u8 _, borrow result:CgValue) -> CgState
+  = let bytes=cg_binding(env,0).value in let one=cg_binding(env,1).value.operand in let two=cg_binding(env,2).value.operand in
+    if tx_equal(name,"native_level") then cg_ins(s,n_t_i64(),"call i64 @neo_native_level()")
+    else if tx_equal(name,"native_sha256") || tx_equal(name,"native_sha1") || tx_equal(name,"native_sha512") || tx_equal(name,"native_md5") then
+      cg_native_hash(s,env,name,result)
+    else if tx_equal(name,"native_p256") then
+      let input=cg_binding(env,2).value in let table=cg_binding(env,1).value in
+      let s=cg_extract(s,table,1,n_t_i64()) in let many=s.value.operand in let s=cg_native_address(s,table,"0") in let from=s.value.operand in
+      let s=cg_extract(s,input,1,n_t_i64()) in let size=s.value.operand in let s=cg_native_address(s,input,"0") in let source=s.value.operand in
+      let s=cg_array_allocate(m,s,cg_value(n_t_u8(),""),"96") in let out=s.value in let s=cg_native_address(s,out,"0") in
+      cg_ins(s,n_t_i64(),concat("call i64 @neo_native_p256(i64 ",bytes.operand,", i64 ",from,", i64 ",many,", i64 ",source,", i64 ",size,
+        ", i64 ",s.value.operand,")")) with { value=out }
+    else if tx_equal(name,"native_crc32") then
+      let s=cg_ins(s,n_t_bool(),concat("icmp ult i64 ",two,", 64")) in let s=cg_arithmetic_guard(s,"native kernel bounds") in
+      let s=cg_native_span(s,bytes,one,two,0) in
+      cg_ins(s,n_t_i64(),concat("call i64 @neo_native_crc32(i64 ",cg_binding(env,3).value.operand,", i64 ",s.value.operand,", i64 ",two,")"))
+    else
+      let encode=tx_equal(name,"native_base64_encode") in let length=if encode then one else two in
+      let s=cg_extract(s,bytes,1,n_t_i64()) in let size=s.value.operand in
+      let s=cg_native_within(s,length,"4611686018427387904") in
+      let s=if !encode then cg_native_within(s,one,size) else
+        ; 32 characters for each 24 bytes: no more than length holds.
+        let s=cg_native_within(s,size,"2305843009213693952") in let s=cg_ins(s,n_t_i64(),concat("udiv i64 ",size,", 24")) in
+        let s=cg_ins(s,n_t_i64(),concat("shl i64 ",s.value.operand,", 5")) in cg_native_within(s,s.value.operand,length) in
+      let s=cg_native_address(s,bytes,"0") in let source=s.value.operand in
+      let s=cg_array_allocate(m,s,cg_value(n_t_u8(),""),length) in let out=s.value in
+      let s=cg_native_address(s,out,"0") in let target=s.value.operand in
+      if encode then cg_ins(s,n_t_i64(),concat("call i64 @neo_native_base64_encode(i64 ",source,", i64 ",size,", i64 ",target,", i64 ",two,")")) with { value=out }
+      else
+        let s=cg_ins(s,n_t_i64(),concat("call i64 @neo_native_base64_decode(i64 ",source,", i64 ",one,", i64 ",target,", i64 ",length,", i64 ",
+          cg_binding(env,3).value.operand,")")) in let count=s.value.operand in
+        let s=cg_ins_value(s,result,concat("insertvalue ",cg_type_of(result)," poison, ",cg_typed(out),", 0")) in
+        cg_ins_value(s,result,concat("insertvalue ",cg_typed(s.value),", i64 ",count,", 1"))
+
 ; par (rg_par_set): an entry calls main's par clone when main has one; any
 ; other function given a non-empty par is lowered as its par clone.
 ; variant: 0 the function, 1 its word copy, 2 its appending copy, 3 its
@@ -3787,7 +3896,8 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
               CgArgs { state=loaded, values=push(a.values,loaded.value) }) yield a in
         let scope=if !looping then sizes.env else
           arr(i in 0..len(sizes.env)) if i<len(bound.values) then cg_binding(sizes.env,i) with { value=cg_arg(bound.values,i) } else cg_binding(sizes.env,i) in
-        let lowered=cg_expr(m,fns,scope,bound.state,f.d) in if lowered.error>=0 then lowered else
+        let lowered=if cg_native_owner(m,id,target,name) then cg_native(m,bound.state,p.env,name,result) else cg_expr(m,fns,scope,bound.state,f.d) in
+        if lowered.error>=0 then lowered else
         let lowered=if !looping then lowered else
           let last=cg_ins(lowered,n_t_i64(),concat("sext i64 ",lowered.value.operand," to i128")) in
           let total=cg_ins(last,n_t_i64(),"load i128, ptr %tail.total, align 16") in
@@ -4421,7 +4531,8 @@ fn cg_program_part(borrow m:Mods, borrow target:Arr u8 _, allocation_stats:bool,
     let text=if str_find(text,"@neo_bytes_scan(").present then concat(text,cg_scan_runtime()) else text in
     let text=if str_find(text,"@neo_sort_small(").present then concat(text,sk_module(str_starts(target,"x86_64-"))) else text in
     let text=if str_find(text,"@neo_esc_put(").present then concat(text,cg_escape_runtime()) else text in
-    let text=concat(text,na_runtime(target,text,partition),na_crypto(target,text),cg_wide_runtime(text,wide),
+    let crypto=na_crypto(target,text) in
+    let text=concat(text,na_runtime(target,text,partition),crypto,nk_module(target,text,crypto),cg_wide_runtime(text,wide),
       if !source_runtime && str_find(text,"call ptr @ax_alloc(").present then "declare ptr @ax_alloc(i64)\n" else "",
       if !source_runtime && str_find(text,"call i64 @ax_serve(").present then "declare i64 @ax_serve(i64, ptr)\n" else "",
       if !source_runtime && str_find(text,"@ax_esc_put(").present then "declare i64 @ax_esc_len(ptr, i64)\ndeclare i64 @ax_esc_put(ptr, ptr, i64)\n" else "") in

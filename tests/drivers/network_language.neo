@@ -147,7 +147,7 @@ effect fn main() -> unit
     let b1=dv_build(tools,pt_join(tools.here,"../fixtures/language_dns.neo"),dns,md_words()) in
     let b2=dv_build(tools,pt_join(tools.here,"../fixtures/language_http.neo"),http,md_words()) in
     let d1=nl_dns(dns,dir,"valid","203.0.113.7") in let d2=nl_dns(dns,dir,"cname","203.0.113.7") in
-    let d3=nl_dns(dns,dir,"id","error:1") in let d4=nl_dns(dns,dir,"question","error:1") in
+    let d3=nl_dns(dns,dir,"id","error:110") in let d4=nl_dns(dns,dir,"question","error:1") in
     let d5=nl_dns(dns,dir,"cycle","error:2") in let d6=nl_dns(dns,dir,"tcp","203.0.113.7") in
     let d7=nl_dns(dns,dir,"tcp-close","error:5") in let d8=nl_dns(dns,dir,"tcp-timeout","error:110") in
     let d9=nl_dns(dns,dir,"timeout","error:110") in
@@ -160,6 +160,11 @@ effect fn main() -> unit
     let h5=nl_http(http,dir,"both","GET","HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",false,0,"0","error:1\n",0) in
     let h6=nl_http(http,dir,"bad-header","GET","HTTP/1.1 200 OK\r\nBad Header: a\r\n\r\n",false,0,"0","error:1\n",0) in
     let h7=nl_http(http,dir,"bad-chunk","GET","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n",false,0,"0","error:1\n",0) in
+    ; Sizes with leading zeros, white space at the end and extensions; then sizes that are none.
+    let h7=nl_http(http,dir,"loose-chunk","GET","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0002 \r\nhe\r\n00000000000000000003 ; a=b\r\nllo\r\n000\r\n\r\n",false,0,"0","200 hello\n",0) in
+    let h7=nl_http(http,dir,"split-chunk","GET","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2 2\r\nhe\r\n0\r\n\r\n",false,0,"0","error:1\n",0) in
+    let h7=nl_http(http,dir,"space-chunk","GET","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 2\r\nhe\r\n0\r\n\r\n",false,0,"0","error:1\n",0) in
+    let h7=nl_http(http,dir,"huge-chunk","GET","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000002\r\nhe\r\n0\r\n\r\n",false,0,"0","error:1\n",0) in
     let h8=nl_http(http,dir,"stream","GET","HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n",false,4194304,"1","200 4194304 534773760\n",0) in
     let g=nl_gate(http,dir) in
     let shown=print_out("PASS HTTP: seven methods, HEAD, fixed/chunked/EOF framing, 1xx, malicious framing, early chunks and 4 MiB streamed through a bounded buffer\n") in

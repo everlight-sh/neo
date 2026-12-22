@@ -1,5 +1,6 @@
 import "std:strings"
 import "std:json"
+import "std:bytesmap"
 
 ; YAML documents as std:json values: the subset that configuration files use.
 ;
@@ -34,41 +35,46 @@ import "std:json"
 ; A line: where it starts, where its text ends once a comment and trailing
 ; spaces are removed (stops), where it ends as written (raws), and how many
 ; spaces it starts with.
-type YLines = { text:Arr u8 _, starts:Arr i64 _, stops:Arr i64 _, raws:Arr i64 _, indents:Arr i64 _, count:i64, tabbed:i64 }
+type YLines = { text:Arr u8 _, starts:Arr i64 _, stops:Arr i64 _, raws:Arr i64 _, indents:Arr i64 _, count:i64 }
 type YNode = { ok:bool, json:Arr u8 _, line:i64, at:i64, message:Arr u8 _ }
 type YFlow = { ok:bool, json:Arr u8 _, upto:i64, message:Arr u8 _ }
-type YCut = { i:i64, mode:i64, cut:i64 }
-type YSplit = { at:i64, starts:Arr i64 _, stops:Arr i64 _, raws:Arr i64 _, indents:Arr i64 _, tabbed:i64 }
-type YMap = { line:i64, col:i64, json:Arr u8 _, keys:Arr u8 _, first:bool, done:bool, ok:bool, at:i64, message:Arr u8 _ }
+type YCut = { i:i64, mode:i64, cut:i64, ready:bool, depth:i64 }
+type YSplit = { at:i64, starts:Arr i64 _, stops:Arr i64 _, raws:Arr i64 _, indents:Arr i64 _ }
+type YMap = { line:i64, col:i64, json:Arr u8 _, keys:BytesMap, first:bool, done:bool, ok:bool, at:i64, message:Arr u8 _ }
 type YText = { i:i64, out:Arr u8 _, ok:bool, closed:bool }
 type YFold = { i:i64, out:Arr u8 _, kind:i64 }
-type YItems = { p:i64, json:Arr u8 _, keys:Arr u8 _, first:bool, done:bool, ok:bool, message:Arr u8 _ }
+type YItems = { p:i64, json:Arr u8 _, keys:BytesMap, first:bool, done:bool, ok:bool, message:Arr u8 _ }
 private fn y_byte(borrow text:Arr u8 n, i:i64) -> i64 = if i>=0 && i<n then i64(text[i]) else -1
 private fn y_at(borrow values:Arr i64 n, i:i64) -> i64 = if i>=0 && i<n then values[i] else 0
 private fn y_space(c:i64) -> bool = c==32 || c==9
 private fn y_skip(borrow text:Arr u8 n, from:i64, end:i64) -> i64 = loop (i=from) while i<end && y_space(y_byte(text,i)) next (i+1) yield i
 private fn y_back(borrow text:Arr u8 n, from:i64, end:i64) -> i64 = loop (i=end) while i>from && y_space(y_byte(text,i-1)) next (i-1) yield i
 ; Where a line's text ends: before a # that starts the text or follows a space, outside quotes.
+; A quote opens a quoted scalar only where a value can start (ready): at the
+; start, after "- " and ": ", and in a flow collection after [ { , and the
+; colon of a quoted key. Anywhere else it is part of a plain scalar.
 private fn y_cut(borrow text:Arr u8 n, from:i64, end:i64) -> i64
-  = let s=loop (s=YCut { i=from, mode=0, cut=-1 }) while s.cut<0 && s.i<end
-      next (let c=y_byte(text,s.i) in
-        if s.mode==1 then s with { i=s.i+1, mode=if c==39 then 0 else 1 } else
-        if s.mode==2 then (if c==92 then s with { i=s.i+2 } else s with { i=s.i+1, mode=if c==34 then 0 else 2 }) else
+  = let s=loop (s=YCut { i=from, mode=0, cut=-1, ready=true, depth=0 }) while s.cut<0 && s.i<end
+      next (let c=y_byte(text,s.i) in let i=s.i+1 in
+        if s.mode==1 then s with { i=i, mode=if c==39 then 0 else 1 } else
+        if s.mode==2 then (if c==92 then s with { i=i+1 } else s with { i=i, mode=if c==34 then 0 else 2 }) else
         if c==35 && (s.i==from || y_space(y_byte(text,s.i-1))) then s with { cut=s.i } else
-        ; A quote opens a quoted scalar only where a value can start.
-        let opens=s.i==from || y_space(y_byte(text,s.i-1)) || y_byte(text,s.i-1)==91 || y_byte(text,s.i-1)==123 || y_byte(text,s.i-1)==44 in
-        s with { i=s.i+1, mode=if opens && c==39 then 1 else if opens && c==34 then 2 else 0 }) yield s in
+        if y_space(c) then s with { i=i } else
+        if s.ready && (c==39 || c==34) then s with { i=i, mode=if c==39 then 1 else 2, ready=false } else
+        let before=y_byte(text,s.i-1) in let gap=i>=end || y_space(y_byte(text,i)) in
+        if (c==91 || c==123) && s.ready then s with { i=i, depth=s.depth+1 } else
+        if (c==93 || c==125) && s.depth>0 then s with { i=i, depth=s.depth-1, ready=false } else
+        s with { i=i, ready=c==44 && s.depth>0 || c==58 && (gap || s.depth>0 && s.i>from && (before==34 || before==39)) || c==45 && s.ready && gap }) yield s in
     y_back(text,from,if s.cut>=0 then s.cut else end)
 private fn y_split(borrow text:Arr u8 n) -> YLines
   = let none=arr(i in 0..0) 0 in
-    let s=loop (s=YSplit { at=if y_byte(text,0)==239 && y_byte(text,1)==187 && y_byte(text,2)==191 then 3 else 0, starts=none, stops=none, raws=none, indents=none, tabbed=-1 }) while s.at<n
+    let s=loop (s=YSplit { at=if y_byte(text,0)==239 && y_byte(text,1)==187 && y_byte(text,2)==191 then 3 else 0, starts=none, stops=none, raws=none, indents=none }) while s.at<n
       next (let end=loop (i=s.at) while i<n && y_byte(text,i)!=10 next (i+1) yield i in
         let raw=if end>s.at && y_byte(text,end-1)==13 then end-1 else end in
         let spaces=loop (i=s.at) while i<raw && y_byte(text,i)==32 next (i+1) yield i in
         let content=y_skip(text,spaces,raw) in let stop=y_cut(text,content,raw) in
-        let tabbed=if s.tabbed<0 && content>spaces && stop>content then len(s.starts) else s.tabbed in
-        YSplit { at=end+1, starts=push(s.starts,s.at), stops=push(s.stops,if stop>spaces then stop else spaces), raws=push(s.raws,raw), indents=push(s.indents,spaces-s.at), tabbed=tabbed }) yield s in
-    YLines { text=str_slice(text,0,n), starts=s.starts, stops=s.stops, raws=s.raws, indents=s.indents, count=len(s.starts), tabbed=s.tabbed }
+        YSplit { at=end+1, starts=push(s.starts,s.at), stops=push(s.stops,if stop>content then stop else spaces), raws=push(s.raws,raw), indents=push(s.indents,spaces-s.at) }) yield s in
+    YLines { text=str_slice(text,0,n), starts=s.starts, stops=s.stops, raws=s.raws, indents=s.indents, count=len(s.starts) }
 private fn y_indent(borrow d:YLines, i:i64) -> i64 = y_at(d.indents,i)
 private fn y_stop(borrow d:YLines, i:i64) -> i64 = y_at(d.stops,i)
 private fn y_start(borrow d:YLines, i:i64) -> i64 = y_at(d.starts,i)
@@ -82,6 +88,9 @@ private fn y_is(borrow text:Arr u8 n, from:i64, end:i64, borrow word:Arr u8 m) -
   = end-from==m && loop (i=0, same=true) while same && i<m next (i+1,y_byte(text,from+i)==y_byte(word,i)) yield same
 private fn y_digit(c:i64) -> bool = c>=48 && c<=57
 private fn y_hex(c:i64) -> i64 = if c>=48 && c<=57 then c-48 else if c>=97 && c<=102 then c-87 else if c>=65 && c<=70 then c-55 else -1
+; Whether the 19 digits at from are more than those of limit.
+private fn y_above(borrow text:Arr u8 n, from:i64, borrow limit:Arr u8 m) -> bool
+  = let at=loop (i=0) while i<m && y_byte(text,from+i)==y_byte(limit,i) next (i+1) yield i in at<m && y_byte(text,from+at)>y_byte(limit,at)
 ; A plain scalar by the core schema, as JSON text.
 private fn y_plain(borrow text:Arr u8 n, from:i64, end:i64) -> YFlow
   = let size=end-from in let c=y_byte(text,from) in
@@ -95,8 +104,9 @@ private fn y_plain(borrow text:Arr u8 n, from:i64, end:i64) -> YFlow
       y_flow_fail("JSON cannot hold .inf or .nan") else
     ; 0x and 0o integers.
     let base=if y_byte(text,from)==48 && y_byte(text,from+1)==120 then 16 else if y_byte(text,from)==48 && y_byte(text,from+1)==111 then 8 else 0 in
-    let based=base>0 && size>2 && size<=17 && loop (i=from+2, fine=true) while fine && i<end next (i+1,let h=y_hex(y_byte(text,i)) in h>=0 && h<base) yield fine in
-    if based then done with { json=int_text(loop (i=from+2, value=0) while i<end next (i+1,check value>=0 && value<1152921504606846976 in value*base+(if y_hex(y_byte(text,i))>0 then y_hex(y_byte(text,i)) else 0)) yield value) } else
+    let based=base>0 && size>2 && loop (i=from+2, fine=true) while fine && i<end next (i+1,let h=y_hex(y_byte(text,i)) in h>=0 && h<base) yield fine in
+    let read=if based then loop (i=from+2, value=0) while value>=0 && i<end next (i+1,let h=y_hex(y_byte(text,i)) in if h<0 || value>(9223372036854775807-h)/base then -1 else check value<=1152921504606846975 in value*base+h) yield value else 0 in
+    if based then done with { json=if read<0 then json_quote(str_slice(text,from,end)) else int_text(read) } else
     ; Decimal: digits, an optional fraction and exponent.
     let whole=loop (i=digits) while i<end && y_digit(y_byte(text,i)) next (i+1) yield i in
     let dotted=y_byte(text,whole)==46 in let fraction=if dotted then loop (i=whole+1) while i<end && y_digit(y_byte(text,i)) next (i+1) yield i else whole in
@@ -107,7 +117,7 @@ private fn y_plain(borrow text:Arr u8 n, from:i64, end:i64) -> YFlow
     if !number then done with { json=json_quote(str_slice(text,from,end)) } else
     let lead=loop (i=digits) while i<whole-1 && y_byte(text,i)==48 next (i+1) yield i in
     if !dotted && !e then
-      (if whole-lead>18 then done with { json=json_quote(str_slice(text,from,end)) } else
+      (if whole-lead>19 || whole-lead==19 && y_above(text,lead,if c==45 then "9223372036854775808" else "9223372036854775807") then done with { json=json_quote(str_slice(text,from,end)) } else
        done with { json=concat(if c==45 then "-" else "",str_slice(text,lead,whole)) }) else
     done with { json=concat(if c==45 then "-" else "",if whole>digits then str_slice(text,lead,whole) else "0",
       if fraction>whole+1 then str_slice(text,whole,fraction) else "",if e then concat("e",str_slice(text,fraction+1,power)) else "") }
@@ -152,14 +162,14 @@ private fn y_pair(borrow text:Arr u8 n, move s:YItems, end:i64, depth:i64) -> YI
     if !key.ok then s with { ok=false, message=key.message } else
     if len(key.message)>0 then s with { ok=false, message=key.message } else
     if str_equal(key.json,"\"<<\"") then s with { ok=false, message="merge keys are not supported" } else
-    if str_find(s.keys,concat("\n",key.json,"\n")).present then s with { ok=false, message=concat("duplicate key ",key.json) } else
+    if bytesmap_get(s.keys,key.json).present then s with { ok=false, message=concat("duplicate key ",key.json) } else
     let after=y_skip(text,key.upto,end) in
     let value=if y_byte(text,after)==58 then y_flow(text,after+1,end,true,depth+1) else YFlow { ok=true, json="null", upto=after, message="" } in
     if !value.ok then s with { ok=false, message=value.message } else
     let q=y_skip(text,value.upto,end) in let d=y_byte(text,q) in
     if q>=end then s with { ok=false, message="a flow mapping is not closed on its line" } else
     if d!=44 && d!=125 then s with { ok=false, message="a flow mapping needs , or } after a value" } else
-    s with { p=q+1, json=concat(s.json,if s.first then "" else ",",key.json,":",value.json), keys=concat(s.keys,key.json,"\n"), first=false, done=d==125 }
+    s with { p=q+1, json=concat(s.json,if s.first then "" else ",",key.json,":",value.json), keys=bytesmap_put(s.keys,key.json,""), first=false, done=d==125 }
 private fn y_element(borrow text:Arr u8 n, move s:YItems, end:i64, depth:i64) -> YItems
   = let p=y_skip(text,s.p,end) in
     if y_byte(text,p)==93 then s with { p=p+1, done=true } else
@@ -177,7 +187,7 @@ private fn y_flow(borrow text:Arr u8 n, at:i64, end:i64, inside:bool, depth:i64)
     if depth>100 then y_flow_fail("nested more than 100 deep") else
     if p>=end then YFlow { ok=true, json="null", upto=p, message="" } else
     if c==91 || c==123 then
-      (let s=loop (s=YItems { p=p+1, json="", keys="\n", first=true, done=false, ok=true, message="" }) while s.ok && !s.done
+      (let s=loop (s=YItems { p=p+1, json="", keys=bytesmap_empty(0,0), first=true, done=false, ok=true, message="" }) while s.ok && !s.done
          next (if c==91 then y_element(text,s,end,depth) else y_pair(text,s,end,depth)) yield s in
        if !s.ok then y_flow_fail(s.message) else YFlow { ok=true, json=concat(if c==91 then "[" else "{",s.json,if c==91 then "]" else "}"), upto=s.p, message="" }) else
     if c==34 || c==39 then y_quoted(text,p,end) else
@@ -213,12 +223,14 @@ private fn y_block(borrow d:YLines, i:i64, p:i64, parent:i64) -> YNode
     let filled=loop (j=last) while j>i+1 && y_at(d.raws,j-1)<=y_start(d,j-1)+y_indent(d,j-1) next (j-1) yield j in
     let short=loop (j=i+1, bad=-1) while bad<0 && j<filled next (j+1,if y_at(d.raws,j)>y_start(d,j)+y_indent(d,j) && y_indent(d,j)<indent then j else -1) yield bad in
     if short>=0 then y_fail(short,"a block scalar line is indented less than its first line") else
-    ; kind of the line before: 0 none, 1 text, 2 empty, 3 text that starts with a space.
+    ; kind of the line before: 0 none, 1 text, 2 empty, 3 text that starts with a
+    ; space, 4 empty after a text line, whose own line end is folded away unless
+    ; a line that starts with a space follows.
     let body=loop (s=YFold { i=i+1, out="", kind=0 }) while s.i<filled
       next (let from=y_start(d,s.i)+indent in let to=y_at(d.raws,s.i) in
         let line=if to>from then str_slice(d.text,from,to) else "" in
-        let kind=if len(line)==0 then 2 else if y_space(y_byte(line,0)) then 3 else 1 in
-        let join=if s.kind==0 then "" else if !folded then "\n" else if s.kind==1 && kind==1 then " " else if s.kind==1 && kind==2 then "" else "\n" in
+        let kind=if len(line)==0 then (if s.kind==1 || s.kind==4 then 4 else 2) else if y_space(y_byte(line,0)) then 3 else 1 in
+        let join=if s.kind==0 then "" else if !folded then "\n" else if s.kind==1 && kind==1 then " " else if s.kind==1 && kind==4 then "" else if s.kind==4 && kind==3 then "\n\n" else "\n" in
         YFold { i=s.i+1, out=concat(s.out,join,line), kind=kind }) yield s in
     let text=if filled<=i+1 then (if chomp==43 then loop (j=filled, out="") while j<last next (j+1,concat(out,"\n")) yield out else "") else
       if chomp==45 then body.out else if chomp==43 then loop (j=filled, out=concat(body.out,"\n")) while j<last next (j+1,concat(out,"\n")) yield out else concat(body.out,"\n") in
@@ -233,42 +245,46 @@ private fn y_entry(borrow d:YLines, move s:YMap, depth:i64) -> YMap
   = let i=if s.first then s.line else y_next(d,s.line) in let col=s.col in
     if !s.first && (i>=d.count || y_indent(d,i)<col) then s with { done=true } else
     if !s.first && y_indent(d,i)>col then s with { ok=false, at=i, message="a line is indented more than the mapping it is in" } else
-    let a=y_start(d,i)+col in let e=y_stop(d,i) in let k=y_key_end(d.text,a,e) in
+    let a=y_start(d,i)+col in let e=y_stop(d,i) in
+    if y_byte(d.text,a)==9 then s with { ok=false, at=i, message="tabs cannot indent a line" } else
+    let k=y_key_end(d.text,a,e) in
     if k<0 then (if y_dash(d,a,e) || y_is(d.text,a,e,"---") || y_is(d.text,a,e,"...") then s with { done=true } else s with { ok=false, at=i, message="expected key: value" }) else
     let c=y_byte(d.text,a) in
     if len(y_unsupported(c))>0 then s with { ok=false, at=i, message=y_unsupported(c) } else
     if c==63 && y_space(y_byte(d.text,a+1)) then s with { ok=false, at=i, message="complex keys are not supported" } else
     let key=if c==34 || c==39 then y_quoted(d.text,a,k).json else json_quote(str_slice(d.text,a,y_back(d.text,a,k))) in
     if str_equal(key,"\"<<\"") then s with { ok=false, at=i, message="merge keys are not supported" } else
-    if str_find(s.keys,concat("\n",key,"\n")).present then s with { ok=false, at=i, message=concat("duplicate key ",key) } else
+    if bytesmap_get(s.keys,key).present then s with { ok=false, at=i, message=concat("duplicate key ",key) } else
     let v=y_skip(d.text,k+1,e) in let m=y_byte(d.text,v) in
     let value=if v>=e then y_below(d,i,col,true,depth) else
       if m==124 || m==62 then y_block(d,i,v,col) else
       (let f=y_flow(d.text,v,e,false,depth+1) in
        if !f.ok then y_fail(i,f.message) else if y_skip(d.text,f.upto,e)<e then y_fail(i,"unexpected text after a value") else y_done(f.json,i+1)) in
     if !value.ok then s with { ok=false, at=value.at, message=value.message } else
-    s with { line=value.line, json=concat(s.json,if s.first then "" else ",",key,":",value.json), keys=concat(s.keys,key,"\n"), first=false }
+    s with { line=value.line, json=concat(s.json,if s.first then "" else ",",key,":",value.json), keys=bytesmap_put(s.keys,key,""), first=false }
 private fn y_mapping(borrow d:YLines, i:i64, col:i64, depth:i64) -> YNode
-  = let s=loop (s=YMap { line=i, col=col, json="", keys="\n", first=true, done=false, ok=true, at=0, message="" }) while s.ok && !s.done next (y_entry(d,s,depth)) yield s in
+  = let s=loop (s=YMap { line=i, col=col, json="", keys=bytesmap_empty(0,0), first=true, done=false, ok=true, at=0, message="" }) while s.ok && !s.done next (y_entry(d,s,depth)) yield s in
     if !s.ok then y_fail(s.at,s.message) else y_done(concat("{",s.json,"}"),s.line)
 private fn y_item(borrow d:YLines, move s:YMap, depth:i64) -> YMap
   = let i=if s.first then s.line else y_next(d,s.line) in let col=s.col in
     if !s.first && (i>=d.count || y_indent(d,i)<col) then s with { done=true } else
     if !s.first && y_indent(d,i)>col then s with { ok=false, at=i, message="a line is indented more than the sequence it is in" } else
     let a=y_start(d,i)+col in let e=y_stop(d,i) in
+    if y_byte(d.text,a)==9 then s with { ok=false, at=i, message="tabs cannot indent a line" } else
     if !y_dash(d,a,e) then s with { done=true } else
     let v=y_skip(d.text,a+1,e) in
     let value=if v>=e then y_below(d,i,col,false,depth) else y_node(d,i,v-y_start(d,i),col,depth+1) in
     if !value.ok then s with { ok=false, at=value.at, message=value.message } else
     s with { line=value.line, json=concat(s.json,if s.first then "" else ",",value.json), first=false }
 private fn y_sequence(borrow d:YLines, i:i64, col:i64, depth:i64) -> YNode
-  = let s=loop (s=YMap { line=i, col=col, json="", keys="", first=true, done=false, ok=true, at=0, message="" }) while s.ok && !s.done next (y_item(d,s,depth)) yield s in
+  = let s=loop (s=YMap { line=i, col=col, json="", keys=bytesmap_empty(0,0), first=true, done=false, ok=true, at=0, message="" }) while s.ok && !s.done next (y_item(d,s,depth)) yield s in
     if !s.ok then y_fail(s.at,s.message) else y_done(concat("[",s.json,"]"),s.line)
 ; The node that begins on line i at column col; its later lines are indented
 ; by col. parent is the indentation of the mapping or sequence it is in.
 private fn y_node(borrow d:YLines, i:i64, col:i64, parent:i64, depth:i64) -> YNode
   = let a=y_start(d,i)+col in let e=y_stop(d,i) in let c=y_byte(d.text,a) in
     if depth>100 then y_fail(i,"nested more than 100 deep") else
+    if c==9 then y_fail(i,"tabs cannot indent a line") else
     if y_dash(d,a,e) then y_sequence(d,i,col,depth) else
     if c==124 || c==62 then y_block(d,i,a,parent) else
     if len(y_unsupported(c))>0 then y_fail(i,y_unsupported(c)) else
@@ -279,8 +295,7 @@ private fn y_node(borrow d:YLines, i:i64, col:i64, parent:i64, depth:i64) -> YNo
 private fn y_error(line:i64, message:Arr u8 _) -> JsonResult
   = JsonResult { ok=false, value=json_none().value, error=Error { code=1, message=message, position=line+1 } }
 private fn y_document(borrow d:YLines) -> JsonResult
-  = if d.tabbed>=0 then y_error(d.tabbed,"tabs cannot indent a line") else
-    ; Directives, then an optional --- line.
+  = ; Directives, then an optional --- line.
     let first=loop (i=y_next(d,0)) while i<d.count && y_byte(d.text,y_start(d,i))==37 next (y_next(d,i+1)) yield i in
     let marked=first<d.count && y_indent(d,first)==0 && y_is(d.text,y_start(d,first),y_stop(d,first),"---") in
     if first<d.count && !marked && y_indent(d,first)==0 && y_stop(d,first)-y_start(d,first)>3 && y_is(d.text,y_start(d,first),y_start(d,first)+4,"--- ") then
@@ -292,6 +307,7 @@ private fn y_document(borrow d:YLines) -> JsonResult
     let j=y_next(d,node.line) in
     if j>=d.count then json_parse(node.json) else
     let a=y_start(d,j)+y_indent(d,j) in let e=y_stop(d,j) in
+    if y_byte(d.text,a)==9 then y_error(j,"tabs cannot indent a line") else
     if y_indent(d,j)==0 && y_is(d.text,a,e,"...") then (if y_next(d,j+1)>=d.count then json_parse(node.json) else y_error(y_next(d,j+1),"more than one document is not supported")) else
     if y_indent(d,j)==0 && (y_is(d.text,a,e,"---") || (e-a>3 && y_is(d.text,a,a+4,"--- "))) then y_error(j,"more than one document is not supported") else
     if y_indent(d,j)>0 then y_error(j,"a line is indented more than the value before it (values that continue on a following line are not supported)") else

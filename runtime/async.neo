@@ -111,7 +111,11 @@ effect fn rt_fiber_spawn(callback:ptr,capture:Arr u8 n,deadline:i64)->i64
     let bytes=ax_alloc(if n<1 then 1 else n) in let copied=memcpy(bytes,data(capture),n) in
     let a=store_ptr(job,192,stack) in let b=store_ptr(job,208,callback) in let c=store_ptr(job,216,bytes) in let d=store_i64(job,224,n) in
     let e=store_i64(job,280,deadline) in let f=store_i64(job,256,-1) in
-    let token=rt_handle_new(ptr_to_i64(job),22) in let g=store_i64(job,304,token) in let h=store_i64(job,248,1) in
+    let token=rt_handle_new(ptr_to_i64(job),22) in
+    ; Not admitted: the caller is told so, and the task must not run.
+    if token<0 then let returned=rt_fiber_stack_keep(stack) in let released=ax_release(bytes) in
+      let undone=memset(job,i32(0),384) in let hinted=store_i64(extra,16,slot) in token else
+    let g=store_i64(job,304,token) in let h=store_i64(job,248,1) in
     let init=fiber_init(job,ptr_add(stack,1114112),addr(rt_fiber_entry),job) in
     let expanded=if slot+1>rt_fiber_limit() then store_i64(runtime_state(),1992,slot+1) else noop() in
     let captured=store_i64(runtime_state(),1824,load_i64(runtime_state(),1824)+n) in

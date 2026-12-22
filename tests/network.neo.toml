@@ -56,6 +56,13 @@ stdout = "P-256 ECDH/ECDSA vs RFC 6979 and Go: 95 cases OK\n"
 timeout = 300
 
 [[test]]
+name = "p256-scalars"
+file = "fixtures/p256_scalars.neo"
+stdin-file = "vectors/p256_scalars.in"
+stdout = "scalars 159 bad 0\nkeys c72fe3f2dfe3b10f7dd8f9d0817b3c5dc188f2e32964728f8836746722e35aaf\necdh 87a7fd24eb38d6017bd5374eb72c37afe14e9d13b10d7f0e69b8ae64ac54d72e\nsigned c40c729b4d7e1ec019b388154ddb1e42003aa50e6c079c552c8e40ce7ade3380\n"
+timeout = 120
+
+[[test]]
 name = "p384-field-ecdsa"
 file = "drivers/p384_language.neo"
 stdout = "P-384 field/order Montgomery records: 1 cases OK\nP-384/P-256 public keys and ECDSA vs Go: 3 cases OK\n"
@@ -584,7 +591,7 @@ timeout = 300
 [[test]]
 name = "http2-server"
 file = "drivers/http2_server_language.neo"
-stdout = "PASS Go net/http, cleartext: 60 requests at once, 700000 bytes up, 5000000 bytes down, HEAD, 204, 404, 413 past the body limit, responses out of order, a WebRequest handler\nPASS Go net/http over TLS with ALPN h2: the same\nPASS curl: GET with prior knowledge, POST over TLS\nPASS frames by hand: SETTINGS and PING, CONTINUATION, padding, priority, trailers, malformed requests reset, a cancelled stream, stream and connection flow control both ways, 100 streams and the 101st refused\nPASS connection errors end with GOAWAY: no preface, an oversized frame, a WINDOW_UPDATE of zero, a server stream id, a stream id going backwards, a frame inside a header block, an undecodable header block\n"
+stdout = "PASS Go net/http, cleartext: 60 requests at once, 700000 bytes up, 5000000 bytes down, HEAD, 204, 404, 413 past the body limit, responses out of order, a WebRequest handler\nPASS Go net/http over TLS with ALPN h2: the same\nPASS curl: GET with prior knowledge, POST over TLS\nPASS frames by hand: SETTINGS and PING, CONTINUATION, padding, priority, trailers, malformed requests reset, a cancelled stream, stream and connection flow control both ways, 100 streams and the 101st refused\nPASS header fields that would add a line, and a header block in endless pieces\nPASS connection errors end with GOAWAY: no preface, an oversized frame, a WINDOW_UPDATE of zero, a server stream id, a stream id going backwards, a frame inside a header block, an undecodable header block\n"
 timeout = 300
 
 # h2_mux_language: multiplexed HTTP/2 streams (http2_start, http2_next,
@@ -647,3 +654,16 @@ timeout = 120
 name = "net-send-cancel-deadline"
 file = "fixtures/net_send_cancel.neo"
 stdout = "send checks OK\n"
+
+[[test]]
+name = "ref-values-equality"
+file = "fixtures/ref_values/equality.neo"
+stdout = "6\n"
+
+# Name constraints of CAs and chains served out of order.
+[[test]]
+name = "x509-constraints"
+file = "drivers/network_vectors.neo"
+args = ["fixtures/x509_web.neo", "vectors/x509_constraints/x509.in", "X.509 name constraints and chain order"]
+stdout = "X.509 name constraints and chain order: 18 cases OK\n"
+timeout = 300

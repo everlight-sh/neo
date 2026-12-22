@@ -46,14 +46,15 @@ effect fn rt_async_cancel(fd:i64)->unit
     if index==count then noop() else rt_async_remove(load_ptr(active,index*8))
 effect fn rt_async_register(callback:ptr,capture:Arr u8 n,wake:i64,deadline:i64)->i64
   = let state=load_ptr(runtime_state(),1616) in let now=rt_clock_ns()/1000000 in
-    if state==null() || load_i64(runtime_state(),1680)%2!=1 || n>16384 || wake<now || deadline<wake || deadline-now>120000 || load_i64(runtime_state(),1640)>=2048 then -22 else
+    if state==null() || load_i64(runtime_state(),1680)%2!=1 || n>16384 || wake<0 || deadline<wake || deadline<now || deadline-now>120000 || load_i64(runtime_state(),1640)>=2048 then -22 else
     if load_i64(state,48)==2 then -16 else
     let jobs=rt_async_jobs() in let slot=load_i64(runtime_state(),1968) in
     if slot>=2048 then -11 else let job=ptr_add(jobs,slot*176) in
     let popped=store_i64(runtime_state(),1968,load_i64(job,8)) in
     let bytes=ax_alloc(if n<1 then 1 else n) in let copied=memcpy(bytes,data(capture),n) in
     let a=store_i64(job,0,load_i64(state,0)) in let b=store_ptr(job,8,callback) in let c=store_ptr(job,16,bytes) in let d=store_i64(job,24,n) in
-    let e=store_i64(job,32,wake) in let f=store_i64(job,40,deadline) in let owner=store_ptr(job,48,state) in
+    ; "Now" by the handler's own clock can already be past.
+    let e=store_i64(job,32,if wake<now then now else wake) in let f=store_i64(job,40,deadline) in let owner=store_ptr(job,48,state) in
     let watch=store_ptr(job,56,null()) in let expected=store_i64(job,64,0) in let ready=store_i64(job,72,0) in
     let cleared=memset(ptr_add(job,80),i32(0),96) in let index=load_i64(runtime_state(),1640) in
     let placed=store_ptr(load_ptr(runtime_state(),1960),index*8,job) in let position=store_i64(job,144,index) in

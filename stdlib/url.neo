@@ -1,19 +1,38 @@
 import "std:http"
-fn url_unreserved(c:i64) -> bool = c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==46 || c==95 || c==126
+; Letters, digits and "-._~", as one bit for each character below 128.
+fn url_unreserved(c:i64) -> bool
+  = c>=0 && c<128 && bit_and(shift_right(if c<64 then 288054454291267584 else 5188146764422578174,bit_and(c,63)),1)==1
 private fn url_digit(c:i64) -> i64 = if c>=48 && c<=57 then c-48 else if c>=65 && c<=70 then c-55 else if c>=97 && c<=102 then c-87 else -1
+; The end of the run of unreserved characters from byte `from`.
+private fn url_plain_end(borrow bytes:Arr u8 n,from:i64) -> i64
+  = loop(i=from) while i<n && url_unreserved(byte_read_le(bytes,i,1)) next(i+1) yield i
 fn url_encode(bytes:Arr u8 n,form:bool) -> Arr u8 _
-  = let hex="0123456789ABCDEF" in loop(i=0,out="") while i<n next(i+1,
-      check i>=0 && i<n in let c=i64(bytes[i]) in
-      if url_unreserved(c) then concat(out,str_slice(bytes,i,i+1)) else if form && c==32 then concat(out,"+") else
-        let high=c/16 in let low=c%16 in check high>=0 && high<16 && low>=0 && low<16 in concat(out,"%",arr(k in 0..2) if k==0 then hex[high] else hex[low])) yield out
+  = let hex="0123456789ABCDEF" in let first=url_plain_end(bytes,0) in
+    loop(i=first,out=str_slice(bytes,0,first)) while i<n next(url_plain_end(bytes,i+1),
+      let c=byte_read_le(bytes,i,1) in let run=str_slice(bytes,i+1,url_plain_end(bytes,i+1)) in
+      if form && c==32 then concat(out,"+",run) else
+        concat(out,"%",arr(k in 0..2) u8(byte_read_le(hex,if k==0 then c/16 else c%16,1)),run)) yield out
+private type UrlDecoding = { at:i64,out:Arr u8 _,size:i64,valid:bool }
+; The top bit of every byte of word that equals the byte `repeated` holds eight times.
+private inline fn url_equal(word:i64,repeated:i64) -> i64
+  = let x=bit_xor(word,repeated) in
+    bit_xor(bit_and(bit_or(wrapping_add(bit_and(x,9187201950435737471),9187201950435737471),x),-9187201950435737472),-9187201950435737472)
+; Eight characters at a time where none is a "%", else one character or escape.
+; The text never grows, so what is read ahead of `at` is room to write.
+private fn url_decode_step(move s:UrlDecoding,borrow bytes:Arr u8 n,form:bool) -> UrlDecoding
+  = let i=s.at in let word=if i+8<=n then byte_read_le(bytes,i,8) else 2676586395008836901 in
+    if url_equal(word,2676586395008836901)==0 then
+      let plus=if form then wrapping_mul(shift_right(url_equal(word,3110627432037296939),7),11) else 0 in
+      UrlDecoding { at=i+8,out=byte_write_le(s.out,s.size,bit_xor(word,plus),8),size=s.size+8,valid=true }
+    else let c=byte_read_le(bytes,i,1) in if c!=37 then
+      UrlDecoding { at=i+1,out=byte_write_le(s.out,s.size,if form && c==43 then 32 else c,1),size=s.size+1,valid=true }
+    else let high=url_digit(str_byte(bytes,i+1)) in let low=url_digit(str_byte(bytes,i+2)) in
+      if high<0 || low<0 then s with { at=i+3,valid=false } else
+      UrlDecoding { at=i+3,out=byte_write_le(s.out,s.size,high*16+low,1),size=s.size+1,valid=true }
 fn url_decode(bytes:Arr u8 n,form:bool) -> BytesResult
-  = loop(i=0,out="",valid=true) while valid && i<n next(i+(if str_byte(bytes,i)==37 then 3 else 1),
-      let c=str_byte(bytes,i) in if c==37 then
-        let high=url_digit(str_byte(bytes,i+1)) in let low=url_digit(str_byte(bytes,i+2)) in
-        if high<0 || low<0 then out else concat(out,arr(k in 0..1) u8(high*16+low)) else
-        concat(out,arr(k in 0..1) u8(if form && c==43 then 32 else c)),
-      str_byte(bytes,i)!=37 || url_digit(str_byte(bytes,i+1))>=0 && url_digit(str_byte(bytes,i+2))>=0)
-    yield if valid then bytes_ok(out) else bytes_error(22,"malformed percent escape",i)
+  = let s=loop(s=UrlDecoding { at=0,out=arr(i in 0..n) u8(0),size=0,valid=true }) while s.valid && s.at<n next(url_decode_step(s,bytes,form)) yield s in
+    if !s.valid then bytes_error(22,"malformed percent escape",s.at) else
+    if s.size==n then bytes_ok(s.out) else bytes_ok(str_slice(s.out,0,s.size))
 
 ; Strict HTTP URL decomposition for protocol clients. ASCII DNS/IPv4 hosts;
 ; credentials and IPv6 literals are rejected. Fragments are never transmitted.
@@ -23,7 +42,7 @@ fn url_parse_http(value:Arr u8 n)->HTTPURL
     let secure=str_equal(scheme,"https") in let start=if mark.present then mark.value+3 else n in
     let end=loop(i=start) while i<n && str_byte(value,i)!=47 && str_byte(value,i)!=63 && str_byte(value,i)!=35 next(i+1) yield i in
     let authority=str_slice(value,start,end) in let colon=str_find(authority,":") in let host=http_lower(if colon.present then str_slice(authority,0,colon.value) else authority) in
-    let port=if colon.present then int_parse(str_slice(authority,colon.value+1,len(authority))) else int_ok(if secure then 443 else 80) in
+    let port=if colon.present then (if url_digit(str_byte(authority,colon.value+1))>=0 then int_parse(str_slice(authority,colon.value+1,len(authority))) else int_error(22,"invalid port",colon.value+1)) else int_ok(if secure then 443 else 80) in
     let fragment=str_find(str_slice(value,end,n),"#") in let target=str_slice(value,end,if fragment.present then end+fragment.value else n) in let target=if len(target)==0 then "/" else if str_starts(target,"?") then concat("/",target) else target in
     let valid=n>0 && n<=8192 && (secure || str_equal(scheme,"http")) && len(host)>0 && len(host)<=253 && port.ok && port.value>0 && port.value<65536 &&
       loop(i=0,ok=true) while ok && i<len(host) next(i+1,let c=str_byte(host,i) in c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==46) yield ok in

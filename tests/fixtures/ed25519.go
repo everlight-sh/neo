@@ -9,6 +9,9 @@ import (
 
 func main() {
 	sizes := []int{0, 1, 2, 31, 32, 33, 63, 64, 65, 127, 200, 1000}
+	for k := 0; k < 188; k++ {
+		sizes = append(sizes, k%131)
+	}
 	sum := sha256.New()
 	for c, size := range sizes {
 		seed := make([]byte, 32)

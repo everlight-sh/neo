@@ -48,6 +48,16 @@ fn blocks() -> Arr u8 _
       reads("block in sequence","- |\n  a\n  b\n- >\n  c\n  d\n","[\"a\\u000ab\\u000a\",\"c d\\u000a\"]"),
       reads("empty block","a: |\nb: 1\n","{\"a\":\"\",\"b\":1}"),
       reads("block at the end without a line end","a: |\n  x","{\"a\":\"x\\u000a\"}"))
+fn many(from:i64,end:i64) -> Arr u8 _
+  = loop (i=from, out="") while i<end next (i+1,concat(out,"k",int_text(i),": ",int_text(i),"\n")) yield out
+fn later() -> Arr u8 _
+  = concat(
+      reads("apostrophe inside a plain scalar","a: rock 'n roll # tune\nb: say \"hi # there\nc: [it 's, x] # y\n","{\"a\":\"rock 'n roll\",\"b\":\"say \\\"hi\",\"c\":[\"it 's\",\"x\"]}"),
+      reads("quoted after a quoted key","a: {\"k\":\"x # y\"} # z\n- : 1\n","{\"a\":{\"k\":\"x # y\"},\"-\":1}"),
+      reads("tabs in a block scalar","a: |\n  one\n  \ttwo\nb: 1\n","{\"a\":\"one\\u000a\\u0009two\\u000a\",\"b\":1}"),
+      reads("folded blank before an indented line","a: >\n  one\n\n    two\n  three\n","{\"a\":\"one\\u000a\\u000a  two\\u000athree\\u000a\"}"),
+      reads("largest integers","- 9223372036854775807\n- -9223372036854775808\n- 9223372036854775808\n- 0x7fffffffffffffff\n- 0x8000000000000000\n- 1000000000000000000\n- 0o777777777777777777777\n",
+        "[9223372036854775807,-9223372036854775808,\"9223372036854775808\",9223372036854775807,\"0x8000000000000000\",1000000000000000000,9223372036854775807]"))
 fn errors() -> Arr u8 _
   = concat(
       refuses("duplicate","a: 1\nb: 2\na: 3\n",3,"duplicate key \"a\""),
@@ -70,9 +80,11 @@ fn errors() -> Arr u8 _
       refuses("infinity","a: .inf\n",1,"inf"),
       refuses("block marks","a: | text\n",1,"marks"),
       refuses("block indentation","a: |\n    x\n  y\n",3,"indented less"),
+      refuses("tab under a mapping","a: 1\n\tb: 2\n",2,"tabs"),
+      refuses("duplicate among many",concat(many(0,300),"k150: 1\n"),301,"duplicate key \"k150\""),
       refuses("not utf8","a: \xff\n",1,"UTF-8"))
 effect(fs) fn main() -> unit
-  = let failed=concat(scalars(),blocks(),errors()) in
+  = let failed=concat(scalars(),blocks(),later(),errors()) in
     let config=yaml_parse("service:\n  name: api\n  replicas: 3\n  ports: [80, 443]\n") in
     let service=json_get(config.value,"service") in let replicas=json_get(service.value,"replicas") in
     let read=config.ok && service.present && replicas.present && json_int(replicas.value).value==3 in

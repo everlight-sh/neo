@@ -226,9 +226,17 @@ effect fn rt_uring_send (d : ptr, state : ptr, index : i64) -> unit
     rt_uring_push(d, 26, load_i64(state, 0), ptr_to_i64(ptr_add(load_ptr(state, 24), sent)),
       load_i64(state, 32) - sent, 16384, 3 + index * 2)
 
+; A batch ends after 64 requests. When their replies all went out directly
+; (rt_send_now) no send will complete and come back for the requests that are
+; still buffered, so the next batches follow here.
+effect fn rt_uring_rest (state : ptr, handler : ptr) -> unit
+  = let batches = loop (n = 0) while load_i64(state, 0) >= 0 && load_i64(state, 48) == 0 && load_i64(state, 32) == 0 && load_i64(state, 56) == 1
+      next (let prepared = rt_prepare(state, handler) in n + 1) yield n in noop()
+
 ; Renders every complete buffered request, then sends the responses or reads more.
 effect fn rt_uring_continue (d : ptr, state : ptr, handler : ptr, index : i64) -> unit
   = let prepared = if load_i64(state, 16) > 0 then rt_prepare(state, handler) else noop() in
+    let rest = rt_uring_rest(state, handler) in
     if load_i64(state, 0) < 0 then noop()
     else if load_i64(state, 48) == 2 then rt_uring_handoff(d, ptr_add(load_ptr(d, 144), index * 16), state, index)
     else if load_i64(state, 32) > 0 then rt_uring_send(d, state, index)
@@ -312,12 +320,14 @@ effect fn rt_uring_handoff (d : ptr, meta : ptr, state : ptr, index : i64) -> un
 ; receiving.
 effect fn rt_uring_next (d : ptr, meta : ptr, state : ptr, handler : ptr, index : i64) -> unit
   = let prepared = if load_i64(state, 16) > 0 && load_i64(state, 48) < 4 then rt_prepare(state, handler) else noop() in
+    let rest = rt_uring_rest(state, handler) in
     rt_uring_after_prepare(d, meta, state, index)
 
 effect fn rt_uring_after_prepare (d : ptr, meta : ptr, state : ptr, index : i64) -> unit
   = if load_i64(state, 0) < 0 then rt_uring_retire(d, meta, index)
     else if load_i64(state, 48) == 2 then rt_uring_handoff(d, meta, state, index)
     else if load_i64(state, 32) > 0 then rt_uring_send_armed(d, meta, state, index)
+    else if bit_and(load_i64(meta, 8), 16) != 0 then rt_uring_close(d, meta, state, index)
     else if bit_and(load_i64(meta, 8), 5) == 0 then rt_uring_arm(d, meta, state, index) else noop()
 
 ; Appends from source while the input can grow; the bytes left, or -1 when the
@@ -352,6 +362,7 @@ effect fn rt_uring_received (d : ptr, meta : ptr, state : ptr, handler : ptr, in
         let stamped = rt_http_received(state, 0) in
         let parsed = rt_prepare_from(state, handler, source, result, load_i64(d, 176) > 1) in
         let given = rt_uring_provide(load_ptr(d, 104), d, bid) in
+        let rest = rt_uring_rest(state, handler) in
         rt_uring_after_prepare(d, meta, state, index))
       else if !rt_uring_take(d, state, bid, result) then rt_uring_close(d, meta, state, index)
       else if load_i64(state, 48) == 4 then
@@ -362,6 +373,9 @@ effect fn rt_uring_received (d : ptr, meta : ptr, state : ptr, handler : ptr, in
     ; again once nothing is being sent.
     else if result == 0 - 105 || result == 0 - 4 || result == 0 - 11 || result == 0 - 125 then
       (if sending then noop() else rt_uring_next(d, meta, state, handler, index))
+    ; The client has finished sending (flag 16) but reads on: the requests it
+    ; sent before are answered first.
+    else if result == 0 && sending && load_i64(state, 48) == 0 then store_i64(meta, 8, bit_or(load_i64(meta, 8), 16))
     else rt_uring_close(d, meta, state, index)
 
 effect fn rt_uring_sent (d : ptr, meta : ptr, state : ptr, handler : ptr, index : i64, result : i64) -> unit
@@ -405,7 +419,7 @@ effect fn rt_uring_ready (d : ptr, states : ptr, n : i64, handler : ptr, control
             let stepped = if bit_and(token, 4095) >= 2048 then rt_fiber_notify(token)
               else if token == 1026 then rt_http_shutdown_signal(control, load_i64(runtime_state(), 1696) - 1)
               else let index = rt_http_token_index(token) in
-                if index < 0 || index >= n then ax_trap(data("invalid epoll token\0")) else
+                if index < 0 || index >= n then noop() else
                   let state = ptr_add(states, index * 128) in
                   ; Only a connection that was handed over: a closed one's socket can
                   ; outlive it in a forked child, and its slot may be in the ring again.

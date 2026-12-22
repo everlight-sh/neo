@@ -1808,3 +1808,47 @@ file = "fixtures/test_closures/missing_effect.neo"
 reject = true
 exit = 1
 diagnostic = "missing effect capabilities: fs"
+
+# Integer totals are formed in 128 bits and checked once, sequentially, in lanes and by several threads.
+[[test]]
+name = "sum-totals"
+file = "fixtures/test_totals/totals.neo"
+args = ["-9223372036854775807", "9223372036854775807", "2305843009213693952"]
+env.NEO_THREADS = "1"
+stdout = "11009040\n"
+
+[[test]]
+name = "sum-totals-threads"
+file = "fixtures/test_totals/totals.neo"
+args = ["-9223372036854775807", "9223372036854775807", "2305843009213693952"]
+env.NEO_THREADS = "4"
+stdout = "11009040\n"
+
+[[test]]
+name = "sum-total-too-big"
+file = "fixtures/test_totals/too_big.neo"
+exit = 1
+env.NEO_THREADS = "1"
+stdout = ""
+stderr = "neo: trap: integer overflow at main:2\n"
+
+[[test]]
+name = "with-field-twice"
+file = "fixtures/test_totals/with_twice.neo"
+reject = true
+exit = 1
+diagnostic = "field a is set twice"
+
+[[test]]
+name = "loop-state-twice"
+file = "fixtures/test_totals/state_twice.neo"
+reject = true
+exit = 1
+diagnostic = "loop state i is declared twice"
+
+[[test]]
+name = "parameter-twice"
+file = "fixtures/test_totals/parameter_twice.neo"
+reject = true
+exit = 1
+diagnostic = "parameter x is declared twice"

@@ -2,40 +2,83 @@
 ; authentication, legacy checksums. It is broken for collisions; do not use it
 ; for signatures or integrity in new designs.
 import "std:strings"
-private fn md5_u32(v:i64) -> i64 = bit_and(v,4294967295)
-private fn md5_rol(v:i64,n:i64) -> i64 = md5_u32(bit_or(shift_left(v,n),shift_right(v,32-n)))
-private fn md5_digit(c:u8) -> i64 = if i64(c)<=57 then i64(c)-48 else i64(c)-87
-; floor(2^32 * abs(sin(i+1))) for i in 0..64, as hex.
-private fn md5_constants() -> Arr i64 _
-  = let text="d76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc821e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8afffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd16fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391" in
-    arr(i in 0..64) loop(k=0,value=0) while k<8 next(k+1,let at=i*8+k in check at>=0 && at<len(text) in value*16+md5_digit(text[at])) yield value
-; The rotation of each step, as a letter (a is 1).
-private fn md5_shifts() -> Arr i64 _
-  = let text="glqvglqvglqvglqveinteinteinteintdkpwdkpwdkpwdkpwfjoufjoufjoufjou" in arr(i in 0..64) check i<len(text) in i64(text[i])-96
+import "std:native"
 type Md5State = { a:i64,b:i64,c:i64,d:i64 }
-private fn md5_block(s:Md5State,text:Arr u8 n,block:i64,padded:i64,borrow constants:Arr i64 _,borrow shifts:Arr i64 _) -> Md5State
-  = check n<=16777216 && block>=0 && block<=262145 && padded>=8 && len(constants)==64 && len(shifts)==64 in
-    ; Little-endian words; the padding is a 1 bit, zeros, then the bit length in 8 bytes.
-    let words=arr(j in 0..16) loop(k=0,value=0) while k<4 next(k+1,
-      let at=block*64+j*4+k in let byte=if at<n then check at>=0 && at<n in i64(text[at]) else if at==n then 128 else if at>=padded-8 then bit_and(shift_right(n*8,(at-(padded-8))*8),255) else 0 in
-      bit_or(value,shift_left(byte,k*8))) yield value in
-    let r=loop(i=0,r=s) while i<64 next(i+1,check i>=0 && i<64 in
-      let f=if i<16 then bit_or(bit_and(r.b,r.c),bit_and(bit_xor(r.b,4294967295),r.d)) else if i<32 then bit_or(bit_and(r.d,r.b),bit_and(bit_xor(r.d,4294967295),r.c))
-        else if i<48 then bit_xor(bit_xor(r.b,r.c),r.d) else bit_xor(r.c,bit_or(r.b,bit_xor(r.d,4294967295))) in
-      let g=if i<16 then i else if i<32 then (5*i+1)%16 else if i<48 then (3*i+5)%16 else (7*i)%16 in check g>=0 && g<16 in
-      Md5State { a=r.d,b=md5_u32(r.b+md5_rol(md5_u32(r.a+f+constants[i]+words[g]),shifts[i])),c=r.b,d=r.c }) yield r in
+; A block's sixteen words, two to an i64, the first in the low half.
+private type Md5Words = { w0:i64,w1:i64,w2:i64,w3:i64,w4:i64,w5:i64,w6:i64,w7:i64 }
+private inline fn md5_u32(v:i64) -> i64 = bit_and(v,4294967295)
+private inline fn md5_rol(v:i64,n:i64) -> i64 = bit_or(shift_left(v,n),shift_right(md5_u32(v),32-n))
+private inline fn md5_mix(kind:i64,b:i64,c:i64,d:i64) -> i64
+  = if kind==0 then bit_xor(d,bit_and(b,bit_xor(c,d))) else if kind==1 then bit_xor(c,bit_and(d,bit_xor(b,c)))
+    else if kind==2 then bit_xor(bit_xor(b,c),d) else bit_xor(c,bit_or(b,bit_xor(d,4294967295)))
+private inline fn md5_step(s:Md5State,kind:i64,word:i64,constant:i64,turn:i64) -> Md5State
+  = let total=wrapping_add(wrapping_add(wrapping_add(s.a,constant),word),md5_mix(kind,s.b,s.c,s.d)) in
+    Md5State { a=s.d,b=md5_u32(wrapping_add(s.b,md5_rol(total,turn))),c=s.b,d=s.c }
+private inline fn md5_round0(s:Md5State,w:Md5Words) -> Md5State
+  = let s=md5_step(s,0,bit_and(w.w0,4294967295),3614090360,7) in let s=md5_step(s,0,shift_right(w.w0,32),3905402710,12) in
+    let s=md5_step(s,0,bit_and(w.w1,4294967295),606105819,17) in let s=md5_step(s,0,shift_right(w.w1,32),3250441966,22) in
+    let s=md5_step(s,0,bit_and(w.w2,4294967295),4118548399,7) in let s=md5_step(s,0,shift_right(w.w2,32),1200080426,12) in
+    let s=md5_step(s,0,bit_and(w.w3,4294967295),2821735955,17) in let s=md5_step(s,0,shift_right(w.w3,32),4249261313,22) in
+    let s=md5_step(s,0,bit_and(w.w4,4294967295),1770035416,7) in let s=md5_step(s,0,shift_right(w.w4,32),2336552879,12) in
+    let s=md5_step(s,0,bit_and(w.w5,4294967295),4294925233,17) in let s=md5_step(s,0,shift_right(w.w5,32),2304563134,22) in
+    let s=md5_step(s,0,bit_and(w.w6,4294967295),1804603682,7) in let s=md5_step(s,0,shift_right(w.w6,32),4254626195,12) in
+    let s=md5_step(s,0,bit_and(w.w7,4294967295),2792965006,17) in let s=md5_step(s,0,shift_right(w.w7,32),1236535329,22) in s
+private inline fn md5_round1(s:Md5State,w:Md5Words) -> Md5State
+  = let s=md5_step(s,1,shift_right(w.w0,32),4129170786,5) in let s=md5_step(s,1,bit_and(w.w3,4294967295),3225465664,9) in
+    let s=md5_step(s,1,shift_right(w.w5,32),643717713,14) in let s=md5_step(s,1,bit_and(w.w0,4294967295),3921069994,20) in
+    let s=md5_step(s,1,shift_right(w.w2,32),3593408605,5) in let s=md5_step(s,1,bit_and(w.w5,4294967295),38016083,9) in
+    let s=md5_step(s,1,shift_right(w.w7,32),3634488961,14) in let s=md5_step(s,1,bit_and(w.w2,4294967295),3889429448,20) in
+    let s=md5_step(s,1,shift_right(w.w4,32),568446438,5) in let s=md5_step(s,1,bit_and(w.w7,4294967295),3275163606,9) in
+    let s=md5_step(s,1,shift_right(w.w1,32),4107603335,14) in let s=md5_step(s,1,bit_and(w.w4,4294967295),1163531501,20) in
+    let s=md5_step(s,1,shift_right(w.w6,32),2850285829,5) in let s=md5_step(s,1,bit_and(w.w1,4294967295),4243563512,9) in
+    let s=md5_step(s,1,shift_right(w.w3,32),1735328473,14) in let s=md5_step(s,1,bit_and(w.w6,4294967295),2368359562,20) in s
+private inline fn md5_round2(s:Md5State,w:Md5Words) -> Md5State
+  = let s=md5_step(s,2,shift_right(w.w2,32),4294588738,4) in let s=md5_step(s,2,bit_and(w.w4,4294967295),2272392833,11) in
+    let s=md5_step(s,2,shift_right(w.w5,32),1839030562,16) in let s=md5_step(s,2,bit_and(w.w7,4294967295),4259657740,23) in
+    let s=md5_step(s,2,shift_right(w.w0,32),2763975236,4) in let s=md5_step(s,2,bit_and(w.w2,4294967295),1272893353,11) in
+    let s=md5_step(s,2,shift_right(w.w3,32),4139469664,16) in let s=md5_step(s,2,bit_and(w.w5,4294967295),3200236656,23) in
+    let s=md5_step(s,2,shift_right(w.w6,32),681279174,4) in let s=md5_step(s,2,bit_and(w.w0,4294967295),3936430074,11) in
+    let s=md5_step(s,2,shift_right(w.w1,32),3572445317,16) in let s=md5_step(s,2,bit_and(w.w3,4294967295),76029189,23) in
+    let s=md5_step(s,2,shift_right(w.w4,32),3654602809,4) in let s=md5_step(s,2,bit_and(w.w6,4294967295),3873151461,11) in
+    let s=md5_step(s,2,shift_right(w.w7,32),530742520,16) in let s=md5_step(s,2,bit_and(w.w1,4294967295),3299628645,23) in s
+private inline fn md5_round3(s:Md5State,w:Md5Words) -> Md5State
+  = let s=md5_step(s,3,bit_and(w.w0,4294967295),4096336452,6) in let s=md5_step(s,3,shift_right(w.w3,32),1126891415,10) in
+    let s=md5_step(s,3,bit_and(w.w7,4294967295),2878612391,15) in let s=md5_step(s,3,shift_right(w.w2,32),4237533241,21) in
+    let s=md5_step(s,3,bit_and(w.w6,4294967295),1700485571,6) in let s=md5_step(s,3,shift_right(w.w1,32),2399980690,10) in
+    let s=md5_step(s,3,bit_and(w.w5,4294967295),4293915773,15) in let s=md5_step(s,3,shift_right(w.w0,32),2240044497,21) in
+    let s=md5_step(s,3,bit_and(w.w4,4294967295),1873313359,6) in let s=md5_step(s,3,shift_right(w.w7,32),4264355552,10) in
+    let s=md5_step(s,3,bit_and(w.w3,4294967295),2734768916,15) in let s=md5_step(s,3,shift_right(w.w6,32),1309151649,21) in
+    let s=md5_step(s,3,bit_and(w.w2,4294967295),4149444226,6) in let s=md5_step(s,3,shift_right(w.w5,32),3174756917,10) in
+    let s=md5_step(s,3,bit_and(w.w1,4294967295),718787259,15) in let s=md5_step(s,3,shift_right(w.w4,32),3951481745,21) in s
+private fn md5_block(s:Md5State,borrow text:Arr u8 n,at:i64) -> Md5State
+  = check at>=0 && at+64<=n in
+    let w=Md5Words { w0=byte_read_le(text,at+0,8),w1=byte_read_le(text,at+8,8),w2=byte_read_le(text,at+16,8),w3=byte_read_le(text,at+24,8),w4=byte_read_le(text,at+32,8),w5=byte_read_le(text,at+40,8),w6=byte_read_le(text,at+48,8),w7=byte_read_le(text,at+56,8) } in
+    let r=md5_round3(md5_round2(md5_round1(md5_round0(s,w),w),w),w) in
     Md5State { a=md5_u32(s.a+r.a),b=md5_u32(s.b+r.b),c=md5_u32(s.c+r.c),d=md5_u32(s.d+r.d) }
-; The 16-byte digest of up to 16 MiB.
-fn md5(text:Arr u8 n) -> Arr u8 _
-  = check n<=16777216 in let padded=(n+72)/64*64 in let constants=md5_constants() in let shifts=md5_shifts() in
-    let result=loop(i=0,s=Md5State { a=1732584193,b=4023233417,c=2562383102,d=271733878 }) while i<padded/64 next(i+1,md5_block(s,text,i,padded,constants,shifts)) yield s in
-    arr(i in 0..16) u8(bit_and(shift_right(if i/4==0 then result.a else if i/4==1 then result.b else if i/4==2 then result.c else result.d,(i%4)*8),255))
+private fn md5_run(state:Md5State,borrow text:Arr u8 n,blocks:i64) -> Md5State
+  = if blocks<=0 || blocks>n/64 then state else
+    if bit_and(native_level(),1)!=0 then let s=native_md5(text,0,blocks,state.a,state.b,state.c,state.d) in Md5State { a=s.a,b=s.b,c=s.c,d=s.d }
+    else loop(i=0,state=state) while i<blocks next(i+1,md5_block(state,text,i*64)) yield state
+; The digest of a message that ends with text, after `before` bytes in whole blocks.
+private fn md5_close(state:Md5State,borrow text:Arr u8 n,before:i64) -> Arr u8 _
+  = check n<=576460752303423487 && before>=0 && before<=64 in
+    let state=md5_run(state,text,n/64) in let start=n/64*64 in let left=n-start in let size=if left<56 then 64 else 128 in
+    let last=arr(i in 0..size) u8(0) in
+    let last=loop(i=0,last=last) while i<left && i<len(last) next(i+1,byte_write_le(last,i,byte_read_le(text,start+i,1),1)) yield last in
+    let last=byte_write_le(byte_write_le(last,left,128,1),size-8,(before+n)*8,8) in
+    let s=md5_run(state,last,len(last)/64) in
+    byte_write_le(byte_write_le(arr(i in 0..16) u8(0),0,bit_or(s.a,shift_left(s.b,32)),8),8,bit_or(s.c,shift_left(s.d,32)),8)
+private fn md5_start() -> Md5State = Md5State { a=1732584193,b=4023233417,c=2562383102,d=271733878 }
+; The 16-byte digest.
+fn md5(text:Arr u8 n) -> Arr u8 _ = md5_close(md5_start(),text,0)
 ; The digest as 32 lower-case hex digits, the form digest authentication uses.
 fn md5_hex(text:Arr u8 n) -> Arr u8 _
   = let digest=md5(text) in let digits="0123456789abcdef" in
-    arr(i in 0..32) check i/2<len(digest) in let byte=i64(digest[i/2]) in let nibble=if i%2==0 then byte/16 else byte%16 in check nibble>=0 && nibble<16 in digits[nibble]
+    arr(i in 0..32) let byte=byte_read_le(digest,i/2,1) in u8(byte_read_le(digits,if i%2==0 then byte/16 else byte%16,1))
+private fn md5_pad_state(borrow key:Arr u8 n,pad:i64) -> Md5State
+  = check n<=64 in let block=arr(i in 0..64) u8(pad) in
+    let block=loop(i=0,block=block) while i<n && i<len(block) next(i+1,byte_write_le(block,i,bit_xor(byte_read_le(key,i,1),pad),1)) yield block in
+    md5_run(md5_start(),block,1)
 fn hmac_md5(key:Arr u8 n,message:Arr u8 m) -> Arr u8 _
-  = check n<=16777216 && m<=16777000 in let bounded=if n>64 then md5(key) else key in
-    let inner=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,54)) in
-    let outer=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,92)) in
-    md5(concat(outer,md5(concat(inner,message))))
+  = let key=if n>64 then md5(key) else key in check len(key)<=64 in
+    md5_close(md5_pad_state(key,92),md5_close(md5_pad_state(key,54),message,64),64)

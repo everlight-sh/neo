@@ -161,8 +161,10 @@ value and returns the updated vector. Aliases preserve ordinary value semantics.
 
 `std:hashmap` provides `HashMap<K,V>`, empty/random/length/capacity/get/put/delete.
 Keys are i64/i32/u8/bool or byte arrays; values may be owned finite value types.
-SipHash-2-4, bounded linear probing, tombstones and occupancy-triggered rehashing
-replace linear association lookup. Explicit seeds support reproducibility;
+Byte keys are hashed with SipHash-2-4 and integers with two folded 128-bit
+products, both keyed by the map's seeds; bounded linear probing over a power of
+two of slots, tombstones and occupancy-triggered rehashing replace linear
+association lookup. Explicit seeds support reproducibility;
 `hashmap_random::<K,V>()` obtains independent kernel seed words and returns a
 typed Result. Fixed seeds, including compatibility `map_empty`, do not establish
 resistance to chosen-input hash flooding. `std:collections` preserves the
@@ -244,9 +246,9 @@ or `-inf`.
 Safe i64 arithmetic traps on overflow. Division truncates toward zero; remainder
 has the dividend's sign. Explicit wrapping operations preserve modulo-2^64 bits.
 An integer `sum` traps when its total does not fit in an i64, not when a
-partial total overflows on the way: the terms may be added in any order (a sum
-of more than 2^31 terms also traps when the total up to the end of one of its
-blocks of 2^31 does not fit). Arithmetic at the top of a comprehension or sum
+partial total overflows on the way: the terms may be added in any order, and by
+several threads. The fields of a `sum` of records are added one term after the
+other, and there a partial total that does not fit traps. Arithmetic at the top of a comprehension or sum
 body (`+`, `-`, `*`, and `/` or `%` by a literal, over variables, literals and
 elements read at simple indexes) is checked once, after the loop: the program
 still traps, before the array or total can be used, but later than the
@@ -379,7 +381,9 @@ frequency. Socket/channel deadlines do not depend on wall-clock corrections.
 `dns_lookup_any`), validates response IDs/questions and compressed
 names, follows bounded CNAME chains, and retries truncated UDP replies over TCP.
 Resolver addresses of either family may be supplied explicitly or read from
-`resolv.conf`. DNSSEC, search-domain policy and DNS caching are not implemented.
+`resolv.conf`. An unanswered query is sent again after 1 s and 2 s, to the next of up
+to three name servers; `dns_cache` keeps answers for their time to live. DNSSEC and
+search-domain policy are not implemented.
 
 `std:socket` supplies scoped nonblocking TCP owners for IPv4 and IPv6
 (`tcp_connect`, `tcp_connect_address`, `tcp_listen`; the `_ipv4` names take
@@ -862,10 +866,12 @@ again after a connection to that address fails.
 
 `std:deflate` also works a piece at a time. `deflate_part(bytes,level)` gives
 one piece as whole blocks ending on a byte boundary, readable as soon as it is
-written, and `deflate_last()` ends the stream; `gzip_writer`, `gzip_first`,
-`gzip_part` and `gzip_last` do the same for a gzip member. `inflater(limit)`
-with `inflate_part(state,bytes)` reads a raw stream as it arrives, a block at
-a time; `inflate_done`, `inflate_error` and `inflate_rest` say how it ended.
+written, and `deflate_last()` ends the stream. `deflater(level)` with
+`deflater_part(state,bytes)` does the same but remembers the last 32 KiB, so
+small pieces of one stream compress far better. `gzip_writer`, `gzip_first`,
+`gzip_part` and `gzip_last` do that for a gzip member. `inflater(limit)`
+with `inflate_part(state,bytes)` reads a raw stream as it arrives and gives
+everything that could be decoded so far; `inflate_done`, `inflate_error` and `inflate_rest` say how it ended.
 
 ### Regular expressions
 
@@ -973,7 +979,10 @@ goroutines with a result channel on the test machine.
 
 `std:ed25519` (RFC 8032): `ed25519_public(seed)` gives the 32-byte public
 key of a 32-byte seed, `ed25519_sign(seed,message)` a 64-byte signature, and
-`ed25519_verify(public,message,signature)` a bool; keys that are not
+`ed25519_verify(public,message,signature)` a bool. To sign many messages
+with one key, keep `ed25519_signer(seed)`: `ed25519_signer_sign(signer,message)`
+then takes about half the time, and `ed25519_signer_public(signer)` is the
+public key; keys that are not
 canonical and signatures with `S` not below the group order are refused.
 Signing runs in fixed work for every seed; verification does not, and
 neither has been audited. Tested against Go's `crypto/ed25519` and the RFC's
@@ -1362,7 +1371,7 @@ drop an expired ticket themselves.
 
 `std:p256` gains deterministic ECDSA signing (RFC 6979):
 `ecdsa_p256_sign_sha256`, `ecdsa_p256_sign_digest32`, and `p256_signer(secret)`
-with `ecdsa_p256_signer_sha256` for a key used many times;
+with `ecdsa_p256_signer_sha256`, which check a key once for many signatures;
 `p256_private_key_der`, `p256_private_key_pkcs8`, `p256_private_key_sec1` and,
 in `std:tls_server`, `p256_private_key_pem`, `pem_decode` and `pem_encode`
 load keys and chains. The scalar multiplication (fixed windows, masked table

@@ -1,0 +1,15 @@
+; Integer sums trap for a total that does not fit, never for a partial one,
+; whether they run in order, in lanes or on several threads. Prints 11009040.
+fn heavy(i:i64) -> i64 = loop(k=0,t=i) while k<40 next(k+1,bit_xor(wrapping_mul(t,31),k)) yield if t==77 then 1 else 0
+; The first half of the terms alone is 2^71.
+fn swing(i:i64) -> i64 = heavy(i)+(if i<2000000 then 1125899906842624 else -1125899906842624)
+fn balance(n:i64) -> i64 = sum(i in 0..n) swing(i)
+; An empty range is empty however far apart its bounds are.
+fn nothing(high:i64,low:i64) -> i64 = sum(i in high..low) heavy(i)
+; The right side of && runs only for x<3; past that the product overflows.
+fn guarded(x:i64,big:i64) -> i64 = loop(k=0,t=x) while k<20 && t<100000 next(k+1,if x<3 && x*big>0 then t+x else t+1) yield t
+fn either(x:i64,big:i64) -> i64 = loop(k=0,t=x) while k<20 && t<100000 next(k+1,if x>2 || x*big>0 then t+x else t+1) yield t
+fn lanes_and(n:i64,big:i64) -> i64 = sum(i in 0..n) guarded(i,big)
+fn lanes_or(n:i64,big:i64) -> i64 = sum(i in 0..n) either(i,big)
+fn main(low:i64,high:i64,big:i64) -> i64
+  = balance(4000000)+nothing(high,low)+lanes_and(1000,big)+lanes_or(1000,big)

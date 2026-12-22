@@ -67,7 +67,11 @@ private fn dns_chain_step(borrow rows:Arr DnsRecord r,move chain:DnsChain,kind:i
 fn dns_answer_kind(wire:Arr u8 n,id:i64,host:Arr u8 m,kind:i64) -> DnsAnswer
   = let size=if kind==28 then 16 else 4 in if n<12 || dns_u16(wire,0)!=id || bit_and(dns_u16(wire,2),32768)==0 || bit_and(dns_u16(wire,2),30720)!=0 then dns_no_answer(1,"invalid DNS response header") else
     if bit_and(dns_u16(wire,2),512)!=0 then dns_no_answer(90,"DNS response requires TCP") else
-    if bit_and(dns_u16(wire,2),15)!=0 then dns_no_answer(2,"DNS server returned an error") else
+    ; 3 is an answer: the name does not exist. The others (2 the server failed, 5 it
+    ; refuses) say nothing about the name; another server or a later query may know.
+    let status=bit_and(dns_u16(wire,2),15) in
+    if status==3 then dns_no_answer(2,"DNS name does not exist") else
+    if status!=0 then dns_no_answer(121,"DNS server could not answer") else
     let question=dns_name(wire,12) in let count=dns_u16(wire,6) in
     if dns_u16(wire,4)!=1 || !question.ok || !str_equal(question.value,host) || dns_u16(wire,question.offset)!=kind || dns_u16(wire,question.offset+2)!=1 || count<0 || count>128 then
       dns_no_answer(1,"invalid DNS response question or answer count") else
@@ -83,20 +87,39 @@ fn dns_parse_kind(wire:Arr u8 n,id:i64,host:Arr u8 m,kind:i64) -> BytesResult
 ; The text of a 4-byte or 16-byte address; empty for any other size.
 fn dns_address(bytes:Arr u8 n) -> Arr u8 _ = net_address_text(bytes)
 effect(fs) fn dns_resolver() -> BytesResult
+  = let all=dns_resolvers() in if !all.ok then all else bytes_ok(dns_server(all.value,0))
+; The system's name servers, at most three as in resolv.conf(5), in order and
+; separated by spaces. Functions with a server parameter take such a list.
+effect(fs) fn dns_resolvers() -> BytesResult
   = let config=fs_read("/etc/resolv.conf") in if !config.ok then config else
-    loop(at=0,result=bytes_error(2,"no nameserver in resolv.conf",0)) while !result.ok && at<len(config.value)
+    let found=dns_config_servers(config.value) in if len(found)>0 then bytes_ok(found) else bytes_error(2,"no nameserver in resolv.conf",0)
+fn dns_server_count(servers:Arr u8 n) -> i64
+  = loop(i=0,count=1) while i<n next(i+1,if str_byte(servers,i)==32 then count+1 else count) yield count
+; Server index of a list, counting on from the start again after the last.
+fn dns_server(servers:Arr u8 n,index:i64) -> Arr u8 _
+  = let count=dns_server_count(servers) in let wanted=if index<0 || count<1 then 0 else index%count in
+    let start=loop(i=0,seen=0) while i<n && seen<wanted next(i+1,if str_byte(servers,i)==32 then seen+1 else seen) yield i in
+    let stop=loop(i=start) while i<n && str_byte(servers,i)!=32 next(i+1) yield i in str_slice(servers,start,stop)
+fn dns_config_servers(text:Arr u8 n) -> Arr u8 _
+  = let config=bytes_ok(text) in
+    loop(at=0,result="") while at<len(config.value)
       next(let rest=str_slice(config.value,at,len(config.value)) in let end=str_find(rest,"\n") in if end.present then at+end.value+1 else len(config.value),
         let rest=str_slice(config.value,at,len(config.value)) in let end=str_find(rest,"\n") in let line=str_trim(if end.present then str_slice(rest,0,end.value) else rest) in
         if !str_starts(line,"nameserver") || !(str_byte(line,10)==32 || str_byte(line,10)==9) then result else
           let value=str_trim(str_slice(line,10,len(line))) in
           let stop=loop(i=0) while i<len(value) && str_byte(value,i)!=32 && str_byte(value,i)!=9 && str_byte(value,i)!=35 next(i+1) yield i in
-          let server=str_slice(value,0,stop) in if len(net_address(server))>0 then bytes_ok(server) else result) yield result
+          let server=str_slice(value,0,stop) in
+          if len(net_address(server))==0 then result else if len(result)==0 then server else
+          if dns_server_count(result)>=3 then result else concat(result," ",server)) yield result
 effect(net,time) fn dns_udp_key(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64,identity:i64) -> BytesResult
   = let ip=net_address(server) in let width=len(ip) in if width!=4 && width!=16 || port<1 || port>65535 then bytes_error(22,"invalid DNS server address",0) else
     let fd=rt_socket(if width==4 then 2 else rt_ipv6_family(),2,0) in if fd<0 then bytes_error(5,"DNS socket failed",0) else
       let flags=rt_nonblock(fd) in let address=stack_alloc(32) in let size=net_socket_address(address,ip,port) in
       let connected=if size<0 then -1 else rt_connect_size(fd,address,size) in let sent=if flags>=0 && connected==0 then net_send_cancel(fd,query,deadline,identity) else int_error(5,"DNS connect failed",0) in
-      let result=if sent.ok then net_receive_cancel(fd,deadline,identity) else bytes_error(sent.error.code,sent.error.message,0) in
+      ; Only an answer to this query counts: a datagram with another number (a
+      ; late answer to an earlier query, or a forged one) is passed over.
+      let result=if sent.ok then loop(reply=net_receive_cancel(fd,deadline,identity)) while reply.ok && dns_u16(reply.value,0)!=dns_u16(query,0)
+          next(net_receive_cancel(fd,deadline,identity)) yield reply else bytes_error(sent.error.code,sent.error.message,0) in
       let closed=rt_close(fd) in result
 effect(net,time) fn dns_tcp_key(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64,identity:i64) -> BytesResult
   = using socket=tcp_connect_address_key(net_address(server),port,deadline,identity) in let status=socket_status(socket) in
@@ -119,6 +142,10 @@ effect(net,time,process) fn dns_lookup_kind_at_key(host:Arr u8 n,server:Arr u8 m
   = let answer=dns_resolve_kind_at_key(host,server,port,kind,deadline,identity) in if answer.ok then bytes_ok(answer.address) else bytes_error(answer.error.code,answer.error.message,0)
 ; As dns_lookup_kind_at_key, with the answer's time to live. An address literal
 ; is returned with a day.
+; UDP loses packets, so an unanswered query is sent again after 1 s and then
+; 2 s, to the next server when there are several (server may be a list, see
+; dns_resolvers); the last try waits as long as the deadline allows. A server
+; that fails or refuses gives way to the next at once.
 effect(net,time,process) fn dns_resolve_kind_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,kind:i64,deadline:i64,identity:i64) -> DnsAnswer
   = if kind!=1 && kind!=28 then dns_no_answer(22,"unsupported DNS record type") else
     if net_is_cancelled(identity) then dns_no_answer(125,"DNS cancelled") else let name=dns_normalize(host) in let literal=net_address(name) in
@@ -127,9 +154,16 @@ effect(net,time,process) fn dns_resolve_kind_at_key(host:Arr u8 n,server:Arr u8 
     if !dns_hostname(name) then dns_no_answer(22,"invalid DNS hostname") else
       let entropy=random_bytes(2) in if !entropy.ok then dns_no_answer(entropy.error.code,entropy.error.message) else let id=dns_u16(entropy.value,0) in
       let query=concat(dns_word(id),"\x01\0\0\x01\0\0\0\0\0\0",dns_question_kind(name,kind)) in
-      let wire=dns_udp_key(server,port,query,deadline,identity) in if !wire.ok then dns_no_answer(wire.error.code,wire.error.message) else
-      let parsed=dns_answer_kind(wire.value,id,name,kind) in if parsed.ok || parsed.error.code!=90 then parsed else
-        let tcp=dns_tcp_key(server,port,query,deadline,identity) in if !tcp.ok then dns_no_answer(tcp.error.code,tcp.error.message) else dns_answer_kind(tcp.value,id,name,kind)
+      let count=dns_server_count(server) in let tries=if count<2 then 3 else count*2 in
+      loop(try=0,answer=dns_no_answer(110,"DNS timed out")) while try<tries && dns_try_again(answer.error.code,answer.ok) && (try==0 || deadline_remaining(deadline)>0) next(try+1,
+        let left=deadline_remaining(deadline) in let wait=if try==0 then 1000 else 2000 in
+        let until=if try==tries-1 || left<=wait then deadline else deadline-left+wait in
+        dns_ask(dns_server(server,try),port,query,id,name,kind,until,deadline,identity)) yield answer
+fn dns_try_again(code:i64,ok:bool) -> bool = !ok && (code==121 || code==110 || code==111 || code==113 || code==101)
+private effect(net,time,process) fn dns_ask(server:Arr u8 m,port:i64,query:Arr u8 q,id:i64,name:Arr u8 n,kind:i64,until:i64,deadline:i64,identity:i64) -> DnsAnswer
+  = let wire=dns_udp_key(server,port,query,until,identity) in if !wire.ok then dns_no_answer(wire.error.code,wire.error.message) else
+    let parsed=dns_answer_kind(wire.value,id,name,kind) in if parsed.ok || parsed.error.code!=90 then parsed else
+      let tcp=dns_tcp_key(server,port,query,deadline,identity) in if !tcp.ok then dns_no_answer(tcp.error.code,tcp.error.message) else dns_answer_kind(tcp.value,id,name,kind)
 ; As dns_lookup_any_at_key, with the answer's time to live.
 effect(net,time,process) fn dns_resolve_any_at_key(host:Arr u8 n,server:Arr u8 m,port:i64,deadline:i64,identity:i64) -> DnsAnswer
   = let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then DnsAnswer { ok=true,address=literal,ttl=86400,error=no_error() } else
@@ -146,13 +180,13 @@ effect(net,time,process) fn dns_lookup_any_at_key(host:Arr u8 n,server:Arr u8 m,
       bytes_error(2,"DNS name has no address",0)
 effect(fs,net,time,process) fn dns_lookup_key(host:Arr u8 n,deadline:i64,identity:i64) -> BytesResult
   = if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_ipv4(name) in if len(literal)==4 then bytes_ok(arr(i in 0..4) u8(if i<len(literal) then literal[i] else 0)) else
-    let resolver=dns_resolver() in if !resolver.ok then resolver else dns_lookup_at_key(name,resolver.value,53,deadline,identity)
+    let resolver=dns_resolvers() in if !resolver.ok then resolver else dns_lookup_at_key(name,resolver.value,53,deadline,identity)
 effect(fs,net,time,process) fn dns_lookup6_key(host:Arr u8 n,deadline:i64,identity:i64) -> BytesResult
   = if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_ipv6(name) in if len(literal)==16 then bytes_ok(literal) else
-    let resolver=dns_resolver() in if !resolver.ok then resolver else dns_lookup_kind_at_key(name,resolver.value,53,28,deadline,identity)
+    let resolver=dns_resolvers() in if !resolver.ok then resolver else dns_lookup_kind_at_key(name,resolver.value,53,28,deadline,identity)
 effect(fs,net,time,process) fn dns_lookup_any_key(host:Arr u8 n,deadline:i64,identity:i64) -> BytesResult
   = if net_is_cancelled(identity) then bytes_error(125,"DNS cancelled",0) else let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then bytes_ok(literal) else
-    let resolver=dns_resolver() in if !resolver.ok then resolver else dns_lookup_any_at_key(name,resolver.value,53,deadline,identity)
+    let resolver=dns_resolvers() in if !resolver.ok then resolver else dns_lookup_any_at_key(name,resolver.value,53,deadline,identity)
 
 effect(net,time) fn dns_udp(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64) -> BytesResult = dns_udp_key(server,port,query,deadline,0)
 effect(net,time) fn dns_tcp(server:Arr u8 n,port:i64,query:Arr u8 m,deadline:i64) -> BytesResult = dns_tcp_key(server,port,query,deadline,0)
@@ -174,7 +208,7 @@ effect(net,time,process) fn dns_resolve_any_at(host:Arr u8 n,server:Arr u8 m,por
 ; The system resolver's answer for either family, with its time to live.
 effect(fs,net,time,process) fn dns_resolve_any(host:Arr u8 n,deadline:i64) -> DnsAnswer
   = let name=dns_normalize(host) in let literal=net_address(name) in if len(literal)>0 then DnsAnswer { ok=true,address=literal,ttl=86400,error=no_error() } else
-    let resolver=dns_resolver() in if !resolver.ok then dns_no_answer(resolver.error.code,resolver.error.message) else dns_resolve_any_at_key(name,resolver.value,53,deadline,0)
+    let resolver=dns_resolvers() in if !resolver.ok then dns_no_answer(resolver.error.code,resolver.error.message) else dns_resolve_any_at_key(name,resolver.value,53,deadline,0)
 
 ; ---- Cache --------------------------------------------------------------------
 

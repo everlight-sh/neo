@@ -1,0 +1,26 @@
+# Name constraints and chain order, input as in vectors/x509_web_language/x509.in, for certificates made
+# with OpenSSL 3 on 2026-12-21. The CA "limited" permits DNS example.test and IP 10.0.0.0/8 and excludes DNS
+# bad.example.test (critical); "named" limits directory names, which are not enforced (critical, so refused);
+# "dotted" permits DNS .example.test. openssl verify agrees, except that it accepts the wildcard.
+# names inside the permitted subtrees
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001d7+f:good.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:verified\n
+0 0	x:0c6578616d706c652e74657374000000006d3902940301+x:0001d7+f:good.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:verified\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001c2+f:below.der+x:0001c4+f:dotted.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:verified\n
+# names outside them, one name of several, an address outside, a name that only ends alike, an excluded name
+0 0	x:0e7777772e6f746865722e74657374000000006d3902940301+x:0001c2+f:other.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001d3+f:mixed.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001cc+f:outside.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:0e6d796578616d706c652e74657374000000006d3902940301+x:0001c1+f:near.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:12782e6261642e6578616d706c652e74657374000000006d3902940301+x:0001c3+f:bad.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:0c6578616d706c652e74657374000000006d3902940301+x:0001bd+f:same.der+x:0001c4+f:dotted.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+# a wildcard that covers an excluded name; a critical constraint on a kind of name that is not enforced
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001c1+f:wild.der+x:0001ea+f:limited.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001c1+f:byname.der+x:0001ce+f:named.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+# out of order, with the root, with certificates that do not belong, twice the same; without the one that links
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001d7+f:good.der+x:0001a3+f:inner.der+x:0001ea+f:limited.der+x:00018c+f:root.der	0	t:verified\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940401+x:0001d7+f:good.der+x:00018c+f:root.der+x:0001a3+f:inner.der+x:0001ea+f:limited.der+x:00018c+f:root.der	0	t:verified\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940501+x:0001d7+f:good.der+x:0001c4+f:dotted.der+x:0001ce+f:named.der+x:0001a3+f:inner.der+x:0001ea+f:limited.der+x:00018c+f:root.der	0	t:verified\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940501+x:0001d7+f:good.der+x:0001a3+f:inner.der+x:0001a3+f:inner.der+x:0001ea+f:limited.der+x:0001ea+f:limited.der+x:00018c+f:root.der	0	t:verified\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940201+x:0001d7+f:good.der+x:0001a3+f:inner.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940201+x:0001d7+f:good.der+x:0001ea+f:limited.der+x:00018c+f:root.der	0	t:rejected\n
+0 0	x:107777772e6578616d706c652e74657374000000006d3902940301+x:0001a3+f:inner.der+x:0001ea+f:limited.der+x:0001d7+f:good.der+x:00018c+f:root.der	0	t:rejected\n

@@ -209,6 +209,12 @@ fn tc_named_node(borrow m:Mods, list:i64, name:i64) -> i64
       next (i+1, let candidate=ast_list_at(m.ast,list,i) in
             if tx_equal(md_str(m,md_node(m,candidate).a),text) then candidate else -1) yield id
 
+; The first node of a list whose name an earlier one already has, or -1.
+fn tc_repeated(borrow m:Mods, list:i64) -> i64
+  = loop (i=1, found=-1) while found<0 && i<ast_list_len(m.ast,list)
+      next (i+1, let id=ast_list_at(m.ast,list,i) in let name=md_node(m,id).a in
+        if !tx_equal(md_str(m,name),"_") && tc_named_node(m,list,name)!=id then id else -1) yield found
+
 fn tc_field_names(borrow m:Mods, list:i64) -> Arr u8 _
   = loop (i=0, names=push(tx_empty(),'[')) while i<ast_list_len(m.ast,list)
       next (i+1, concat(if i==0 then names else concat(names,", "),
@@ -226,6 +232,8 @@ fn tc_record_inits(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, borrow
       loop (i=0, ok=true) while ok && i<count
         next (i+1,tc_named_node(m,list,md_node(m,ast_list_at(m.ast,fields,i)).a)>=0) yield ok in
     if !complete then tc_error(at,concat(value.name," literal must set exactly the fields ",tc_field_names(m,fields))) else
+    let twice=if literal then -1 else tc_repeated(m,list) in
+    if twice>=0 then tc_error(at,concat("field ",md_str(m,md_node(m,twice).a)," is set twice")) else
     loop (i=0, result=tc_success(value)) while result.value.ty>0 && i<count
       next (i+1, let field_name=md_node(m,ast_list_at(m.ast,fields,i)).a in
             let init=md_node(m,if literal then tc_named_node(m,list,field_name) else ast_list_at(m.ast,list,i)) in
@@ -806,7 +814,9 @@ fn tc_loop_body(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, n:Node, b
     let after=tc_assume(head,condition.value.no) in tc_known(tc_infer(m,fns,after,n.d),after.facts)
 
 fn tc_loop(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, id:i64, n:Node) -> TcResult
-  = let init=tc_loop_inits(m,fns,env,id,n.a) in if init.result.value.ty<=0 then init.result else
+  = let twice=tc_repeated(m,n.a) in
+    if twice>=0 then tc_error(id,concat("loop state ",md_str(m,md_node(m,twice).a)," is declared twice")) else
+    let init=tc_loop_inits(m,fns,env,id,n.a) in if init.result.value.ty<=0 then init.result else
     let env=tc_assume(env,init.known) in let actual=tc_loop_bind(m,env,n.a,init.values,false,tx_ints()) in
     let inv=tc_invariants(m,fns,actual,n.a,1,-1) in if inv.result.value.ty<=0 then inv.result else
     tc_loop_body(m,fns,env,n,init.values,tx_ints())
@@ -861,7 +871,9 @@ fn tc_signature(borrow m:Mods, borrow fns:Arr i64 _, id:i64) -> TcResult
   = let f=md_node(m,id) in let main=tx_equal(md_str(m,f.a),"main") in let ret=tc_decl_type(m,f.c) in
     let boundary=tc_abi_boundary(f) in let external=ast_flag(f,fl_external()) in
     let unknown=te_unknown(m,f) in
+    let twice=tc_repeated(m,f.b) in
     if len(unknown)>0 then tc_error(id,concat("unknown effect capabilities: ",unknown))
+    else if twice>=0 then tc_error(id,concat("parameter ",md_str(m,md_node(m,twice).a)," is declared twice"))
     else if main && boundary then tc_error(id,"main must be a Neo entry point without extern/export")
     else if boundary && tc_abi_duplicate(m,fns,id) then tc_error(id,concat("duplicate function ",md_str(m,f.a)))
     else if ast_list_len(m.ast,f.h)>0 || !tc_decl_supported(m,f.c,true) then

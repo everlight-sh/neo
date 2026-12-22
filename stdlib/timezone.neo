@@ -112,7 +112,10 @@ fn tz_utc() -> TimeZone = tz_posix("UTC0")
 private fn tz_be(borrow raw:Arr u8 n,at:i64,count:i64) -> i64
   = loop(i=0,value=0) while i<count next(i+1,bit_or(shift_left(value,8),str_byte(raw,at+i))) yield value
 private fn tz_signed(borrow raw:Arr u8 n,at:i64,count:i64) -> i64
-  = let value=tz_be(raw,at,count) in if count==4 && value>=2147483648 then value-4294967296 else value
+  = let value=tz_be(raw,at,count) in if count==4 && value>=2147483648 then value-4294967296 else tz_bounded(value)
+; Instants are held within 2^60 seconds of 1970, so adding offsets and days to one cannot overflow.
+private fn tz_bounded(seconds:i64) -> i64
+  = if seconds>1152921504606846976 then 1152921504606846976 else if seconds< -1152921504606846976 then -1152921504606846976 else seconds
 private type TzCounts = { utc:i64,standard:i64,leap:i64,times:i64,kinds:i64,names:i64 }
 private fn tz_counts(borrow raw:Arr u8 n,at:i64) -> TzCounts
   = TzCounts { utc=tz_be(raw,at+20,4),standard=tz_be(raw,at+24,4),leap=tz_be(raw,at+28,4),times=tz_be(raw,at+32,4),kinds=tz_be(raw,at+36,4),names=tz_be(raw,at+40,4) }
@@ -198,23 +201,27 @@ private fn tz_spot(borrow zone:TimeZone,seconds:i64) -> i64
     str_byte(zone.kinds,at)
 ; What the zone says about an instant.
 fn tz_at(borrow zone:TimeZone,seconds:i64) -> TzInfo
-  = let spot=tz_spot(zone,seconds) in
+  = let seconds=tz_bounded(seconds) in let spot=tz_spot(zone,seconds) in
     if spot>=0 then tz_kind(zone,spot) else if spot== -1 then tz_rule_at(zone.rule,seconds) else TzInfo { offset=0,daylight=false,name="UTC" }
 ; Seconds east of UTC at an instant.
 fn tz_offset(borrow zone:TimeZone,seconds:i64) -> i64
-  = let spot=tz_spot(zone,seconds) in
+  = let seconds=tz_bounded(seconds) in let spot=tz_spot(zone,seconds) in
     if spot>=0 then tz_word(zone.offsets,spot) else if spot!= -1 then 0 else
     if tz_rule_saving(zone.rule,seconds) then zone.rule.daylight_offset else zone.rule.offset
 ; The instant at which the zone's clocks show a local time, given as the
 ; seconds that time would be in UTC. A time the clocks skip counts from before
 ; the change; one they show twice is the first of the two.
 fn tz_from_local(borrow zone:TimeZone,local:i64) -> i64
-  = let early=local-tz_offset(zone,local-86400) in let late=local-tz_offset(zone,local+86400) in
+  = let local=tz_bounded(local) in let early=local-tz_offset(zone,local-86400) in let late=local-tz_offset(zone,local+86400) in
     if early==late then early else
     if tz_offset(zone,early)==local-early then early else if tz_offset(zone,late)==local-late then late else early
 ; RFC 3339 local time with the zone's offset: 2026-07-01T14:00:00.250+02:00.
+; RFC 3339 has no seconds in an offset, so one that has them (local mean time,
+; before standard zones) is cut to the minute, for the time shown as well: the
+; text always names the same instant.
 fn tz_format(borrow zone:TimeZone,milliseconds:i64) -> BytesResult
-  = let seconds=milliseconds/1000-(if milliseconds%1000<0 then 1 else 0) in let offset=tz_offset(zone,seconds) in
+  = let seconds=milliseconds/1000-(if milliseconds%1000<0 then 1 else 0) in let offset=tz_offset(zone,seconds)/60*60 in
+    if milliseconds>9000000000000000 || milliseconds< -9000000000000000 then bytes_error(22,"time is out of range",0) else
     let shown=rfc3339_format(milliseconds+offset*1000) in if !shown.ok then shown else
     let size=len(shown.value) in let ahead=if offset<0 then -offset else offset in
     if offset==0 then shown else

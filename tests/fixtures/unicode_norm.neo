@@ -53,11 +53,18 @@ fn sound() -> bool
     && refused("\xc0\xaf") && refused("e\xcc\x81\xcc") && refused("e\xcc\x81\xcc\x81\xff")
     && refused("\xc3\xa9\xcc\xa3 and then \xf5\x80\x80\x80") && refused("\xea\xb0\x80\xea\xb0")
     && !unicode_normalize("abc",4).ok && unicode_normalized("",0) && !unicode_normalized("e\xcc\x81",0)
+; A long run of marks: a below mark (220) sorts before the above ones (230)
+; and equals keep their order; the work grows with the length, not its square.
+fn long_run() -> bool
+  = let marks=arr(i in 0..200000) u8(if i%4==0 then 204 else if i%4==1 then (if i<100000 then 129 else 128) else if i%4==2 then 204 else 163) in
+    let sorted=unicode_nfd(concat("q",marks)) in
+    sorted.ok && len(sorted.value)==200001 && str_equal(str_slice(sorted.value,1,5),"\xcc\xa3\xcc\xa3") && str_equal(str_slice(sorted.value,99999,100003),"\xcc\xa3\xcc\x81") &&
+      str_equal(str_slice(sorted.value,199997,200001),"\xcc\x80\xcc\x80") && unicode_normalized(sorted.value,1)
 effect(fs) fn main() -> unit
   = let input=file_read(0,1048576) in check input.ok in let text=input.value in
     let done=loop (from=0, count=0, problem="") while from<len(text) && len(problem)==0
       next (str_line_end(text,from)+1,count+1,judge(str_slice(text,from,str_line_end(text,from)))) yield
-      (if len(problem)>0 then problem else if !sound() then "invalid text was accepted" else concat("unicode normalisation OK ",int_text(count)," ",every())) in
+      (if len(problem)>0 then problem else if !sound() then "invalid text was accepted" else if !long_run() then "a long run of marks is out of order" else concat("unicode normalisation OK ",int_text(count)," ",every())) in
     let printed=print_out(concat(done,"\n")) in noop()
 fn str_line_end(borrow text:Arr u8 _, from:i64) -> i64
   = loop (i=from) while i<len(text) && str_byte(text,i)!=10 next (i+1) yield i

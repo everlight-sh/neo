@@ -238,6 +238,12 @@ effect fn rt_getcwd(out: ptr, n: i64) -> i64 = rt_result(syscall6(79,ptr_to_i64(
 fn rt_file_remap_each_write() -> bool = false
 
 ; Subprocess primitives. argv/envp are prepared before fork; no child heap work.
+; clone(CLONE_VM|CLONE_VFORK|SIGCHLD): the child borrows this address space and
+; stack, and this thread sleeps until the child has called exec or exit. No
+; page table is copied, so the cost does not grow with the caller's memory.
+; Only rt_spawn_exec_in may use it: the child makes system calls and nothing
+; else, and must not return from that function.
+effect fn rt_spawn_clone() -> i64 = syscall6(56,16657,0,0,0,0,0)
 effect fn rt_exec(path:ptr,argv:ptr,envp:ptr) -> i64 = rt_result(syscall6(59,ptr_to_i64(path),ptr_to_i64(argv),ptr_to_i64(envp),0,0,0))
 effect fn rt_dup_stdio(source:i64,destination:i64) -> i64 = if source==destination then rt_fcntl(source,2,0) else rt_result(syscall6(33,source,destination,0,0,0,0))
 effect fn rt_chdir(path:ptr) -> i64 = rt_result(syscall6(80,ptr_to_i64(path),0,0,0,0,0))

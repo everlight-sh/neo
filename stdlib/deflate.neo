@@ -1,4 +1,5 @@
 import "std:strings"
+import "std:native"
 
 ; Inflate for raw DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952),
 ; plus the HTTP Content-Encoding values gzip, x-gzip, deflate and identity.
@@ -282,27 +283,33 @@ private fn dfl_lengths(borrow input: Arr u8 n, borrow code: DflHuff, pos: i64, t
   = loop(s = DflLengths { i = 0, lens = arr(j in 0..total) 0, pos = pos, status = 0 }) while s.status == 0 && s.i < total
       next(dfl_length_step(s, input, code, total)) yield s
 
-private fn dfl_dynamic(move r: DflRun, borrow input: Arr u8 n, base: i64, limit: i64) -> DflRun
+; The tables of a dynamic block; its run is at the first code with status 0,
+; or failed.
+private fn dfl_no_tables(move r: DflRun, status: i64) -> DflStream = DflStream { run = dfl_fail(r, status), lit = dfl_no_huff(), dist = dfl_no_huff(), fixed = false }
+private fn dfl_dynamic_head(move r: DflRun, borrow input: Arr u8 n) -> DflStream
   = let pos = r.pos in let w = dfl_window(input, pos) in
     let nlit = bit_and(w, 31) + 257 in let ndist = bit_and(shift_right(w, 5), 31) + 1 in
     let ncode = bit_and(shift_right(w, 10), 15) + 4 in
     let header_end = pos + 14 + 3 * ncode in
-    if header_end > n * 8 then dfl_fail(r, -1)
-    else if nlit < 257 || nlit > 286 || ndist < 1 || ndist > 30 then dfl_fail(r, -4) else
+    if header_end > n * 8 then dfl_no_tables(r, -1)
+    else if nlit < 257 || nlit > 286 || ndist < 1 || ndist > 30 then dfl_no_tables(r, -4) else
     let w2 = dfl_window(input, pos + 14) in
     let order = arr(s in 0..19) let k = dfl_order_index(s) in if k < ncode then bit_and(shift_right(w2, 3 * k), 7) else 0 in
     let code = dfl_build(order, 0, 19, 2, 7) in
-    if !code.ok then dfl_fail(r, -5) else
+    if !code.ok then dfl_no_tables(r, -5) else
     let decoded = dfl_lengths(input, code.huff, header_end, nlit + ndist) in
-    if decoded.status != 0 then dfl_fail(r, decoded.status) else
+    if decoded.status != 0 then dfl_no_tables(r, decoded.status) else
     let lens = decoded.lens in
-    if dfl_length_at(lens, 256) == 0 then dfl_fail(r, -7) else
+    if dfl_length_at(lens, 256) == 0 then dfl_no_tables(r, -7) else
     let lit = dfl_build(lens, 0, nlit, 0, 10) in
-    if !lit.ok then dfl_fail(r, -8) else
+    if !lit.ok then dfl_no_tables(r, -8) else
     let dist = dfl_build(lens, nlit, ndist, 1, 9) in
-    if !dist.ok then dfl_fail(r, -9) else
+    if !dist.ok then dfl_no_tables(r, -9) else
     let last = r.last in let olen = r.olen in
-    dfl_codes(DflRun { out = r.out, olen = olen, pos = decoded.pos, status = 0, last = last }, input, lit.huff, dist.huff, base, limit)
+    DflStream { run = DflRun { out = r.out, olen = olen, pos = decoded.pos, status = 0, last = last }, lit = lit.huff, dist = dist.huff, fixed = false }
+private fn dfl_dynamic(move r: DflRun, borrow input: Arr u8 n, base: i64, limit: i64) -> DflRun
+  = let head = dfl_dynamic_head(r, input) in let lit = head.lit in let dist = head.dist in let run = head.run in
+    if run.status != 0 then run else dfl_codes(run, input, lit, dist, base, limit)
 
 private fn dfl_finish(move r: DflRun) -> DflRun = if r.status == 1 && r.last then r with { status = 2 } else r
 ; Stored, dynamic and invalid blocks (fixed blocks are dispatched by dfl_step).
@@ -384,7 +391,10 @@ private fn crc_bytewise(crc: i64, borrow data: Arr u8 n, start: i64, end: i64) -
 ; Short ranges go byte by byte over the constant table; long ones first build
 ; the 32 KiB slicing tables (about 4K steps).
 private fn crc_range(crc: i64, borrow data: Arr u8 n, start: i64, end: i64) -> i64
-  = if end - start < 4096 then crc_bytewise(crc, data, start, end) else crc_update(crc_tables(), crc, data, start, end)
+  = if start < 0 || end > n || end - start < 64 then crc_bytewise(crc, data, start, end)
+    else if bit_and(native_level(), 4) != 0 then
+      let whole = (end - start) / 16 * 16 in crc_bytewise(native_crc32(data, start, whole, crc), data, start + whole, end)
+    else if end - start < 4096 then crc_bytewise(crc, data, start, end) else crc_update(crc_tables(), crc, data, start, end)
 
 ; IEEE CRC-32 as used by gzip, PNG and zip.
 fn crc32(borrow bytes: Arr u8 n) -> i64 = bit_xor(crc_range(4294967295, bytes, 0, n), 4294967295)
@@ -558,6 +568,10 @@ fn http_content_decode(borrow encoding: Arr u8 n, borrow body: Arr u8 m, limit: 
 
 private fn gz_get(borrow a: Arr i64 n, i: i64) -> i64 = if i >= 0 && i < n then a[i] else 0
 private fn gz_put(move a: Arr i64 _, i: i64, v: i64) -> Arr i64 _ = if i >= 0 && i < len(a) then set(a, i, v) else a
+; The match tables and the symbol buffer hold 32-bit numbers (positions stay
+; below 2^31, see gz_invalid): half the memory, so they stay in the L2 cache.
+private fn gz_get32(borrow a: Arr i32 n, i: i64) -> i64 = if i >= 0 && i < n then i64(a[i]) else 0
+private fn gz_put32(move a: Arr i32 _, i: i64, v: i64) -> Arr i32 _ = if i >= 0 && i < len(a) then set(a, i, i32(v)) else a
 private fn gz_min(a: i64, b: i64) -> i64 = if a < b then a else b
 private fn gz_zeros(count: i64) -> Arr i64 _ = arr(j in 0..(if count > 0 then count else 0)) 0
 
@@ -784,9 +798,9 @@ private fn gz_emit(move w: GzOut, tok: i64, borrow lc: Arr i64 a, borrow lenc: A
     let dcode = gz_get(dc, ds) in let dl = shift_right(dcode, 32) in
     let w = gz_code(w, gz_get(lenc, shift_right(tok, 16))) in
     gz_bits(w, bit_and(dcode, 4294967295) + shift_left(dist - 1 - bit_and(info, 65535), dl), dl + shift_right(info, 16))
-private fn gz_body(move w: GzOut, borrow toks: Arr i64 t, count: i64, borrow lc: Arr i64 a, borrow dc: Arr i64 b, borrow tabs: GzTabs) -> GzOut
+private fn gz_body(move w: GzOut, borrow toks: Arr i32 t, count: i64, borrow lc: Arr i64 a, borrow dc: Arr i64 b, borrow tabs: GzTabs) -> GzOut
   = let lenc = gz_len_codes(lc, tabs) in
-    let w = loop(i = 0, w = w) while i < count next(i + 1, gz_emit(w, gz_get(toks, i), lc, lenc, dc, tabs)) yield w in
+    let w = loop(i = 0, w = w) while i < count next(i + 1, gz_emit(w, gz_get32(toks, i), lc, lenc, dc, tabs)) yield w in
     gz_code(w, gz_get(lc, 256))
 
 ; Stored blocks hold at most 65535 bytes; an empty range is one empty block.
@@ -808,9 +822,9 @@ private fn gz_block_room(size: i64) -> i64 = size + 5 * (size / 65535 + 1) + 8
 
 ; Writes the symbols toks[0..count), which cover bytes[start..end), as the
 ; smallest of a stored, fixed-code or dynamic-code block.
-private fn gz_block(move w: GzOut, borrow toks: Arr i64 t, count: i64, borrow bytes: Arr u8 n, start: i64, end: i64, last: bool, borrow tabs: GzTabs) -> GzOut
+private fn gz_block(move w: GzOut, borrow toks: Arr i32 t, count: i64, borrow bytes: Arr u8 n, start: i64, end: i64, last: bool, borrow tabs: GzTabs) -> GzOut
   = let f = loop(i = 0, f = GzFreq { lit = arr(j in 0..286) (if j == 256 then 1 else 0), dist = arr(j in 0..30) 0, extra = 0 }) while i < count
-      next(i + 1, gz_count(f, gz_get(toks, i), tabs)) yield f in
+      next(i + 1, gz_count(f, gz_get32(toks, i), tabs)) yield f in
     let lfreq = f.lit in let dfreq = f.dist in let extra = f.extra in
     let llens = gz_lengths(lfreq, 15) in let dlens = gz_lengths(dfreq, 15) in
     let hlit = gz_used(llens, 257) in let hdist = gz_used(dlens, 1) in
@@ -831,33 +845,42 @@ private fn gz_block(move w: GzOut, borrow toks: Arr i64 t, count: i64, borrow by
 ; zlib's per-level parameters: chains shorten by 4 once the previous match
 ; reaches `good`; lazy matching stops at `lazy` (levels 1-3: matches up to
 ; `lazy` have all their positions hashed); a match of `nice` ends the search.
-private type GzCfg = { good: i64, lazy: i64, nice: i64, chain: i64 }
+; mask selects the bytes that are hashed: four up to level 6, which find most of
+; what three do on a fraction of the candidates, and three from level 7 on.
+private type GzCfg = { good: i64, lazy: i64, nice: i64, chain: i64, mask: i64 }
 private fn gz_config(level: i64) -> GzCfg
-  = if level == 1 then GzCfg { good = 4, lazy = 4, nice = 8, chain = 4 }
-    else if level == 2 then GzCfg { good = 4, lazy = 5, nice = 16, chain = 8 }
-    else if level == 3 then GzCfg { good = 4, lazy = 6, nice = 32, chain = 32 }
-    else if level == 4 then GzCfg { good = 4, lazy = 4, nice = 16, chain = 16 }
-    else if level == 5 then GzCfg { good = 8, lazy = 16, nice = 32, chain = 32 }
-    else if level == 6 then GzCfg { good = 8, lazy = 16, nice = 128, chain = 128 }
-    else if level == 7 then GzCfg { good = 8, lazy = 32, nice = 128, chain = 256 }
-    else if level == 8 then GzCfg { good = 32, lazy = 128, nice = 258, chain = 1024 }
-    else GzCfg { good = 32, lazy = 258, nice = 258, chain = 4096 }
+  = if level == 1 then GzCfg { good = 4, lazy = 4, nice = 8, chain = 4, mask = 4294967295 }
+    else if level == 2 then GzCfg { good = 4, lazy = 5, nice = 16, chain = 8, mask = 4294967295 }
+    else if level == 3 then GzCfg { good = 4, lazy = 6, nice = 32, chain = 32, mask = 4294967295 }
+    else if level == 4 then GzCfg { good = 4, lazy = 4, nice = 16, chain = 16, mask = 4294967295 }
+    else if level == 5 then GzCfg { good = 8, lazy = 16, nice = 32, chain = 32, mask = 4294967295 }
+    else if level == 6 then GzCfg { good = 8, lazy = 16, nice = 128, chain = 128, mask = 4294967295 }
+    else if level == 7 then GzCfg { good = 8, lazy = 32, nice = 128, chain = 256, mask = 16777215 }
+    else if level == 8 then GzCfg { good = 32, lazy = 128, nice = 258, chain = 1024, mask = 16777215 }
+    else GzCfg { good = 32, lazy = 258, nice = 258, chain = 4096, mask = 16777215 }
 
-; head[hash]: the latest position with that 3-byte hash; prev[pos % 32768]:
-; the position before it on the same chain, or -1.
-private type GzChains = { head: Arr i64 _, prev: Arr i64 _ }
-private fn gz_hash(borrow bytes: Arr u8 n, pos: i64) -> i64
-  = let v = if pos + 4 <= n then bit_and(byte_read_le(bytes, pos, 4), 16777215)
+; head[hash]: the latest position with that hash of its next three or four
+; bytes; prev[pos % 32768]: the position before it on the same chain, or -1.
+; Both have a power of two of entries, fewer for a short input.
+private type GzChains = { head: Arr i32 _, prev: Arr i32 _ }
+private fn gz_least(mask: i64) -> i64 = if mask == 16777215 then 3 else 4
+private fn gz_hash(borrow bytes: Arr u8 n, pos: i64, mask: i64, size: i64) -> i64
+  = let v = if pos + 4 <= n then bit_and(byte_read_le(bytes, pos, 4), mask)
       else byte_read_le(bytes, pos, 2) + shift_left(byte_read_le(bytes, pos + 2, 1), 16) in
-    bit_and(shift_right(wrapping_mul(v, 2654435761), 17), 32767)
+    bit_and(shift_right(wrapping_mul(v, 2654435761), 17), size - 1)
+private fn gz_chains(size: i64{size >= 0}) -> GzChains
+  = GzChains { head = arr(i in 0..size) i32(-1), prev = arr(i in 0..size) i32(-1) }
+; The least power of two from 256 to 32768 that holds n positions.
+private fn gz_chain_size(n: i64) -> i64 {result >= 0}
+  = let size = loop(size = 256) while size < 32768 && size < n next(size * 2) yield size in if size >= 0 then size else 0
 private fn gz_link(move t: GzChains, h: i64, pos: i64, old: i64) -> GzChains
   = let head = t.head in let prev = t.prev in
-    GzChains { head = gz_put(head, h, pos), prev = gz_put(prev, bit_and(pos, 32767), old) }
-; Hashes positions [from, to) that have three bytes.
-private fn gz_insert(move t: GzChains, borrow bytes: Arr u8 n, from: i64, to: i64) -> GzChains
-  = let end = if to < n - 2 then to else n - 2 in
+    GzChains { head = gz_put32(head, h, pos), prev = gz_put32(prev, bit_and(pos, len(prev) - 1), old) }
+; Hashes positions [from, to) that have enough bytes after them.
+private fn gz_insert(move t: GzChains, borrow bytes: Arr u8 n, from: i64, to: i64, mask: i64) -> GzChains
+  = let end = gz_min(to, n - gz_least(mask) + 1) in let size = len(t.head) in
     loop(p = from, t = t) while p < end
-      next(p + 1, let h = gz_hash(bytes, p) in let old = gz_get(t.head, h) in gz_link(t, h, p, old)) yield t
+      next(p + 1, let h = gz_hash(bytes, p, mask, size) in let old = gz_get32(t.head, h) in gz_link(t, h, p, old)) yield t
 
 ; One step of comparing bytes from a and b (a < b) at offset k, eight at a
 ; time: twice the equal count so far, plus one once a difference is found.
@@ -878,13 +901,13 @@ private fn gz_try(borrow bytes: Arr u8 n, c: i64, pos: i64, found: i64, most: i6
     if l > best then l + shift_left(pos - c, 9) else found
 ; The longest match for `pos` along the chain from `cand` that beats `best`
 ; (at least 2), as length + distance * 512; `best` itself when none does.
-private fn gz_longest(borrow bytes: Arr u8 n, borrow prev: Arr i64 m, cand: i64, pos: i64, best: i64, chain: i64, nice: i64) -> i64
+private fn gz_longest(borrow bytes: Arr u8 n, borrow prev: Arr i32 m, cand: i64, pos: i64, best: i64, chain: i64, nice: i64) -> i64
   = let most = gz_min(258, n - pos) in let enough = gz_min(nice, most) in let limit = pos - 32767 in
     loop(c = cand, left = chain, found = best) while c >= limit && c >= 0 && c < pos && left > 0 && bit_and(found, 511) < enough
-      next(gz_get(prev, bit_and(c, 32767)), left - 1, gz_try(bytes, c, pos, found, most)) yield found
+      next(gz_get32(prev, bit_and(c, m - 1)), left - 1, gz_try(bytes, c, pos, found, most)) yield found
 
-private type GzLz = { pos: i64, plen: i64, pdist: i64, avail: bool, ntok: i64, start: i64, chains: GzChains, toks: Arr i64 _, w: GzOut }
-private fn gz_store(move toks: Arr i64 _, at: i64, tok: i64) -> Arr i64 _ = check at >= 0 && at < len(toks) in set(toks, at, tok)
+private type GzLz = { pos: i64, plen: i64, pdist: i64, avail: bool, ntok: i64, start: i64, chains: GzChains, toks: Arr i32 _, w: GzOut }
+private fn gz_store(move toks: Arr i32 _, at: i64, tok: i64) -> Arr i32 _ = check at >= 0 && at < len(toks) in set(toks, at, i32(tok))
 ; Appends a symbol that ends at input byte `cur`; a full buffer becomes a block.
 private fn gz_push(move s: GzLz, tok: i64, cur: i64, borrow bytes: Arr u8 n, borrow tabs: GzTabs) -> GzLz
   = let pos = s.pos in let plen = s.plen in let pdist = s.pdist in let avail = s.avail in
@@ -899,15 +922,15 @@ private fn gz_push(move s: GzLz, tok: i64, cur: i64, borrow bytes: Arr u8 n, bor
 private fn gz_fast(move s: GzLz, borrow bytes: Arr u8 n, cfg: GzCfg, borrow tabs: GzTabs) -> GzLz
   = let pos = s.pos in let ntok = s.ntok in let start = s.start in
     let chains = s.chains in let toks = s.toks in let w = s.w in
-    let can = pos + 3 <= n in
-    let h = if can then gz_hash(bytes, pos) else 0 in
-    let cand = if can then gz_get(chains.head, h) else 0 - 1 in
+    let can = pos + gz_least(cfg.mask) <= n in
+    let h = if can then gz_hash(bytes, pos, cfg.mask, len(chains.head)) else 0 in
+    let cand = if can then gz_get32(chains.head, h) else 0 - 1 in
     let chains = if can then gz_link(chains, h, pos, cand) else chains in
     let found = if cand >= 0 && pos - cand <= 32767 then gz_longest(bytes, chains.prev, cand, pos, 2, cfg.chain, cfg.nice) else 2 in
     let flen = bit_and(found, 511) in
     if flen >= 3 then
       let end = pos + flen in
-      let chains = if flen <= cfg.lazy then gz_insert(chains, bytes, pos + 1, end) else chains in
+      let chains = if flen <= cfg.lazy then gz_insert(chains, bytes, pos + 1, end, cfg.mask) else chains in
       gz_push(GzLz { pos = end, plen = 2, pdist = 0, avail = false, ntok = ntok, start = start, chains = chains, toks = toks, w = w },
         shift_left(flen, 16) + shift_right(found, 9), end, bytes, tabs)
     else gz_push(GzLz { pos = pos + 1, plen = 2, pdist = 0, avail = false, ntok = ntok, start = start, chains = chains, toks = toks, w = w },
@@ -920,9 +943,9 @@ private fn gz_lazy(move s: GzLz, borrow bytes: Arr u8 n, cfg: GzCfg, borrow tabs
   = let pos = s.pos in let plen = s.plen in let pdist = s.pdist in let avail = s.avail in
     let ntok = s.ntok in let start = s.start in
     let chains = s.chains in let toks = s.toks in let w = s.w in
-    let can = pos + 3 <= n in
-    let h = if can then gz_hash(bytes, pos) else 0 in
-    let cand = if can then gz_get(chains.head, h) else 0 - 1 in
+    let can = pos + gz_least(cfg.mask) <= n in
+    let h = if can then gz_hash(bytes, pos, cfg.mask, len(chains.head)) else 0 in
+    let cand = if can then gz_get32(chains.head, h) else 0 - 1 in
     let chains = if can then gz_link(chains, h, pos, cand) else chains in
     let found = if cand >= 0 && pos - cand <= 32767 && plen < cfg.lazy then
         gz_longest(bytes, chains.prev, cand, pos, plen, if plen >= cfg.good then shift_right(cfg.chain, 2) else cfg.chain, cfg.nice)
@@ -931,7 +954,7 @@ private fn gz_lazy(move s: GzLz, borrow bytes: Arr u8 n, cfg: GzCfg, borrow tabs
     let mlen = if flen == 3 && fdist > 4096 then 2 else flen in
     if plen >= 3 && mlen <= plen then
       let end = pos - 1 + plen in
-      let chains = gz_insert(chains, bytes, pos + 1, end) in
+      let chains = gz_insert(chains, bytes, pos + 1, end, cfg.mask) in
       gz_push(GzLz { pos = end, plen = 2, pdist = 0, avail = false, ntok = ntok, start = start, chains = chains, toks = toks, w = w },
         shift_left(plen, 16) + pdist, end, bytes, tabs)
     else if avail then
@@ -939,17 +962,19 @@ private fn gz_lazy(move s: GzLz, borrow bytes: Arr u8 n, cfg: GzCfg, borrow tabs
         byte_read_le(bytes, pos - 1, 1), pos, bytes, tabs)
     else GzLz { pos = pos + 1, plen = mlen, pdist = fdist, avail = true, ntok = ntok, start = start, chains = chains, toks = toks, w = w }
 
-private fn gz_lz(move w: GzOut, borrow bytes: Arr u8 n, level: i64, last: bool) -> GzOut
-  = let cfg = gz_config(level) in let tabs = gz_tables() in
-    let window = if n < 32768 then n + 1 else 32768 in
-    let syms = if n < 16383 then n + 1 else 16383 in
-    let init = GzLz { pos = 0, plen = 2, pdist = 0, avail = false, ntok = 0, start = 0,
-      chains = GzChains { head = arr(i in 0..32768) (0 - 1), prev = arr(i in 0..window) (0 - 1) }, toks = arr(i in 0..syms) 0, w = w } in
+; Compresses bytes[from..n); matches may reach back into bytes[0..from), of
+; which chains knows the positions before `known`.
+private type GzDone = { w: GzOut, chains: GzChains }
+private fn gz_lz(move w: GzOut, move chains: GzChains, borrow bytes: Arr u8 n, known: i64, from: i64, level: i64, last: bool, borrow tabs: GzTabs) -> GzDone
+  = let cfg = gz_config(level) in let left = n - from in
+    let syms = if left < 0 then 1 else if left < 16383 then left + 1 else 16383 in
+    let init = GzLz { pos = from, plen = 2, pdist = 0, avail = false, ntok = 0, start = from,
+      chains = gz_insert(chains, bytes, known, from, cfg.mask), toks = arr(i in 0..syms) i32(0), w = w } in
     let s = if level <= 3 then loop(s = init) while s.pos < n next(gz_fast(s, bytes, cfg, tabs)) yield s
       else loop(s = init) while s.pos < n next(gz_lazy(s, bytes, cfg, tabs)) yield s in
     let s = if s.avail then gz_push(s, byte_read_le(bytes, n - 1, 1), n, bytes, tabs) else s in
-    let toks = s.toks in let ntok = s.ntok in let start = s.start in let w = s.w in
-    gz_block(w, toks, ntok, bytes, start, n, last, tabs)
+    let toks = s.toks in let ntok = s.ntok in let start = s.start in let w = s.w in let chains = s.chains in
+    GzDone { w = gz_block(w, toks, ntok, bytes, start, n, last, tabs), chains = chains }
 
 ; ---- Encoders ---------------------------------------------------------------
 
@@ -965,7 +990,7 @@ private fn gz_open(n: i64, level: i64, size: i64, low: i64, high: i64) -> GzOut
     let out = byte_write_le(out, 0, low, 8) in
     GzOut { out = byte_write_le(out, 8, high, 2), olen = size, acc = 0, nbits = 0 }
 private fn gz_deflate(move w: GzOut, borrow bytes: Arr u8 n, level: i64) -> GzOut
-  = let w = if level == 0 then gz_stored(gz_room(w, gz_block_room(n)), bytes, 0, n, true) else gz_lz(w, bytes, level, true) in
+  = let w = if level == 0 then gz_stored(gz_room(w, gz_block_room(n)), bytes, 0, n, true) else gz_lz(w, gz_chains(gz_chain_size(n)), bytes, 0, 0, level, true, gz_tables()).w in
     gz_room(gz_align(w), 8)
 private fn gz_append(move w: GzOut, value: i64, width: i64) -> GzOut
   = let olen = w.olen in let out = w.out in
@@ -1003,26 +1028,56 @@ fn gzip_encode(borrow bytes: Arr u8 n, level: i64) -> BytesResult
 ; Compressing in pieces. deflate_part gives one piece as whole blocks that end
 ; on a byte boundary (a sync flush), so everything written so far can be
 ; decoded as it stands; deflate_last gives the two bytes that end the stream.
-; Joined in order they are one raw DEFLATE stream. A match does not reach back
-; into an earlier piece: pieces of 64 KiB and up compress like a single call.
+; Joined in order they are one raw DEFLATE stream. Pieces of deflate_part know
+; nothing of each other; deflater_part keeps the last 32 KiB written and
+; where to look in them, so that small pieces compress well and quickly.
 fn deflate_part(borrow bytes: Arr u8 n, level: i64) -> BytesResult
   = if gz_invalid(n, level) then gz_reject(level) else
     let w = gz_open(n, level, 0, 0, 0) in
-    let w = if n == 0 then w else if level == 0 then gz_stored(gz_room(w, gz_block_room(n)), bytes, 0, n, false) else gz_lz(w, bytes, level, false) in
-    gz_result(gz_append(gz_align(gz_bits(gz_room(w, 16), 0, 3)), 4294901760, 4))
+    gz_flushed(if n == 0 then w else if level == 0 then gz_stored(gz_room(w, gz_block_room(n)), bytes, 0, n, false)
+      else gz_lz(w, gz_chains(gz_chain_size(n)), bytes, 0, 0, level, false, gz_tables()).w)
+; An empty stored block, which ends the output on a byte boundary.
+private fn gz_flushed(move w: GzOut) -> BytesResult = gz_result(gz_append(gz_align(gz_bits(gz_room(w, 16), 0, 3)), 4294901760, 4))
+; data: the last bytes written, at least 32 KiB of them once there are that
+; many; chains and tabs are made with the first piece (about 260 KiB).
+type Deflater = { level: i64, data: Arr u8 _, chains: GzChains, tabs: GzTabs }
+type DeflaterPart = { state: Deflater, result: BytesResult }
+fn deflater(level: i64) -> Deflater
+  = Deflater { level = level, data = "", chains = gz_chains(0),
+      tabs = GzTabs { lens = gz_zeros(0), dists = gz_zeros(0), dinfo = gz_zeros(0), fixlit = gz_zeros(0), fixdist = gz_zeros(0) } }
+; The next piece. A refused piece (error 22) leaves the state as it was. The
+; work is that of the piece alone, however much was written before it.
+fn deflater_part(move state: Deflater, borrow bytes: Arr u8 n) -> DeflaterPart
+  = if state.level <= 0 || n == 0 || gz_invalid(n, state.level) then let result = deflate_part(bytes, state.level) in DeflaterPart { state = state, result = result } else
+    let level = state.level in let before = state.data in let from = len(before) in
+    let chains = if len(state.chains.head) == 0 then gz_chains(32768) else state.chains in
+    let tabs = if len(state.tabs.lens) == 0 then gz_tables() else state.tabs in
+    let data = concat(before, bytes) in
+    let known = from - gz_least(gz_config(level).mask) + 1 in
+    let done = gz_lz(gz_open(n, level, 0, 0, 0), chains, data, if known > 0 then known else 0, from, level, false, tabs) in
+    DeflaterPart { result = gz_flushed(done.w), state = gz_slide(Deflater { level = level, data = data, chains = done.chains, tabs = tabs }) }
+; Past 128 KiB only the last 32 to 64 KiB stay. They move down by a multiple
+; of 32768, so that a position keeps its place in prev.
+private fn gz_slide(move state: Deflater) -> Deflater
+  = let n = len(state.data) in if n <= 131072 then state else
+    let by = (n - 32768) / 32768 * 32768 in let level = state.level in let tabs = state.tabs in
+    let data = state.data in let head = state.chains.head in let prev = state.chains.prev in let low = by in
+    Deflater { level = level, data = byte_copy(arr(i in 0..(if n > by then n - by else 0)) u8(0), 0, byte_slice(data, by, n)), tabs = tabs,
+      chains = GzChains { head = arr(i in 0..len(head)) i32(let p = i64(head[i]) in if p < low then -1 else p - low), prev = arr(i in 0..len(prev)) i32(let p = i64(prev[i]) in if p < low then -1 else p - low) } }
 fn deflate_last() -> Arr u8 _ = "\x03\x00"
 
 ; A gzip member written in pieces: gzip_first gives the header, gzip_part a
-; piece of the body, gzip_last the trailer.
-type GzipWriter = { level: i64, crc: i64, size: i64 }
+; piece of the body, gzip_last the trailer. The writer keeps the last 32 KiB,
+; as a Deflater does.
+type GzipWriter = { level: i64, crc: i64, size: i64, deflater: Deflater }
 type GzipPart = { writer: GzipWriter, result: BytesResult }
-fn gzip_writer(level: i64) -> GzipWriter = GzipWriter { level = level, crc = 4294967295, size = 0 }
+fn gzip_writer(level: i64) -> GzipWriter = GzipWriter { level = level, crc = 4294967295, size = 0, deflater = deflater(level) }
 fn gzip_first(borrow writer: GzipWriter) -> Arr u8 _
   = if writer.level == 9 then "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff" else if writer.level == 1 then "\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\xff" else "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
 fn gzip_part(writer: GzipWriter, borrow bytes: Arr u8 n) -> GzipPart
-  = let part = deflate_part(bytes, writer.level) in
-    if !part.ok then GzipPart { writer = writer, result = part } else
-    GzipPart { writer = GzipWriter { level = writer.level, crc = crc_range(writer.crc, bytes, 0, n), size = writer.size + n }, result = part }
+  = let level = writer.level in let crc = writer.crc in let size = writer.size in
+    let part = deflater_part(writer.deflater, bytes) in let ok = part.result.ok in
+    GzipPart { writer = GzipWriter { level = level, crc = if ok then crc_range(crc, bytes, 0, n) else crc, size = if ok then size + n else size, deflater = part.state }, result = part.result }
 fn gzip_last(writer: GzipWriter) -> Arr u8 _
   = let tail = arr(i in 0..10) u8(0) in
     byte_write_le(byte_write_le(byte_write_le(tail, 0, 3, 2), 2, bit_xor(writer.crc, 4294967295), 4), 6, bit_and(writer.size, 4294967295), 4)
@@ -1030,16 +1085,15 @@ fn gzip_last(writer: GzipWriter) -> Arr u8 _
 fn gzip_body_start(borrow bytes: Arr u8 n) -> IntResult = gzip_header(bytes, 0)
 
 ; Decompressing a raw DEFLATE stream in pieces. inflate_part takes the next
-; bytes and gives what they add to the output. Output comes a block at a time:
-; a block is decoded once all of it has arrived (one cut short waits for the
-; next piece, and past 64 KiB waiting it is tried again each time an eighth
-; more has come). `limit` bounds the whole output.
-type Inflater = { status: i64, pending: Arr u8 _, bit: i64, out: Arr u8 _, olen: i64, sent: i64, total: i64, limit: i64, tried: i64,
+; bytes and gives what they add to the output: everything that has arrived is
+; decoded, up to the last whole code, and nothing is decoded twice (only a
+; stored block waits until all of it is there). `limit` bounds the whole output.
+type Inflater = { status: i64, pending: Arr u8 _, bit: i64, out: Arr u8 _, olen: i64, sent: i64, total: i64, limit: i64, open: bool, last: bool,
   lit: DflHuff, dist: DflHuff, fixed: bool }
 type InflatePart = { state: Inflater, bytes: Arr u8 _ }
 fn inflater(limit: i64) -> Inflater
   = Inflater { status = if limit < 0 then -13 else 1, pending = "", bit = 0, out = arr(i in 0..65552) u8(0), olen = 0, sent = 0, total = 0,
-      limit = if limit < 0 then 0 else dfl_cap(limit), tried = 0, lit = dfl_no_huff(), dist = dfl_no_huff(), fixed = false }
+      limit = if limit < 0 then 0 else dfl_cap(limit), open = false, last = false, lit = dfl_no_huff(), dist = dfl_no_huff(), fixed = false }
 ; True once the final block has been decoded.
 fn inflate_done(borrow state: Inflater) -> bool = state.status == 2
 ; The error that stopped the stream, if one did.
@@ -1049,28 +1103,46 @@ fn inflate_error(borrow state: Inflater) -> Error
 fn inflate_rest(borrow state: Inflater) -> Arr u8 _
   = if state.status != 2 then "" else let from = shift_right(state.bit + 7, 3) in let size = len(state.pending) in
     if from >= size then "" else byte_slice(state.pending, from, size)
-private type InflateRound = { s: DflStream, more: bool }
+; open: inside a block whose tables s holds, with s.run at its next code.
+private type InflateRound = { s: DflStream, more: bool, open: bool }
+private fn inflate_codes(move s: DflStream, borrow input: Arr u8 n, allow: i64) -> InflateRound
+  = let lit = s.lit in let dist = s.dist in let fixed = s.fixed in
+    let run = dfl_finish(dfl_codes(s.run, input, lit, dist, 0, allow)) in
+    let status = run.status in let pos = run.pos in let olen = run.olen in let last = run.last in
+    ; Fewer than 64 bits left can make a whole code look wrong or cut short: to
+    ; be read again, from this code, when more has come.
+    let cut = status == -1 || (status < 0 && status != -13 && n * 8 - pos < 64) in
+    if !cut then InflateRound { s = DflStream { run = run, lit = lit, dist = dist, fixed = fixed }, more = status == 1, open = false } else
+    InflateRound { s = DflStream { run = DflRun { out = run.out, olen = olen, pos = pos, status = 1, last = last }, lit = lit, dist = dist, fixed = fixed }, more = false, open = true }
 private fn inflate_round(move r: InflateRound, borrow input: Arr u8 n, allow: i64) -> InflateRound
-  = let s = r.s in let pos = s.run.pos in let olen = s.run.olen in
-    let t = dfl_step(s, input, 0, allow) in
-    let status = t.run.status in let reached = t.run.pos in
-    if (status == 1 || status == 2) && reached <= n * 8 then InflateRound { s = t, more = status == 1 } else
-    if status == -1 || reached > n * 8 || (status < 0 && status != -13 && n * 8 - reached < 64) || status == 0 then
-      ; Cut short: back to the start of this block, to wait for more.
-      (let lit = t.lit in let dist = t.dist in let fixed = t.fixed in let out = t.run.out in
-       InflateRound { s = DflStream { run = DflRun { out = out, olen = olen, pos = pos, status = 1, last = false }, lit = lit, dist = dist, fixed = fixed }, more = false })
-    else InflateRound { s = t, more = false }
+  = let open = r.open in let s = r.s in let lit = s.lit in let dist = s.dist in let fixed = s.fixed in
+    let pos = s.run.pos in let olen = s.run.olen in let last = s.run.last in let out = s.run.out in
+    if open then inflate_codes(DflStream { run = DflRun { out = out, olen = olen, pos = pos, status = 0, last = last }, lit = lit, dist = dist, fixed = fixed }, input, allow) else
+    if pos + 3 > n * 8 then InflateRound { s = DflStream { run = DflRun { out = out, olen = olen, pos = pos, status = 1, last = false }, lit = lit, dist = dist, fixed = fixed }, more = false, open = false } else
+    let w = dfl_window(input, pos) in let kind = bit_and(shift_right(w, 1), 3) in
+    let started = DflRun { out = out, olen = olen, pos = pos + 3, status = 0, last = bit_and(w, 1) == 1 } in
+    if kind == 1 then inflate_codes(dfl_with_fixed(DflStream { run = started, lit = lit, dist = dist, fixed = fixed }), input, allow) else
+    let head = if kind == 2 then dfl_dynamic_head(started, input) else
+      DflStream { run = dfl_finish(if kind == 0 then dfl_stored(started, input, allow) else dfl_fail(started, -2)), lit = lit, dist = dist, fixed = fixed } in
+    let status = head.run.status in
+    if status == 0 then inflate_codes(head, input, allow) else
+    if status > 0 then InflateRound { s = head, more = status == 1, open = false } else
+    if status == -1 || (kind == 2 && n * 8 - pos < 2400) then
+      ; Cut short: back to the start of this block, to wait for more. (The
+      ; tables of a dynamic block take at most 2,300 bits.)
+      (let lit = head.lit in let dist = head.dist in let fixed = head.fixed in let out = head.run.out in
+       InflateRound { s = DflStream { run = DflRun { out = out, olen = olen, pos = pos, status = 1, last = false }, lit = lit, dist = dist, fixed = fixed }, more = false, open = false })
+    else InflateRound { s = head, more = false, open = false }
 fn inflate_part(move state: Inflater, borrow bytes: Arr u8 n) -> InflatePart
   = if state.status != 1 then
       (if state.status == 2 && n > 0 then let pending = concat(state.pending, bytes) in InflatePart { state = state with { pending = pending }, bytes = "" } else InflatePart { state = state, bytes = "" })
     else
     let pending = concat(state.pending, bytes) in let size = len(pending) in
-    if size > 65536 && size - state.tried < shift_right(state.tried, 3) then InflatePart { state = state with { pending = pending }, bytes = "" } else
     let start = state.olen in let allow = start + (state.limit - state.total) in
     let lit = state.lit in let dist = state.dist in let out = state.out in
-    let first = InflateRound { s = DflStream { run = DflRun { out = out, olen = start, pos = state.bit, status = 1, last = false }, lit = lit, dist = dist, fixed = state.fixed }, more = true } in
+    let first = InflateRound { s = DflStream { run = DflRun { out = out, olen = start, pos = state.bit, status = 1, last = state.last }, lit = lit, dist = dist, fixed = state.fixed }, more = true, open = state.open } in
     let done = loop(r = first) while r.more next(inflate_round(r, pending, allow)) yield r in
-    let run = done.s.run in let status = run.status in let pos = run.pos in let olen = run.olen in
+    let run = done.s.run in let status = run.status in let pos = run.pos in let olen = run.olen in let last = run.last in
     let lit = done.s.lit in let dist = done.s.dist in let fixed = done.s.fixed in
     let grown = if olen > start then byte_slice(run.out, start, olen) else "" in
     ; Past 128 KiB of output held, keep the last 32 KiB: all a match can reach.
@@ -1080,5 +1152,5 @@ fn inflate_part(move state: Inflater, borrow bytes: Arr u8 n) -> InflatePart
     let used = if status == 2 then 0 else shift_right(pos, 3) in
     let rest = if used <= 0 then pending else if used >= size then "" else byte_slice(pending, used, size) in
     InflatePart { state = Inflater { status = status, pending = rest, bit = pos - used * 8, out = kept, olen = if trim then 32768 else olen, sent = 0,
-        total = state.total + (olen - start), limit = state.limit, tried = if status == 1 && pos - used * 8 < len(rest) * 8 then len(rest) else 0, lit = lit, dist = dist, fixed = fixed },
+        total = state.total + (olen - start), limit = state.limit, open = done.open, last = last, lit = lit, dist = dist, fixed = fixed },
       bytes = grown }

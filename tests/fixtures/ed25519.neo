@@ -2,7 +2,7 @@ import "std:ed25519"
 import "std:io"
 import "std:sha256"
 import "std:strings"
-; Ed25519: twelve seeds and message lengths. The digest of every public key
+; Ed25519: 200 seeds and messages. The digest of every public key
 ; and signature is the one tests/fixtures/ed25519.go prints with Go's
 ; crypto/ed25519. Each signature verifies, and a changed message, signature,
 ; public key or an S raised by the group order does not. Then RFC 8032's
@@ -37,9 +37,9 @@ fn step(move s:Sum, c:i64, size:i64) -> Sum
       fault(!ed25519_verify(public.value,message,str_slice(signed.value,0,63))) in
     Sum { bad=s.bad+faults, stream=sha256_stream_add(sha256_stream_add(s.stream,public.value),signed.value) }
 effect(fs) fn main() -> unit
-  = let s=loop (c=0, s=Sum { bad=0, stream=sha256_stream_start() }) while c<12
+  = let s=loop (c=0, s=Sum { bad=0, stream=sha256_stream_start() }) while c<200
       next (c+1,step(s,c,if c==0 then 0 else if c==1 then 1 else if c==2 then 2 else if c==3 then 31 else if c==4 then 32 else if c==5 then 33 else
-        if c==6 then 63 else if c==7 then 64 else if c==8 then 65 else if c==9 then 127 else if c==10 then 200 else 1000)) yield s in
+        if c==6 then 63 else if c==7 then 64 else if c==8 then 65 else if c==9 then 127 else if c==10 then 200 else if c==11 then 1000 else (c-12)%131)) yield s in
     let seed=unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") in
     let public=ed25519_public(seed) in let signed=ed25519_sign(seed,"") in
     let rfc=public.ok && signed.ok && str_equal(hex(public.value),"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") &&

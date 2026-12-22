@@ -1,26 +1,67 @@
 ; Legacy SHA-1 for WebSocket handshakes and STUN HMAC interoperability only.
 ; Do not use SHA-1 for new signatures or content integrity designs.
 import "std:strings"
-private fn sha1_u32(v:i64) -> i64 = bit_and(v,4294967295)
-private fn sha1_rol(v:i64,n:i64) -> i64 = sha1_u32(bit_or(shift_left(v,n),shift_right(v,32-n)))
+import "std:native"
+private inline fn sha1_u32(v:i64) -> i64 = bit_and(v,4294967295)
+private inline fn sha1_rol(v:i64,n:i64) -> i64 = sha1_u32(bit_or(shift_left(v,n),shift_right(sha1_u32(v),32-n)))
 type Sha1State = { a:i64,b:i64,c:i64,d:i64,e:i64 }
-private fn sha1_block(s:Sha1State,text:Arr u8 n,block:i64,padded:i64) -> Sha1State
-  = check n<=1048576 && block>=0 && block<=16385 && padded>=8 in
-    let initial=arr(j in 0..80) if j>=16 then 0 else loop(k=0,value=0) while k<4 next(k+1,
-      let at=block*64+j*4+k in let byte=if at<n then check at>=0 && at<n in i64(text[at]) else if at==n then 128 else if at>=padded-8 then bit_and(shift_right(n*8,(padded-1-at)*8),255) else 0 in value*256+byte) yield value in
-    let words=loop(i=16,w=initial) while i<80 next(i+1,check i>=16 && i<80 && len(w)==80 in set(w,i,sha1_rol(bit_xor(bit_xor(w[i-3],w[i-8]),bit_xor(w[i-14],w[i-16])),1))) yield w in
-    let r=loop(i=0,r=s) while i<80 next(i+1,check i>=0 && i<len(words) in
-      let f=if i<20 then bit_or(bit_and(r.b,r.c),bit_and(bit_xor(r.b,4294967295),r.d)) else if i<40 || i>=60 then bit_xor(bit_xor(r.b,r.c),r.d) else bit_or(bit_or(bit_and(r.b,r.c),bit_and(r.b,r.d)),bit_and(r.c,r.d)) in
-      let k=if i<20 then 1518500249 else if i<40 then 1859775393 else if i<60 then 2400959708 else 3395469782 in
-      Sha1State { a=sha1_u32(sha1_rol(r.a,5)+f+r.e+k+words[i]),b=r.a,c=sha1_rol(r.b,30),d=r.c,e=r.d }) yield r in
+; The last sixteen message words, two to an i64: w0 holds words 0 and 1, the
+; first in the high half.
+private type Sha1Words = { w0:i64,w1:i64,w2:i64,w3:i64,w4:i64,w5:i64,w6:i64,w7:i64 }
+private inline fn sha1_mix(kind:i64,b:i64,c:i64,d:i64) -> i64
+  = if kind==0 then bit_xor(d,bit_and(b,bit_xor(c,d))) else if kind==2 then bit_or(bit_and(b,c),bit_and(d,bit_or(b,c))) else bit_xor(bit_xor(b,c),d)
+private inline fn sha1_key(kind:i64) -> i64 = if kind==0 then 1518500249 else if kind==1 then 1859775393 else if kind==2 then 2400959708 else 3395469782
+private inline fn sha1_round(s:Sha1State,kind:i64,word:i64) -> Sha1State
+  = Sha1State { a=sha1_u32(wrapping_add(wrapping_add(wrapping_add(sha1_rol(s.a,5),sha1_mix(kind,s.b,s.c,s.d)),wrapping_add(s.e,sha1_key(kind))),word)),
+      b=s.a,c=sha1_rol(s.b,30),d=s.c,e=s.d }
+private inline fn sha1_two(s:Sha1State,kind:i64,pair:i64) -> Sha1State = sha1_round(sha1_round(s,kind,shift_right(pair,32)),kind,sha1_u32(pair))
+private inline fn sha1_four(s:Sha1State,kind:i64,x:i64,y:i64) -> Sha1State = sha1_two(sha1_two(s,kind,x),kind,y)
+; Both words of a pair turned left by one.
+private inline fn sha1_turn(pair:i64) -> i64 = bit_or(bit_and(shift_left(pair,1),-4294967298),bit_and(shift_right(pair,31),4294967297))
+; Words t and t+1 from words t-16, t-14, t-8 and the pair that starts at t-3.
+private inline fn sha1_next(x0:i64,x2:i64,x8:i64,x13:i64,x15:i64) -> i64
+  = sha1_turn(bit_xor(bit_xor(x0,x2),bit_xor(x8,bit_or(shift_left(x13,32),shift_right(x15,32)))))
+private inline fn sha1_schedule(w:Sha1Words) -> Sha1Words
+  = let w0=sha1_next(w.w0,w.w1,w.w4,w.w6,w.w7) in let w1=sha1_next(w.w1,w.w2,w.w5,w.w7,w0) in
+    let w2=sha1_next(w.w2,w.w3,w.w6,w0,w1) in let w3=sha1_next(w.w3,w.w4,w.w7,w1,w2) in
+    let w4=sha1_next(w.w4,w.w5,w0,w2,w3) in let w5=sha1_next(w.w5,w.w6,w1,w3,w4) in
+    let w6=sha1_next(w.w6,w.w7,w2,w4,w5) in let w7=sha1_next(w.w7,w0,w3,w5,w6) in
+    Sha1Words { w0=w0,w1=w1,w2=w2,w3=w3,w4=w4,w5=w5,w6=w6,w7=w7 }
+private fn sha1_block(s:Sha1State,borrow text:Arr u8 n,at:i64) -> Sha1State
+  = check at>=0 && at+64<=n in
+    let w=Sha1Words { w0=byte_swap64(byte_read_le(text,at,8)),w1=byte_swap64(byte_read_le(text,at+8,8)),
+      w2=byte_swap64(byte_read_le(text,at+16,8)),w3=byte_swap64(byte_read_le(text,at+24,8)),
+      w4=byte_swap64(byte_read_le(text,at+32,8)),w5=byte_swap64(byte_read_le(text,at+40,8)),
+      w6=byte_swap64(byte_read_le(text,at+48,8)),w7=byte_swap64(byte_read_le(text,at+56,8)) } in
+    let r=sha1_four(sha1_four(sha1_four(sha1_four(s,0,w.w0,w.w1),0,w.w2,w.w3),0,w.w4,w.w5),0,w.w6,w.w7) in let w=sha1_schedule(w) in
+    let r=sha1_four(sha1_four(sha1_four(sha1_four(r,0,w.w0,w.w1),1,w.w2,w.w3),1,w.w4,w.w5),1,w.w6,w.w7) in let w=sha1_schedule(w) in
+    let r=sha1_four(sha1_four(sha1_four(sha1_four(r,1,w.w0,w.w1),1,w.w2,w.w3),2,w.w4,w.w5),2,w.w6,w.w7) in let w=sha1_schedule(w) in
+    let r=sha1_four(sha1_four(sha1_four(sha1_four(r,2,w.w0,w.w1),2,w.w2,w.w3),2,w.w4,w.w5),3,w.w6,w.w7) in let w=sha1_schedule(w) in
+    let r=sha1_four(sha1_four(sha1_four(sha1_four(r,3,w.w0,w.w1),3,w.w2,w.w3),3,w.w4,w.w5),3,w.w6,w.w7) in
     Sha1State { a=sha1_u32(s.a+r.a),b=sha1_u32(s.b+r.b),c=sha1_u32(s.c+r.c),d=sha1_u32(s.d+r.d),e=sha1_u32(s.e+r.e) }
-fn sha1(text:Arr u8 n) -> Arr u8 _
-  = check n<=1048576 in let padded=(n+72)/64*64 in
-    let result=loop(i=0,s=Sha1State { a=1732584193,b=4023233417,c=2562383102,d=271733878,e=3285377520 }) while i<padded/64 next(i+1,sha1_block(s,text,i,padded)) yield s in
-    arr(i in 0..20) u8(shift_right(if i/4==0 then result.a else if i/4==1 then result.b else if i/4==2 then result.c else if i/4==3 then result.d else result.e,(3-i%4)*8))
-
+; The first `blocks` whole blocks of text, by the processor's SHA instructions where it has them.
+private fn sha1_run(state:Sha1State,borrow text:Arr u8 n,blocks:i64) -> Sha1State
+  = if blocks<=0 || blocks>n/64 then state else
+    if bit_and(native_level(),2)!=0 then
+      let s=native_sha1(text,0,blocks,state.a,state.b,state.c,state.d,state.e) in Sha1State { a=s.a,b=s.b,c=s.c,d=s.d,e=s.e }
+    else loop(i=0,state=state) while i<blocks next(i+1,sha1_block(state,text,i*64)) yield state
+; The digest of a message that ends with text, after `before` bytes in whole blocks.
+private fn sha1_close(state:Sha1State,borrow text:Arr u8 n,before:i64) -> Arr u8 _
+  = check n<=576460752303423487 && before>=0 && before<=64 in
+    let state=sha1_run(state,text,n/64) in let start=n/64*64 in let left=n-start in let size=if left<56 then 64 else 128 in
+    let last=arr(i in 0..size) u8(0) in
+    let last=loop(i=0,last=last) while i<left && i<len(last) next(i+1,byte_write_le(last,i,byte_read_le(text,start+i,1),1)) yield last in
+    let last=byte_write_le(byte_write_le(last,left,128,1),size-8,byte_swap64((before+n)*8),8) in
+    let s=sha1_run(state,last,len(last)/64) in
+    let out=arr(i in 0..20) u8(0) in
+    byte_write_le(byte_write_le(byte_write_le(out,0,byte_swap64(bit_or(shift_left(s.a,32),s.b)),8),8,byte_swap64(bit_or(shift_left(s.c,32),s.d)),8),
+      16,shift_right(byte_swap64(s.e),32),4)
+private fn sha1_start() -> Sha1State = Sha1State { a=1732584193,b=4023233417,c=2562383102,d=271733878,e=3285377520 }
+fn sha1(text:Arr u8 n) -> Arr u8 _ = sha1_close(sha1_start(),text,0)
+private fn sha1_pad_state(borrow key:Arr u8 n,pad:i64) -> Sha1State
+  = check n<=64 in let block=arr(i in 0..64) u8(pad) in
+    let block=loop(i=0,block=block) while i<n && i<len(block) next(i+1,byte_write_le(block,i,bit_xor(byte_read_le(key,i,1),pad),1)) yield block in
+    sha1_run(sha1_start(),block,1)
 fn hmac_sha1(key:Arr u8 n,message:Arr u8 m) -> Arr u8 _
-  = let bounded=if n>64 then sha1(key) else key in
-    let inner=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,54)) in
-    let outer=arr(i in 0..64) u8(bit_xor(if i<len(bounded) then i64(bounded[i]) else 0,92)) in
-    sha1(concat(outer,sha1(concat(inner,message))))
+  = let key=if n>64 then sha1(key) else key in check len(key)<=64 in
+    sha1_close(sha1_pad_state(key,92),sha1_close(sha1_pad_state(key,54),message,64),64)

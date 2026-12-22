@@ -45,6 +45,7 @@ effect(fs) fn main() -> unit
       check_that("round trip",again.ok && str_equal(shape(again),shape(table))),
       check_that("fields",str_equal(csv_field("plain",44),"plain") && str_equal(csv_field("a,b",44),"\"a,b\"") && str_equal(csv_field("a\"b\"",44),"\"a\"\"b\"\"\"") &&
         str_equal(csv_field(" pad",44),"\" pad\"") && str_equal(csv_field("a;b",59),"\"a;b\"") && str_equal(csv_field("a,b",59),"a,b") && str_equal(csv_field("",44),"")),
+      check_that("one empty field",str_equal(csv_line(arr(i in 0..1) "",44),"\"\"\r\n") && str_equal(csv_line(arr(i in 0..2) "",44),",\r\n")),
       check_that("tabs",tabs.ok && str_equal(shape(tabs),"[a][b,c][d\te]")),
       check_that("bad separator",!csv_parse_with("a",34).ok && !csv_parse_with("a",10).ok)) in
     let shown=print_out(if len(failed)==0 then "csv OK\n" else failed) in noop()

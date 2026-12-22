@@ -1,36 +1,83 @@
 import "std:strings"
-private fn base64_digit(value:i64,url:bool) -> u8
-  = check value>=0 && value<64 in
-    if url then "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[value]
-    else "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[value]
+import "std:native"
+; Eight characters at a time in an i64, one to a byte lane. For lanes below
+; 128, base64_from is 1 in each lane that is at least k (1..128).
+private inline fn base64_all(k:i64) -> i64 = wrapping_mul(k,72340172838076673)
+private inline fn base64_from(lanes:i64,k:i64) -> i64 = bit_and(shift_right(wrapping_add(lanes,base64_all(128-k)),7),base64_all(1))
+; The characters of eight 6-bit values, the first in the lowest lane.
+private inline fn base64_text(lanes:i64,url:bool) -> i64
+  = let up=wrapping_add(wrapping_add(lanes,base64_all(65)),wrapping_mul(base64_from(lanes,26),6)) in
+    let up=wrapping_sub(wrapping_sub(up,wrapping_mul(base64_from(lanes,52),75)),wrapping_mul(base64_from(lanes,62),if url then 13 else 15)) in
+    wrapping_add(up,wrapping_mul(base64_from(lanes,63),if url then 49 else 3))
+; 48 bits as eight 6-bit lanes, the topmost six bits in the lowest lane, and back.
+private inline fn base64_spread(bits:i64) -> i64
+  = let a=bit_or(shift_left(bit_and(bits,281474959933440),8),bit_and(bits,16777215)) in
+    let b=bit_or(shift_left(bit_and(a,72040001868656640),4),bit_and(a,17587891081215)) in
+    byte_swap64(bit_or(shift_left(bit_and(b,1134924423669747648),2),bit_and(b,17733194119839807)))
+private inline fn base64_gather(lanes:i64) -> i64
+  = let a=byte_swap64(lanes) in
+    let b=bit_or(shift_right(bit_and(a,4539697694678990592),2),bit_and(a,17733194119839807)) in
+    let c=bit_or(shift_right(bit_and(b,1152640029898506240),4),bit_and(b,17587891081215)) in
+    bit_or(shift_right(bit_and(c,72057589742960640),8),bit_and(c,16777215))
 fn base64_encode_mode(bytes:Arr u8 n,url:bool,padding:bool) -> Arr u8 _
-  = check n<=4611686018427387900 in let length=(n/3)*4+(if n%3==0 then 0 else if padding then 4 else n%3+1) in
-    check length>=0 in arr(i in 0..length) let group=i/4*3 in let part=i%4 in
-      check group>=0 && group<n in let a=i64(bytes[group]) in
-      let b=if group+1<n then i64(bytes[group+1]) else 0 in let c=if group+2<n then i64(bytes[group+2]) else 0 in
-      if part==0 then base64_digit(a/4,url) else if part==1 then base64_digit((a%4)*16+b/16,url) else
-      if part==2 then if group+1>=n then '=' else base64_digit((b%16)*4+c/64,url) else
-        if group+2>=n then '=' else base64_digit(c%64,url)
+  = check n<=3458764513820540925 in let length=(n/3)*4+(if n%3==0 then 0 else if padding then 4 else n%3+1) in
+    check length>=0 in
+    let wide=n>=28 && bit_and(native_level(),8)!=0 in
+    let out=if wide then native_base64_encode(bytes,length,if url then 1 else 0) else arr(i in 0..length) '=' in
+    let done=if wide then (n-28)/24*24+24 else 0 in
+    let near=if n-done>=8 then (n-done-8)/6*6+6 else 0 in let last=done+near in
+    let out=loop(i=done,at=done/3*4,out=out) while i<last
+      next(i+6,at+8,byte_write_le(out,at,base64_text(base64_spread(shift_right(byte_swap64(byte_read_le(bytes,i,8)),16)),url),8)) yield out in
+    ; At most seven bytes are left.
+    let bits=loop(i=last,bits=0) while i<n next(i+1,bit_or(bits,shift_left(byte_read_le(bytes,i,1),56-(i-last)*8))) yield bits in
+    let first=base64_text(base64_spread(shift_right(bits,16)),url) in let second=base64_text(base64_spread(bit_and(shift_left(bits,32),281474976710655)),url) in
+    let from=last/3*4 in let chars=((n-last)*4+2)/3 in
+    loop(i=0,out=out) while from+i<length
+      next(i+1,byte_write_le(out,from+i,if i>=chars then 61 else bit_and(shift_right(if i<8 then first else second,i%8*8),255),1)) yield out
 fn base64_encode(bytes:Arr u8 n) -> Arr u8 _ = base64_encode_mode(bytes,false,true)
 fn base64url_encode(bytes:Arr u8 n) -> Arr u8 _ = base64_encode_mode(bytes,true,false)
-private fn base64_value(byte:u8,url:bool) -> i64
-  = let b=i64(byte) in if b>=65 && b<=90 then b-65 else if b>=97 && b<=122 then b-97+26 else
-    if b>=48 && b<=57 then b-48+52 else if byte==(if url then '-' else '+') then 62 else if byte==(if url then '_' else '/') then 63 else -1
+private fn base64_value(b:i64,url:bool) -> i64
+  = if b>=65 && b<=90 then b-65 else if b>=97 && b<=122 then b-97+26 else
+    if b>=48 && b<=57 then b-48+52 else if b==(if url then 45 else 43) then 62 else if b==(if url then 95 else 47) then 63 else -1
+; The values of eight characters, or -1 when one of them stands for nothing.
+private inline fn base64_values(text:i64,url:bool) -> i64
+  = let low=bit_and(text,base64_all(127)) in
+    let upper=bit_xor(base64_from(low,65),base64_from(low,91)) in let lower=bit_xor(base64_from(low,97),base64_from(low,123)) in
+    let digit=bit_xor(base64_from(low,48),base64_from(low,58)) in
+    let plus=if url then bit_xor(base64_from(low,45),base64_from(low,46)) else bit_xor(base64_from(low,43),base64_from(low,44)) in
+    let slash=if url then bit_xor(base64_from(low,95),base64_from(low,96)) else bit_xor(base64_from(low,47),base64_from(low,48)) in
+    let known=bit_or(bit_or(upper,lower),bit_or(digit,bit_or(plus,slash))) in
+    if low!=text || known!=base64_all(1) then -1 else
+    let value=wrapping_sub(wrapping_sub(text,wrapping_mul(upper,65)),wrapping_mul(lower,71)) in
+    let value=wrapping_add(wrapping_add(value,wrapping_mul(digit,4)),wrapping_mul(plus,if url then 17 else 19)) in
+    if url then wrapping_sub(value,wrapping_mul(slash,32)) else wrapping_add(value,wrapping_mul(slash,16))
+private type Base64Read = { out:Arr u8 _,at:i64,ok:bool }
+private inline fn base64_eight(move read:Base64Read,borrow text:Arr u8 n,url:bool) -> Base64Read
+  = let at=read.at in let values=base64_values(byte_read_le(text,at,8),url) in
+    if values<0 then read with { ok=false } else
+    Base64Read { out=byte_write_le(read.out,at/4*3,byte_swap64(shift_left(base64_gather(values),16)),8),at=at+8,ok=true }
+; Up to four of the last characters, before `end`.
+private fn base64_few(move read:Base64Read,borrow text:Arr u8 n,end:i64,url:bool) -> Base64Read
+  = let at=read.at in let count=if end-at<4 then end-at else 4 in
+    let bits=loop(i=0,bits=0) while i<count && bits>=0
+      next(i+1,let value=base64_value(byte_read_le(text,at+i,1),url) in if value<0 then -1 else bits+shift_left(value,18-i*6)) yield bits in
+    if bits<0 then read with { ok=false } else
+    let out=loop(i=0,out=read.out) while i<count-1
+      next(i+1,byte_write_le(out,at/4*3+i,bit_and(shift_right(bits,16-i*8),255),1)) yield out in
+    Base64Read { out=out,at=at+count,ok=true }
 fn base64_decode_mode(text:Arr u8 n,url:bool,padded:bool) -> BytesResult
-  = let pads=if n>0 && text[n-1]=='=' then if n>1 && text[n-2]=='=' then 2 else 1 else 0 in
+  = let size=n in let last=if size>0 then byte_read_le(text,size-1,1) else 0 in
+    let pads=if last!=61 then 0 else if size>1 && byte_read_le(text,size-2,1)==61 then 2 else 1 in
     let useful=n-pads in
-    let valid=(!padded || n%4==0) && (padded || pads==0) && useful%4!=1 && pads<=2 &&
-      (pads==0 || useful%4==4-pads) && loop(i=0,ok=true) while ok && i<useful
-        next(i+1,check i>=0 && i<n in base64_value(text[i],url)>=0) yield ok in
-    if !valid then bytes_error(22,"invalid base64 encoding",0) else
-    let tail=if useful==0 then 0 else base64_value(text[useful-1],url) in
-    if useful%4==2 && tail%16!=0 || useful%4==3 && tail%4!=0 then bytes_error(22,"noncanonical base64 tail",useful) else
-      let length=(useful/4)*3+(if useful%4==0 then 0 else useful%4-1) in check length>=0 in
-      bytes_ok(arr(i in 0..length)
-        let at=i/3*4 in let part=i%3 in check at>=0 && at+1<n in
-        let a=base64_value(text[at],url) in let b=base64_value(text[at+1],url) in
-        let c=if at+2<useful then check at+2>=0 && at+2<n in base64_value(text[at+2],url) else 0 in
-        let d=if at+3<useful then check at+3>=0 && at+3<n in base64_value(text[at+3],url) else 0 in
-        u8(if part==0 then a*4+b/16 else if part==1 then (b%16)*16+c/4 else (c%4)*64+d))
+    if (padded && n%4!=0) || (!padded && pads!=0) || useful%4==1 || (pads!=0 && useful%4!=4-pads) then bytes_error(22,"invalid base64 encoding",0) else
+    let length=(useful/4)*3+(if useful%4==0 then 0 else useful%4-1) in check length>=0 && useful>=0 in
+    let start=if useful>=64 && bit_and(native_level(),8)!=0 then
+        let wide=native_base64_decode(text,useful,length,if url then 1 else 0) in Base64Read { out=wide.bytes,at=wide.count,ok=true }
+      else Base64Read { out=arr(i in 0..length) u8(0),at=0,ok=true } in
+    let read=loop(read=start) while read.ok && read.at+8<=useful && read.at/4*3+8<=length next(base64_eight(read,text,url)) yield read in
+    let read=loop(read=read) while read.ok && read.at<useful next(base64_few(read,text,useful,url)) yield read in
+    if !read.ok then bytes_error(22,"invalid base64 encoding",0) else
+    let tail=if useful==0 then 0 else base64_value(byte_read_le(text,useful-1,1),url) in
+    if useful%4==2 && tail%16!=0 || useful%4==3 && tail%4!=0 then bytes_error(22,"noncanonical base64 tail",useful) else bytes_ok(read.out)
 fn base64_decode(text:Arr u8 n) -> BytesResult = base64_decode_mode(text,false,true)
 fn base64url_decode(text:Arr u8 n) -> BytesResult = base64_decode_mode(text,true,false)

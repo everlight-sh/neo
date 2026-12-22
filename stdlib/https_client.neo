@@ -113,6 +113,7 @@ private effect(net,time) fn http_client_tunnel(socket:Socket,borrow client:HttpC
 private effect(fs,net,time,process) fn http_client_connect(arena:Arena,move client:HttpClient,deadline:i64) -> HttpConnect
   = let proxied=len(client.proxy)>0 in
     if proxied && (client.proxy_port<1 || client.proxy_port>65535) then HttpConnect { client=client,ok=false,error=Error { code=22,message="invalid proxy port",position=0 } } else
+    if !http_host_plain(client.host) || client.port<1 || client.port>65535 then HttpConnect { client=client,ok=false,error=Error { code=22,message="invalid host or port",position=0 } } else
     let name=if proxied then http_bare_host(client.proxy) else http_bare_host(client.host) in
     let looked=if !proxied && len(client.address)>0 then
         let literal=net_address(client.address) in DnsCached { cache=client.names,address=if len(literal)>0 then bytes_ok(literal) else bytes_error(22,"invalid connection address",0) }
@@ -165,7 +166,7 @@ private effect(net,time,process) fn http2_outcome<C>(io:HttpIO<C>,conn:Http2,met
   = let result=http2_exchange_headers(io,conn,method,path,host,body,deadline,limit,headers) in
     HttpOutcome { response=result.response,headers=result.headers,reusable=result.reusable,retry=result.retry,unprocessed=result.unprocessed,h2=result.conn }
 private effect(net,time,process) fn http_client_exchange(client:HttpClient,method:Arr u8 m,path:Arr u8 k,body:Arr u8 q,deadline:i64,limit:i64,headers:Arr HttpHeader count) -> HttpOutcome
-  = let host=http_authority(client.host,client.port) in
+  = let host=http_host_value(client.host,client.port,client.tls) in
     match client.socket {
       None => HttpOutcome { response=net_error(9,"HTTP client is not connected"),headers=http_no_fields(),reusable=false,retry=false,unprocessed=false,h2=client.h2 },
       Some(socket) => match client.session {
@@ -176,8 +177,19 @@ private effect(net,time,process) fn http_client_exchange(client:HttpClient,metho
             if len(client.proxy_authorization)==0 then headers else push(headers,HttpHeader { name="Proxy-Authorization",value=client.proxy_authorization })),
         Some(session) => if client.h2.active then http2_outcome(http_tls_transport(socket,session),client.h2,method,path,host,body,deadline,limit,headers)
           else http_exchange_io(http_tls_transport(socket,session),socket,Some::<Ref<TlsSession>>(session),method,path,host,body,deadline,limit,headers) } }
+; Whether the kept connection can take a request. A server may have closed it,
+; or sent an answer nobody asked for (a 408 before it closes), which would be
+; taken for the answer to the next request. HTTP/2 names the stream of
+; everything it sends, so there the exchange itself finds out.
+private effect(net,time) fn http_client_idle(client:HttpClient) -> bool
+  = match client.socket { None => false,Some(socket) =>
+      if client.h2.active then true else match client.session {
+        None => let fd=rt_handle_fd(socket_identity(borrow_ref(socket)),2) in fd>=0 && rt_wait_ready_kernel(fd,1,0)==0,
+        Some(session) => tls_idle(borrow_ref(socket),borrow_ref(session)) } }
 private effect(fs,net,time,process) fn http_client_attempt(arena:Arena,move client:HttpClient,method:Arr u8 m,path:Arr u8 k,body:Arr u8 q,deadline:i64,limit:i64,headers:Arr HttpHeader count) -> HttpAttempt
-  = let connected=if option_is_some(client.socket) then HttpConnect { client=client,ok=true,error=no_error() } else http_client_connect(arena,client,deadline) in
+  = let kept=option_is_some(client.socket) in
+    let client=if kept && !http_client_idle(client) then http_client_disconnect(client) else client in
+    let connected=if option_is_some(client.socket) then HttpConnect { client=client,ok=true,error=no_error() } else http_client_connect(arena,client,deadline) in
     if !connected.ok then HttpAttempt { client=connected.client,response=net_error(connected.error.code,connected.error.message),headers=http_no_fields(),protocol="",retry=false,unprocessed=false } else
     let h2=connected.client.h2.active in
     let outcome=http_client_exchange(connected.client,method,path,body,deadline,limit,headers) in

@@ -14,11 +14,12 @@ import "../../compiler/src/test_process.neo"
 import "../../compiler/src/text.neo"
 
 ; Status and body (or error:CODE), then the connections the client has opened;
-; line 9 is the POST over the silently closed connection, which fails at the
-; write or at the read.
+; line 9 is the POST after the server has silently closed the connection. The
+; client sees that and opens another, unless the close is still on its way: then
+; the POST, which must not be sent twice, fails at the write or at the read.
 fn hk_expected() -> Arr u8 _
   = "200 a 1\n200 b 1\n200 chunked! 1\n200 close 1\n200 a 2\n200 drop 2\n200 b 3\n200 drop 3\n*\n200 3 4\nerror:27 4\n200 a 5\n"
-fn hk_dead_post(borrow line:Arr u8 _) -> bool = tx_equal(line,"error:5 3") || tx_equal(line,"error:32 3") || tx_equal(line,"error:104 3")
+fn hk_dead_post(borrow line:Arr u8 _) -> bool = tx_equal(line,"200 3 4") || tx_equal(line,"error:5 3") || tx_equal(line,"error:32 3") || tx_equal(line,"error:104 3")
 fn hk_matches(borrow output:Arr u8 _) -> bool
   = let got=nw_split(output,10) in let want=nw_split(hk_expected(),10) in
     len(got)==len(want) && loop (i=0, ok=true) while ok && i<len(want)

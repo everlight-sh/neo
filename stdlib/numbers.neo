@@ -1,4 +1,5 @@
 import "std:decimal"
+import "std:decimal_table"
 import "std:bigint"
 import "std:strings"
 type FloatResult = { ok:bool,value:f64,error:Error }
@@ -13,7 +14,58 @@ private fn number_mantissa(bits:i64) -> i64
   = let fraction=bit_and(bits,4503599627370495) in if bits/4503599627370496==0 then fraction else fraction+4503599627370496
 private fn number_exponent(bits:i64) -> i64
   = let value=bits/4503599627370496 in if value==0 then -1074 else value-1075
+; The digits of a decimal number: value = digits x 10^scale, from at most 18
+; significant digits; inexact when a digit after those was not zero.
+private type NumberDigits = { at:i64,digits:i64,scale:i64,inexact:bool }
+private fn number_digits(borrow text:Arr u8 n,from:NumberDigits,step:i64) -> NumberDigits
+  = loop(s=from) while (let c=str_byte(text,s.at) in c>=48 && c<=57) next(
+      let c=str_byte(text,s.at) in let held=s.digits in
+      if held>=0 && held<100000000000000000 then NumberDigits { at=s.at+1,digits=held*10+c-48,scale=s.scale-step,inexact=s.inexact } else
+      ; A digit left out: of the whole part it scales, of the fraction it does not.
+      NumberDigits { at=s.at+1,digits=held,scale=s.scale+1-step,inexact=s.inexact || c!=48 }) yield s
+; The bits of the double nearest to digits x 10^scale, or -1 when the 128-bit
+; power of ten cannot tell or the result is not a normal number. With M the
+; power rounded up (decimal_powers), the true product lies above
+; digits*M - digits and at or below digits*M, so the 64 bits that are not
+; looked at decide only when all the others match the half-way point; there M
+; must be exact (10^0 to 10^55).
+private fn number_nearest(digits:i64,scale:i64) -> i64
+  = if digits<=0 || scale< -291 || scale>308 then -1 else
+    let lead=(let bits=float_bits(f64(digits)) in 1086-shift_right(bits,52)) in
+    ; f64 may round up to the next power of two.
+    let zeros=if shift_left(digits,lead)>0 then lead+1 else lead in
+    let y=shift_left(digits,zeros) in
+    let table=decimal_powers() in let at=(340-scale)*16 in
+    let high=byte_read_le(table,at+8,8) in let low=byte_read_le(table,at,8) in
+    let a=wrapping_mul(y,high) in let b=mul_high(y,low) in let mid=wrapping_add(a,b) in
+    let carry=if bit_xor(mid,shift_left(1,63))<bit_xor(a,shift_left(1,63)) then 1 else 0 in
+    let top=wrapping_add(mul_high(y,high),carry) in
+    let spare=if top<0 then 11 else 10 in
+    let power=arithmetic_shift_right(scale*1741647,19)+53+spare-zeros in
+    if power< -1022 || power>1023 then -1 else
+    let kept=shift_right(top,spare) in let rest=bit_and(top,shift_left(1,spare)-1) in let half=shift_left(1,spare-1) in
+    let exact=scale>=0 && scale<=55 in
+    if rest==half && mid==0 && !exact then -1 else
+    let up=rest>half || rest==half && (mid!=0 || wrapping_mul(y,low)!=0 || bit_and(kept,1)==1) in
+    let bits=shift_left(power+1022,52)+kept+(if up then 1 else 0) in if bits>=9218868437227405312 then -1 else bits
 fn float_parse(text:Arr u8 n) -> FloatResult
+  = if n==0 || n>4096 then float_error("decimal input length outside 1..4096",0) else
+    let sign=str_byte(text,0) in let start=if sign==45 || sign==43 then 1 else 0 in
+    let whole=number_digits(text,NumberDigits { at=start,digits=0,scale=0,inexact=false },0) in
+    let point=str_byte(text,whole.at)==46 in let read=if point then number_digits(text,whole with { at=whole.at+1 },1) else whole in
+    let count=read.at-start-(if point then 1 else 0) in
+    let marked=str_byte(text,read.at)==101 || str_byte(text,read.at)==69 in
+    let mark=str_byte(text,read.at+1) in let from=read.at+(if marked then (if mark==43 || mark==45 then 2 else 1) else 0) in
+    let power=if marked then number_digits(text,NumberDigits { at=from,digits=0,scale=0,inexact=false },0) else NumberDigits { at=from,digits=0,scale=0,inexact=false } in
+    if count==0 || power.at!=n || marked && power.at==from || power.digits>10000 then number_parse_slowly(text) else
+    if read.digits==0 then float_ok(bits_float(if sign==45 then shift_left(1,63) else 0)) else
+    let scale=read.scale+(if mark==45 && marked then 0-power.digits else power.digits) in
+    let bits=number_nearest(read.digits,scale) in
+    if bits<0 || read.inexact && number_nearest(read.digits+1,scale)!=bits then number_parse_slowly(text) else
+    float_ok(bits_float(if sign==45 then bit_or(bits,shift_left(1,63)) else bits))
+; The remaining numbers, by exact comparison: subnormal and overflowing ones,
+; long ones next to a half-way point, and the errors.
+private cold fn number_parse_slowly(text:Arr u8 n) -> FloatResult
   = if n==0 || n>4096 then float_error("decimal input length outside 1..4096",0) else
     let negative=u8(str_byte(text,0))=='-' in let start=if negative || u8(str_byte(text,0))=='+' then 1 else 0 in
     let first=loop(i=start) while i<n && u8(str_byte(text,i))>='0' && u8(str_byte(text,i))<='9' next(i+1) yield i in
@@ -60,7 +112,7 @@ private fn float_plain(borrow digits:Arr u8 n,exponent:i64) -> Arr u8 _
 ; "1.5e300"), and "nan", "inf" or "-inf".
 fn float_show(value:f64) -> Arr u8 _
   = let raw=float_bits(value) in let bits=bit_and(raw,9223372036854775807) in
-    if bits==0 then "0" else if bits>9218868437227405312 then "nan" else
+    if bits==0 then (if raw<0 then "-0" else "0") else if bits>9218868437227405312 then "nan" else
     if bits==9218868437227405312 then (if raw<0 then "-inf" else "inf") else
     ; Below 2^53 every integer is exact and already in the plain range.
     ; Avoid shortening its long run of trailing decimal zeroes.
@@ -69,10 +121,10 @@ fn float_show(value:f64) -> Arr u8 _
       (let integer=shift_right(mantissa,shift) in int_text(if raw<0 then 0-integer else integer)) else
     let number=decimal_binary64(bits,true) in
     let v=number.digits in
-    let width=if v<100000000000000 then 0 else if v<1000000000000000 then 15 else if v<10000000000000000 then 16 else 17 in
+    let width=if v<1000000000000000 then decimal_width(v) else if v<10000000000000000 then 16 else 17 in
     let whole=width+number.power in
-    let plain=if width!=0 && whole>=1 && whole<=7 then decimal_fraction(v,width,whole)
-    else let digits=int_text(v) in float_plain(digits,number.power+len(digits)-1) in
+    let plain=if whole>=1 && whole<=7 && whole<width then (if width<=15 then decimal_point_text(v,width,whole) else decimal_fraction(v,width,whole))
+    else float_plain(int_text(v),whole-1) in
     if raw<0 then concat("-",plain) else plain
 fn float_text(value:f64) -> BytesResult
   = if !float_finite(value) then bytes_error(22,"nonfinite value cannot be JSON encoded",0) else

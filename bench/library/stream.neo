@@ -12,9 +12,12 @@ fn unpack(borrow packed:Arr u8 n) -> i64
       let end=if f.at+32768<n then f.at+32768 else n in
       let part=inflate_part(f.state,str_slice(packed,f.at,end)) in
       Fed { state=part.state,size=f.size+len(part.bytes),at=end }) yield f.size
+; One Deflater for the whole file, as Go's flate.Writer keeps its window.
+type Packed = { state:Deflater,at:i64,size:i64 }
 fn pack(borrow data:Arr u8 n) -> i64
-  = loop(at=0,size=0) while at<n next(if at+65536<n then at+65536 else n,
-      let end=if at+65536<n then at+65536 else n in let part=deflate_part(str_slice(data,at,end),6) in size+len(part.value)) yield size+len(deflate_last())
+  = loop(p=Packed { state=deflater(6),at=0,size=0 }) while p.at<n next(
+      let end=if p.at+65536<n then p.at+65536 else n in let part=deflater_part(p.state,str_slice(data,p.at,end)) in
+      Packed { state=part.state,at=end,size=p.size+len(part.result.value) }) yield p.size+len(deflate_last())
 effect fn main() -> unit
   = let path=cli_arg(1) in let file=fs_read(path.value) in check file.ok in let data=file.value in
     let packed=deflate_raw(data,6) in check packed.ok in

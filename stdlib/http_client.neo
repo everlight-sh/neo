@@ -132,7 +132,7 @@ private effect(net,time) fn http_stream_step(socket:Socket,move reader:HttpReade
           let state=http_header_apply(HttpHeaderState { valid=true,length=0,has_length=false,chunked=false,has_encoding=false },line) in
           if !state.valid || state.has_length || state.has_encoding then http_reader_error(reader,1,"invalid HTTP trailer") else
             reader with { buffer=rest,trailer_bytes=reader.trailer_bytes+end+2 } else
-      let size=http_chunk_length(line) in
+      let size=http_chunk_size(line) in
       if !size.ok || size.value>reader.limit-reader.total then http_reader_error(reader,1,"invalid HTTP chunk size or body limit") else
         reader with { buffer=rest,chunk_left=size.value,framing=if size.value==0 then 2 else 0 }
 effect(net,time) fn http_read_next(socket:Socket,move reader:HttpReader,deadline:i64) -> HttpReader
@@ -142,6 +142,27 @@ effect(net,time) fn http_read_next(socket:Socket,move reader:HttpReader,deadline
 ; brackets (RFC 3986), with or without them in host.
 fn http_authority(host:Arr u8 n,port:i64) -> Arr u8 _
   = if n>0 && str_byte(host,0)!=91 && str_find(host,":").present then concat("[",host,"]:",int_text(port)) else concat(host,":",int_text(port))
+; The Host field (and :authority) of a request over http or https: the
+; authority without the scheme's own port, as browsers and Go send it. Some
+; servers know themselves only by the bare name, and signatures cover it.
+fn http_host_value(host:Arr u8 n,port:i64,secure:bool) -> Arr u8 _
+  = let whole=http_authority(host,port) in let own=if secure then 443 else 80 in
+    if port!=own then whole else let size=len(whole) in str_slice(whole,0,size-(if secure then 4 else 3))
+; Whether host can stand in a request line and a header field: no white
+; space, control or delimiter byte that would end it there.
+fn http_host_plain(host:Arr u8 n) -> bool
+  = n>0 && loop(i=0,valid=true) while valid && i<n
+      next(i+1,let c=str_byte(host,i) in c>32 && c<127 && c!=47 && c!=63 && c!=35 && c!=64 && c!=92) yield valid
+; A chunk's size as a server may write it (RFC 9112 7.1): leading zeros, and
+; white space before an extension, are allowed. The body limit bounds it.
+private fn http_chunk_size(line:Arr u8 n) -> IntResult
+  = let extension=str_find(line,";") in let digits=str_trim(if extension.present then str_slice(line,0,extension.value) else line) in
+    let count=len(digits) in
+    let first=loop(i=0) while i<count-1 && str_byte(digits,i)==48 next(i+1) yield i in
+    let plain=str_byte(line,0)!=32 && str_byte(line,0)!=9 in
+    loop(i=first,value=0,valid=plain && count>0 && count-first<=15) while valid && i<count
+      next(i+1,value*16+http_hex(str_byte(digits,i)),http_hex(str_byte(digits,i))>=0)
+      yield if valid then int_ok(value) else int_error(1,"invalid HTTP chunk length",0)
 ; The host as a name or address without the square brackets of an IPv6 literal.
 fn http_bare_host(host:Arr u8 n) -> Arr u8 _
   = if n>=2 && str_byte(host,0)==91 && str_byte(host,n-1)==93 then str_slice(host,1,n-1) else host
@@ -150,7 +171,7 @@ effect(fs,net,time,process) fn http_request(host:Arr u8 n,port:i64,method:Arr u8
     let address=dns_lookup_any(host,timer.value) in if !address.ok then net_error(address.error.code,address.error.message) else
     using socket=tcp_connect_address(address.value,port,timer.value) in
       let connected=socket_status(socket) in if !connected.ok then net_error(connected.error.code,connected.error.message) else
-      let reader=http_read_length_body(socket,http_start(socket,method,path,http_authority(host,port),body,timer.value,limit),timer.value) in
+      let reader=http_read_length_body(socket,http_start(socket,method,path,http_host_value(host,port,false),body,timer.value,limit),timer.value) in
       loop(state=reader,out="") while state.ok && !state.done
         next(http_read_next(socket,state,timer.value),http_body_append(out,state.chunk)) yield
           if !state.ok then net_error(state.error.code,state.error.message) else
@@ -216,7 +237,7 @@ private effect(net,time,process) fn http_stream_step_io<C>(io:HttpIO<C>,move rea
           let state=http_header_apply(HttpHeaderState { valid=true,length=0,has_length=false,chunked=false,has_encoding=false },line) in
           if !state.valid || state.has_length || state.has_encoding then http_reader_error(reader,1,"invalid HTTP trailer") else
             reader with { buffer=rest,trailer_bytes=reader.trailer_bytes+end+2 } else
-      let size=http_chunk_length(line) in
+      let size=http_chunk_size(line) in
       if !size.ok || size.value>reader.limit-reader.total then http_reader_error(reader,1,"invalid HTTP chunk size or body limit") else
         reader with { buffer=rest,chunk_left=size.value,framing=if size.value==0 then 2 else 0 }
 

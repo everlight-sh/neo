@@ -13,7 +13,7 @@ import "std:dns"
 
 type X509Pss = { valid:bool,seen:i64,previous:i64 }
 type X509OidSpan = { first:i64,last:i64 }
-type X509Extensions = { valid:bool,ca:bool,path_limit:i64,ku:bool,digital:bool,sign:bool,eku:bool,server:bool,client:bool,san:Arr u8 _,seen:Arr X509OidSpan _ }
+type X509Extensions = { valid:bool,ca:bool,path_limit:i64,ku:bool,digital:bool,sign:bool,eku:bool,server:bool,client:bool,san:Arr u8 _,limits:Arr u8 _,seen:Arr X509OidSpan _ }
 sealed type Certificate = { valid:bool,der:Arr u8 _,tbs:Arr u8 _,issuer:Arr u8 _,subject:Arr u8 _,
   key:RsaKey,ec_key:Arr u8 _,signature:Arr u8 _,sig_mode:i64,not_before:i64,not_after:i64,extensions:X509Extensions }
 
@@ -80,7 +80,7 @@ private fn x509_time(wire:Arr u8 n,node:DerNode) -> i64
       let months=loop(i=1,days=0) while i<month next(i+1,days+x509_month_days(i,year)) yield days in
       let y=year-1 in let days=y*365+y/4-y/100+y/400-719162+months+day-1 in days*86400+hour*3600+minute*60+second
 private fn x509_extensions_initial() -> X509Extensions
-  = X509Extensions { valid=true,ca=false,path_limit=-1,ku=false,digital=false,sign=false,eku=false,server=false,client=false,san="",seen=arr(i in 0..0) X509OidSpan { first=0,last=0 } }
+  = X509Extensions { valid=true,ca=false,path_limit=-1,ku=false,digital=false,sign=false,eku=false,server=false,client=false,san="",limits="",seen=arr(i in 0..0) X509OidSpan { first=0,last=0 } }
 private fn x509_basic(state:X509Extensions,value:Arr u8 n) -> X509Extensions
   = let sequence=der_node(value,0,n) in let first=der_node(value,sequence.body,sequence.end) in
     let ca=first.ok && first.tag==1 && first.end-first.body==1 && str_byte(value,first.body)==255 in
@@ -102,6 +102,21 @@ private fn x509_extended_usage(state:X509Extensions,value:Arr u8 n) -> X509Exten
         client || der_oid(value,der_node(value,at,sequence.end),"\x2b\x06\x01\x05\x05\x07\x03\x02") || der_oid(value,der_node(value,at,sequence.end),"\x55\x1d\x25\0"))
       yield IntResult { ok=valid,value=(if server then 1 else 0)+(if client then 2 else 0),error=no_error() } in
     state with { valid=state.valid && result.ok,eku=true,server=bit_and(result.value,1)!=0,client=bit_and(result.value,2)!=0 }
+; Name constraints (RFC 5280 4.2.1.10): the names certificates below this CA may
+; hold, as permitted [0] and excluded [1] lists of subtrees. Host names and
+; addresses are enforced (x509_limits_allow). Other kinds of name are not, so
+; an extension marked critical that limits one makes the certificate invalid.
+private fn x509_limits(state:X509Extensions,value:Arr u8 n,critical:bool) -> X509Extensions
+  = let sequence=der_node(value,0,n) in
+    let valid=loop(at=sequence.body,previous=159,valid=sequence.ok && sequence.tag==48 && sequence.end==n && sequence.body<sequence.end) while valid && at<sequence.end
+      next(der_node(value,at,sequence.end).end,der_node(value,at,sequence.end).tag,
+        let list=der_node(value,at,sequence.end) in
+        list.ok && (list.tag==160 || list.tag==161) && list.tag>previous && list.body<list.end &&
+        loop(i=list.body,valid=true) while valid && i<list.end next(der_node(value,i,list.end).end,
+          let subtree=der_node(value,i,list.end) in let base=der_node(value,subtree.body,subtree.end) in let size=base.end-base.body in
+          subtree.ok && subtree.tag==48 && base.ok && base.end==subtree.end &&
+          (if base.tag==135 then size==8 || size==32 else base.tag==130 || !critical)) yield valid) yield valid in
+    state with { valid=state.valid && valid,limits=value }
 private fn x509_extension(move state:X509Extensions,wire:Arr u8 n,extension:DerNode) -> X509Extensions
   = let oid=der_node(wire,extension.body,extension.end) in let first=der_node(wire,oid.end,extension.end) in
     let has_critical=first.ok && first.tag==1 in let critical=has_critical && str_byte(wire,first.body)==255 in
@@ -119,6 +134,7 @@ private fn x509_extension(move state:X509Extensions,wire:Arr u8 n,extension:DerN
         let san=der_value(wire,value) in let sequence=der_node(san,0,len(san)) in
         let sane=loop(at=sequence.body,valid=sequence.ok && sequence.tag==48 && sequence.end==len(san) && sequence.body<sequence.end) while valid && at<sequence.end
           next(der_node(san,at,sequence.end).end,der_node(san,at,sequence.end).ok) yield valid in state with { valid=sane,san=san } else
+      if der_oid(wire,oid,"\x55\x1d\x1e") then x509_limits(state,der_value(wire,value),critical) else
       if critical then state with { valid=false } else state
 fn x509_parse(wire:Arr u8 n) -> Certificate
   = let outer=der_node(wire,0,n) in let tbs=der_node(wire,outer.body,outer.end) in let algorithm=der_node(wire,tbs.end,outer.end) in let signature=der_node(wire,algorithm.end,outer.end) in
@@ -171,6 +187,40 @@ private fn x509_dns_match(pattern:Arr u8 n,hostname:Arr u8 m) -> bool
       if !str_starts(name,"*.") then false else
         let suffix=str_slice(name,2,n) in let first=str_find(hostname,".") in
         dns_hostname(suffix) && str_find(suffix,".").present && first.present && first.value>0 && str_equal(str_slice(hostname,first.value+1,m),suffix)
+; Whether a subtree covers a host name: the name itself or any below it; one
+; that begins with a dot covers only names below. For an excluded subtree a
+; wildcard name counts as covered when any name it stands for would be.
+private fn x509_ends(name:Arr u8 n,parent:Arr u8 m) -> bool = n>m && str_byte(name,n-m-1)==46 && str_equal(str_slice(name,n-m,n),parent)
+private fn x509_dns_within(name:Arr u8 n,subtree:Arr u8 m,excluded:bool) -> bool
+  = if m==0 then true else let dotted=str_byte(subtree,0)==46 in let bare=if dotted then str_slice(subtree,1,m) else subtree in
+    let wild=str_starts(name,"*.") in let base=if wild then str_slice(name,2,n) else name in
+    str_equal(base,bare) && (wild || !dotted) || x509_ends(base,bare) ||
+      excluded && wild && x509_ends(bare,base)
+private fn x509_address_within(address:Arr u8 n,subtree:Arr u8 m) -> bool
+  = m==n*2 && loop(i=0,same=true) while same && i<n
+      next(i+1,bit_and(bit_xor(str_byte(address,i),str_byte(subtree,i)),str_byte(subtree,i+n))==0) yield same
+; Whether one of a CA's lists (160 permitted, 161 excluded) has a subtree of
+; the name's kind, and whether one of those covers it.
+private type X509Within = { kind:bool,covered:bool }
+private fn x509_within(limits:Arr u8 n,list_tag:i64,tag:i64,name:Arr u8 m) -> X509Within
+  = let sequence=der_node(limits,0,n) in
+    let list=loop(at=sequence.body,found=der_node("",0,0)) while !found.ok && sequence.ok && at<sequence.end
+      next(der_node(limits,at,sequence.end).end,let node=der_node(limits,at,sequence.end) in if node.tag==list_tag then node else found) yield found in
+    if !list.ok then X509Within { kind=false,covered=false } else
+    loop(at=list.body,result=X509Within { kind=false,covered=false }) while at<list.end next(der_node(limits,at,list.end).end,
+      let subtree=der_node(limits,at,list.end) in let base=der_node(limits,subtree.body,subtree.end) in
+      if base.tag!=tag then result else let value=der_value(limits,base) in
+      let covers=if tag==135 then x509_address_within(name,value) else x509_dns_within(name,http_lower(value),list_tag==161) in
+      X509Within { kind=true,covered=result.covered || covers }) yield result
+; Whether a CA's name constraints allow every host name and address of the leaf.
+private fn x509_limits_allow(ca:Certificate,leaf:Certificate) -> bool
+  = let limits=ca.extensions.limits in if len(limits)==0 then true else
+    let san=leaf.extensions.san in let sequence=der_node(san,0,len(san)) in
+    loop(at=sequence.body,allowed=true) while allowed && sequence.ok && at<sequence.end next(der_node(san,at,sequence.end).end,
+      let node=der_node(san,at,sequence.end) in if node.tag!=130 && node.tag!=135 then true else
+      let name=if node.tag==130 then http_lower(der_value(san,node)) else der_value(san,node) in
+      let permitted=x509_within(limits,160,node.tag,name) in
+      (!permitted.kind || permitted.covered) && !x509_within(limits,161,node.tag,name).covered) yield allowed
 fn x509_host(certificate:Certificate,hostname:Arr u8 n) -> bool
   = ; An IP address literal (IPv4 or IPv6) matches iPAddress names only, by its bytes.
     let host=dns_normalize(hostname) in let ip=if str_equal(host,"localhost") then "" else net_address(host) in
@@ -203,21 +253,31 @@ private fn x509_ca(certificate:Certificate,now:i64,below:i64,client:bool) -> boo
   = certificate.valid && certificate.not_before<=now && certificate.not_after>=now && certificate.extensions.ca &&
     (!certificate.extensions.ku || certificate.extensions.sign) && (!certificate.extensions.eku || (if client then certificate.extensions.client else certificate.extensions.server)) &&
     (certificate.extensions.path_limit<0 || certificate.extensions.path_limit>=below)
-type X509Path = { valid:bool,trusted:bool }
+; at: the certificate reached; used: a bit for each one on the path so far.
+type X509Path = { valid:bool,trusted:bool,at:i64,used:i64 }
 ; chain[depth] is a trust anchor itself, or is issued by one that allows depth intermediates below it.
-private fn x509_anchored(certificate:Certificate,roots:Arr Certificate m,now:i64,depth:i64,client:bool) -> bool
+private fn x509_anchored(certificate:Certificate,roots:Arr Certificate m,now:i64,depth:i64,client:bool,leaf:Certificate) -> bool
   = loop(j=0,found=false) while !found && j<m
       next(j+1,check j>=0 && j<m in
         if str_equal(certificate.der,roots[j].der) then x509_ca(roots[j],now,if depth>0 then depth-1 else 0,client) else
-          str_equal(certificate.issuer,roots[j].subject) && x509_ca(roots[j],now,depth,client) && x509_signed_by(certificate,roots[j])) yield found
-; The ordered chain is followed from the leaf until the first certificate that is, or is issued
-; by, a trust anchor; certificates served after it (such as a cross-sign towards a root that is
-; no longer trusted) are ignored. Every link below that point is verified.
+          str_equal(certificate.issuer,roots[j].subject) && x509_ca(roots[j],now,depth,client) && x509_limits_allow(roots[j],leaf) && x509_signed_by(certificate,roots[j])) yield found
+; The chain is followed from the leaf until the first certificate that is, or is issued by, a
+; trust anchor. The issuer of each is looked for among all the certificates served (RFC 8446
+; 4.4.2: servers do send them out of order, or with some that do not belong); those not on the
+; path, such as a cross-sign towards a root that is no longer trusted, are ignored. Every link
+; on it is verified, and every CA on it must allow the leaf's names.
+private fn x509_issuer(chain:Arr Certificate n,at:i64{at>=0,at<n},used:i64,now:i64,below:i64,client:bool,leaf:Certificate) -> i64
+  = loop(j=0,found= -1) while found<0 && j<n next(j+1,check j>=0 && j<n in
+      if bit_and(shift_right(used,j),1)==0 && str_equal(chain[at].issuer,chain[j].subject) && x509_ca(chain[j],now,below,client) &&
+        x509_limits_allow(chain[j],leaf) && x509_signed_by(chain[at],chain[j]) then j else -1) yield found
 private fn x509_path(chain:Arr Certificate n,roots:Arr Certificate m,now:i64,client:bool) -> bool
-  = loop(i=0,path=X509Path { valid=true,trusted=false }) while path.valid && !path.trusted && i<n
+  = if n<1 then false else let leaf=chain[0] in
+    loop(i=0,path=X509Path { valid=true,trusted=false,at=0,used=1 }) while path.valid && !path.trusted && i<n
       next(i+1,
-        check i>=0 && i<n in let trusted=x509_anchored(chain[i],roots,now,i,client) in
-        X509Path { valid=trusted || i<n-1 && (check i+1<n in x509_ca(chain[i+1],now,i,client) && x509_signed_by(chain[i],chain[i+1])),trusted=trusted })
+        let at=path.at in check at>=0 && at<n in
+        if x509_anchored(chain[at],roots,now,i,client,leaf) then path with { trusted=true } else
+        let above=x509_issuer(chain,at,path.used,now,i,client,leaf) in
+        if above<0 then path with { valid=false } else path with { at=above,used=bit_or(path.used,shift_left(1,above)) })
       yield path.valid && path.trusted
 fn x509_verify(chain:Arr Certificate n,roots:Arr Certificate m,hostname:Arr u8 k,now:i64) -> bool
   = if n<1 || n>8 || m<1 || m>256 then false else check n>0 in

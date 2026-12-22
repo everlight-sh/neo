@@ -1,0 +1,8 @@
+; == on Ref<T> compares both words of a reference. Prints 6.
+import "std:arena"
+resource type Handle={value:i64} drop release
+effect(fs) fn release(handle:Handle)->unit=noop()
+effect(process) fn create(v:i64)->Handle=Handle { value=v }
+effect(fs,net,process) fn main()->i64=using arena=new_arena(8) in using a=create(1) in using b=create(1) in
+  let ra=adopt(a,arena) in let rb=adopt(b,arena) in let again=ra in
+  (if ra==again then 1 else 0)+(if ra!=rb then 2 else 0)+(if ra==rb then 0 else 3)

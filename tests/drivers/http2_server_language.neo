@@ -59,6 +59,10 @@ effect fn main() -> unit
         "connection: requests=4 resets=0 open=0 end=closed\n"),
       hs_run(t,"plain",t.peer,"raw|PORT|many",true,"ok 100 streams at once, further ones refused (REFUSED_STREAM)\n","connection: requests=101 resets=1 open=0 end=closed\n")),
       "frames by hand: SETTINGS and PING, CONTINUATION, padding, priority, trailers, malformed requests reset, a cancelled stream, stream and connection flow control both ways, 100 streams and the 101st refused") in
+    let p6=hs_pass(concat(
+      hs_run(t,"plain",t.peer,"raw|PORT|names",true,"ok names, values and paths that would add a line end their stream\n","connection: requests=1 resets=0 open=0 end=closed\n"),
+      hs_run(t,"plain",t.peer,"raw|PORT|flood",true,"ok a header block in endless pieces ends the connection (ENHANCE_YOUR_CALM)\n","connection: requests=0 resets=0 open=0 end=failed 11 too many HTTP/2 CONTINUATION frames\n")),
+      "header fields that would add a line, and a header block in endless pieces") in
     let p5=hs_pass(concat(
       hs_run(t,"plain",t.peer,"raw|PORT|preface",true,"ok a connection without the preface ends with GOAWAY\n","connection: requests=0 resets=0 open=0 end=failed 1 not an HTTP/2 client preface\n"),
       hs_run(t,"plain",t.peer,"raw|PORT|oversized",true,"ok a frame over the frame size ends the connection (FRAME_SIZE_ERROR)\n","connection: requests=0 resets=0 open=0 end=failed 6 HTTP/2 frame exceeds the frame size\n"),
@@ -68,6 +72,6 @@ effect fn main() -> unit
       hs_run(t,"plain",t.peer,"raw|PORT|interleaved",true,"ok a frame inside a header block ends the connection\n","connection: requests=0 resets=0 open=0 end=failed 1 HTTP/2 frame inside a header block\n"),
       hs_run(t,"plain",t.peer,"raw|PORT|hpack",true,"ok an undecodable header block ends the connection (COMPRESSION_ERROR)\n","connection: requests=0 resets=0 open=0 end=failed 9 invalid HTTP/2 header block\n"))),
       "connection errors end with GOAWAY: no preface, an oversized frame, a WINDOW_UPDATE of zero, a server stream id, a stream id going backwards, a frame inside a header block, an undecodable header block") in
-    let problems=concat(p1,p2,p3,p4,p5) in
+    let problems=concat(p1,p2,p3,p4,p5,p6) in
     let checked=dv_expect(len(problems)==0,problems) in
     dv_clean(dir)

@@ -5,7 +5,7 @@ import "std:vec"
 private type HTTPChunked = {ok:bool,done:bool,at:i64,size:i64,parts:Vec<Arr u8 _>}
 private fn chunked_step(raw:Arr u8 n,state:HTTPChunked,limit:i64)->HTTPChunked
   = let end=http_line_end(raw,state.at) in
-    if end<state.at || end-state.at>1024 || vec_len(state.parts)>=4096 then state with {ok=false,done=true} else
+    if end<state.at || end-state.at>1024 then state with {ok=false,done=true} else
     let size=http_chunk_length(str_slice(raw,state.at,end)) in let from=end+2 in
     if !size.ok || state.size+size.value>limit then state with {ok=false,done=true} else
     if size.value==0 then

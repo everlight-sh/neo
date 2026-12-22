@@ -122,6 +122,23 @@ fn decimal_fraction(v:i64,size:i64,whole:i64) -> Arr u8 _
     let out=byte_write_le(arr(i in 0..size+1) u8(0),size-15,word,8) in
     let filled=byte_write_le(out,size-7,decimal_eight(v%100000000),8) in
     byte_write_le(filled,0,prefix,8)
+; The digits of v, which has `size` of them, 2..15, with a point after the
+; first `whole`, 1..7 and fewer than size.
+fn decimal_point_text(v:i64,size:i64,whole:i64) -> Arr u8 _
+  = check size>=2 && size<=15 && whole>=1 && whole<=7 && whole<size in
+    let last=decimal_eight(v%100000000) in
+    let first=if size<=8 then shift_right(last,(8-size)*8) else
+      let shift=(16-size)*8 in bit_or(shift_right(decimal_eight(v/100000000),shift),shift_left(last,64-shift)) in
+    let point=whole*8 in let mask=shift_left(1,point)-1 in
+    let front=bit_or(bit_and(first,mask),bit_or(shift_left(46,point),shift_left(bit_and(first,bit_xor(mask,-1)),8))) in
+    if size<8 then packed_text(front,size+1) else
+    byte_write_le(byte_write_le(arr(i in 0..size+1) u8(0),size-7,last,8),0,front,8)
+; The number of digits of v, from 0 to 10^15 - 1.
+fn decimal_width(v:i64) -> i64
+  = if v<100000000 then
+      (if v<10000 then (if v<100 then (if v<10 then 1 else 2) else if v<1000 then 3 else 4) else if v<1000000 then (if v<100000 then 5 else 6) else if v<10000000 then 7 else 8)
+    else if v<1000000000000 then (if v<10000000000 then (if v<1000000000 then 9 else 10) else if v<100000000000 then 11 else 12)
+    else if v<10000000000000 then 13 else if v<100000000000000 then 14 else 15
 ; The first and last eight bytes overlap for 9..15 digits. The leading
 ; group is unpadded and both stores agree on the overlapping digits.
 private fn decimal_large(v:i64) -> Arr u8 _

@@ -1,33 +1,60 @@
 import "std:numbers"
 fn math_abs(value:f64) -> f64 = bits_float(bit_and(float_bits(value),9223372036854775807))
+; 2^power for -1022 <= power <= 1023.
+private fn math_two(power:i64) -> f64 = check power>= -1022 && power<=1023 in bits_float(shift_left(power+1023,52))
+; log and exp follow the algorithms of fdlibm (e_log.c, e_exp.c): within one
+; unit in the last place.
+private fn math_log_positive(value:f64) -> f64
+  = let tiny=value<0.00000000000000000000000000000000000001 in let scaled=if tiny then value*18014398509481984.0 else value in
+    let bits=float_bits(scaled) in let power=shift_right(bits,52)-1023-(if tiny then 54 else 0) in
+    let whole=bits_float(bit_or(bit_and(bits,4503599627370495),4607182418800017408)) in
+    let high=whole>1.4142135623730951 in let k=f64(if high then power+1 else power) in
+    let f=(if high then whole*0.5 else whole)-1.0 in
+    let s=f/(2.0+f) in let z=s*s in let w=z*z in
+    let r=w*(0.3999999999940941908+w*(0.2222219843214978396+w*0.1531383769920937332))+
+      z*(0.6666666666666735130+w*(0.2857142874366239149+w*(0.1818357216161805012+w*0.1479819860511658591))) in
+    let half=0.5*f*f in
+    k*0.693147180369123816490-((half-(s*(half+r)+k*0.000000000190821492927058770002))-f)
 fn math_log(value:f64) -> FloatResult
-  = if !float_finite(value) || value<=0.0 then float_error("log requires a finite positive value",0) else
-    let normalized=loop(x=value,k=0) while x>=2.0 next(x/2.0,k+1) yield
-      loop(y=x,e=k) while y<1.0 next(y*2.0,e-1) yield
-        let z=(y-1.0)/(y+1.0) in let z2=z*z in
-        let total=loop(i=1,term=z,total=0.0) while i<=49
-          next(i+2,term*z2,total+term/f64(i)) yield total in
-        2.0*total+f64(e)*0.693147180559945309417232121458176568 in float_ok(normalized)
+  = if !float_finite(value) || value<=0.0 then float_error("log requires a finite positive value",0) else float_ok(math_log_positive(value))
 fn math_log1p(value:f64) -> FloatResult
   = if !float_finite(value) || value<= -1.0 then float_error("log1p requires a finite value greater than -1",0) else
-    if value==0.0 then float_ok(value) else if math_abs(value)>=0.125 then math_log(1.0+value) else
-      float_ok(loop(i=1,term=value,total=0.0) while i<=32
-        next(i+1,term*(0.0-value),total+term/f64(i)) yield total)
+    ; 1+value is rounded; what the rounding lost is put back to first order.
+    let near=1.0+value in if near==1.0 then float_ok(value) else
+    float_ok(math_log_positive(near)-((near-1.0)-value)/near)
 fn math_exp(value:f64) -> FloatResult
   = if !float_finite(value) then float_error("exp requires a finite value",0) else
     if value>709.782712893384 then float_error("exponential overflow",0) else
     if value< -745.1332191019412 then float_ok(0.0) else
-      let power=i64(value/0.693147180559945309417232121458176568) in
-      let residual=value-f64(power)*0.6931471805599453-f64(power)*2.3190468138462996e-17 in
-      let result=loop(i=1,term=1.0,total=1.0) while i<=24
-        next(i+1,term*residual/f64(i),total+term*residual/f64(i)) yield total in
-      let scaled=if power>=0 then loop(i=0,out=result) while i<power next(i+1,out*2.0) yield out else
-        loop(i=0,out=result) while i<0-power next(i+1,out/2.0) yield out in
+      let power=i64(value*1.44269504088896338700+(if value<0.0 then -0.5 else 0.5)) in
+      let high=value-f64(power)*0.693147180369123816490 in let low=f64(power)*0.000000000190821492927058770002 in
+      let r=high-low in let t=r*r in
+      let c=r-t*(0.1666666666666660190+t*(-0.002777777777701559338+t*(0.00006613756321437934361+t*(-0.000001653390220546525154+t*0.00000004138136797057238460)))) in
+      let result=1.0-((low-(r*c)/(2.0-c))-high) in
+      ; In two steps where 2^power itself is out of range; only the last rounds.
+      let scaled=if power>1023 then result*math_two(1023)*2.0 else if power< -1022 then result*math_two(power+60)*math_two(-60) else result*math_two(power) in
       if float_finite(scaled) then float_ok(scaled) else float_error("exponential overflow",0)
+; A value held as an unevaluated sum of two, about 106 bits.
+private type MathPair = { high:f64,low:f64 }
+private fn math_pair_times(a:MathPair,b:MathPair) -> MathPair
+  = let p=a.high*b.high in
+    let sa=a.high*134217729.0 in let ah=sa-(sa-a.high) in let al=a.high-ah in
+    let sb=b.high*134217729.0 in let bh=sb-(sb-b.high) in let bl=b.high-bh in
+    let error=((ah*bh-p)+ah*bl+al*bh)+al*bl in
+    let low=error+(a.high*b.low+a.low*b.high) in let high=p+low in MathPair { high=high,low=low-(high-p) }
+private fn math_whole_power(base:f64,exponent:i64) -> f64
+  = loop(n=exponent,square=MathPair { high=base,low=0.0 },out=MathPair { high=1.0,low=0.0 }) while n>0
+      next(shift_right(n,1),if n>1 then math_pair_times(square,square) else square,if bit_and(n,1)==1 then math_pair_times(out,square) else out) yield out.high
+; Whole exponents up to 1024 are multiplied out and right to the last place or
+; next to it; others go through the logarithm, whose error grows with the
+; size of the result's exponent.
 fn math_pow(base:f64,exponent:f64) -> FloatResult
   = if !float_finite(base) || !float_finite(exponent) then float_error("pow requires finite values",0) else
     if exponent==0.0 then float_ok(1.0) else if base==0.0 then if exponent>0.0 then float_ok(0.0) else float_error("zero to a negative power",0) else
     if base<0.0 then float_error("real pow requires a nonnegative base",0) else
+    let whole=if exponent>= -1024.0 && exponent<=1024.0 then i64(exponent) else 0 in
+    let product=if whole!=0 && f64(whole)==exponent then math_whole_power(base,if whole<0 then 0-whole else whole) else 0.0 in
+    if float_finite(product) && product>math_two(-900) && product<math_two(900) then float_ok(if whole<0 then 1.0/product else product) else
     let logarithm=math_log(base) in if !logarithm.ok then logarithm else math_exp(logarithm.value*exponent)
 
 ; Sine and cosine. The argument is reduced by multiples of pi/2 kept in two

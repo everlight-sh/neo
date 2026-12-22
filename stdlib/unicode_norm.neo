@@ -73,10 +73,22 @@ private fn nf_sink(move points:Arr i64 _, i:i64, code:i64, class:i64) -> Arr i64
   = let to=loop (j=i) while j>0 && nf_class(nf_at(points,j-1))>class next (j-1) yield j in
     if to==i then points else
     let moved=loop (j=i, p=points) while j>to next (j-1,nf_put(p,j,nf_at(p,j-1))) yield p in nf_put(moved,to,code)
+; A long run of marks is counted into place, so its cost stays linear.
+private fn nf_count(move points:Arr i64 _, from:i64, end:i64) -> Arr i64 _
+  = let size=end-from in check size>0 in
+    let counts=loop (i=from, counts=arr(k in 0..257) 0) while i<end next (i+1,let class=nf_class(nf_at(points,i)) in nf_put(counts,class+1,nf_at(counts,class+1)+1)) yield counts in
+    let starts=loop (k=1, counts=counts) while k<257 next (k+1,nf_put(counts,k,nf_at(counts,k)+nf_at(counts,k-1))) yield counts in
+    let sorted=loop (i=from, sorted=arr(k in 0..size) 0, starts=starts) while i<end
+      next (i+1,nf_put(sorted,nf_at(starts,nf_class(nf_at(points,i))),nf_at(points,i)),
+        let class=nf_class(nf_at(points,i)) in nf_put(starts,class,nf_at(starts,class)+1)) yield sorted in
+    loop (i=0, points=points) while i<size next (i+1,nf_put(points,from+i,nf_at(sorted,i))) yield points
 private fn nf_order(move points:Arr i64 _) -> Arr i64 _
-  = loop (i=1, points=points) while i<len(points)
-      next (i+1,let code=nf_at(points,i) in let class=nf_class(code) in
-        if class==0 then points else nf_sink(points,i,code,class)) yield points
+  = loop (i=-1, points=points) while i<len(points)
+      next (nf_run(points,i),let end=nf_run(points,i) in
+        if end-i<3 then points else if end-i>32 then nf_count(points,i+1,end) else
+        loop (j=i+1, points=points) while j<end next (j+1,let code=nf_at(points,j) in nf_sink(points,j,code,nf_class(code))) yield points) yield points
+; Past the marks that follow i.
+private fn nf_run(borrow points:Arr i64 _, i:i64) -> i64 = loop (j=i+1) while j<len(points) && nf_class(nf_at(points,j))!=0 next (j+1) yield j
 ; The primary composite of a pair, or -1. Hangul syllables are computed.
 private fn nf_pair(first:i64, second:i64) -> i64
   = if first>=4352 && first<4371 && second>=4449 && second<4470 then 44032+((first-4352)*21+(second-4449))*28

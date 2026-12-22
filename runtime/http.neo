@@ -43,8 +43,16 @@ fn rt_next_line(borrow a:Arr u8 n,start:i64{start>=0}) -> i64 {result>=0}
       yield if found>=0 then found else
         loop(j:i64{j>=0}=i) while j<n && a[j]!='\n' next(j+1) yield if j<n then j+1 else n
 
+; A name that starts like a framing field decides the body only with its colon
+; right after it. White space there is refused (RFC 9112 5.1), as is a line
+; that begins with white space (5.2) or ends in LF without CR (2.2): another
+; server on the path could read each of these as the field it resembles, and
+; so end the request somewhere else.
+private fn rt_field_colon(borrow a:Arr u8 n,at:i64{at>=0}) -> i64
+  = if at>=n then 0 else if a[at]==':' then 1 else if a[at]<=' ' then -1 else 0
+
 fn rt_framing(borrow headers:Arr u8 n) -> RuntimeFraming
-  = let length="content-length:" in let transfer="transfer-encoding:" in let connection="connection:" in
+  = let length="content-length" in let transfer="transfer-encoding" in let connection="connection:" in
     let fields=rt_next_line(headers,0) in
     ; A URL or a header value can itself contain an HTTP version string.
     let old=fields>=11 && rt_match(headers,fields-11," HTTP/1.0\r\n") in
@@ -54,10 +62,13 @@ fn rt_framing(borrow headers:Arr u8 n) -> RuntimeFraming
       next (rt_next_line(headers,i),
         if state.invalid then state else
         let first=rt_lower(headers[i]) in
-        if first=='c' && rt_match_ci(headers,i,length) then
-          state with { length_field=i+len(length),invalid=state.length_field>=0 }
+        if first<=' ' && first!='\r' || i>=2 && headers[i-2]!='\r' then state with { invalid=true }
+        else if first=='c' && rt_match_ci(headers,i,length) then
+          let colon=rt_field_colon(headers,i+14) in
+          if colon==0 then state else state with { length_field=i+15,invalid=colon<0 || state.length_field>=0 }
         else if first=='t' && rt_match_ci(headers,i,transfer) then
-          state with { transfer_field=i+len(transfer),invalid=state.transfer_field>=0 }
+          let colon=rt_field_colon(headers,i+17) in
+          if colon==0 then state else state with { transfer_field=i+18,invalid=colon<0 || state.transfer_field>=0 }
         else if first=='c' && state.connection_field<0 && rt_match_ci(headers,i,connection) then
           state with { connection_field=i+len(connection) }
         else if first=='e' && state.expect_field<0 && rt_match_ci(headers,i,"expect:") then
@@ -113,7 +124,9 @@ private fn rt_queue_request(borrow headers:Arr u8 n)->bool
 ; peer family (4, 6 or 0)@80, peer address@88 (16 bytes, IPv4 in the first 4),
 ; peer port@104, flags@112 (1: 100 Continue sent, 2: reading the body,
 ; 4: timed out, 8: queue reuse allowed, 16: reusable queue owns the socket).
-; @120 counts discarded bytes while lingering. For a reusable queue only,
+; @120 counts discarded bytes while lingering. While a chunked body arrives it
+; is where its next unfinished chunk begins, from the start of the request, so
+; that finished chunks are not read again. For a reusable queue only,
 ; it holds the stable job pointer while flushing the final chunk.
 ; close: 0 keep-alive, 1 close after the output, 2 async owner, 3 linger after
 ; the output (a refused request), 4 lingering: reading and discarding.
@@ -124,6 +137,9 @@ effect fn rt_drop (state : ptr) -> unit
     if fd < 0 then noop() else
       let tasks=rt_http_render_cancel(fd) in
       let cancelled = rt_async_cancel(fd) in
+      ; A child of this process may hold the socket too; closing it here then
+      ; does not take it out of the epoll set, so that is done first.
+      let unwatched = if load_i64(runtime_state(), 1816) == 0 then noop() else rt_http_unwatch(fd) in
       let closed = rt_close(fd) in
       let input = ax_release(load_ptr(state, 8)) in
       let output = ax_release(load_ptr(state, 24)) in
@@ -175,7 +191,7 @@ effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset :
       check header_bytes >= 0 && header_bytes <= n - offset in
       let headers = view(ptr_add(input, offset), header_bytes) in
       let declared = rt_body_length(headers,framing) in
-      let framed = if declared== -2 then rt_chunked_end(bytes,header_bytes) else 0 in
+      let framed = if declared== -2 then rt_chunked_resume(state,bytes,header_bytes) else 0 in
       let body_bytes = if declared== -2 && framed>=0 then framed-header_bytes else declared in
       if header_bytes > 16384 then rt_http_refuse(state, 431) else
       if declared== -3 || declared== -2 && framed== -2 && n-offset-header_bytes>=16777216 then rt_http_refuse(state, 413) else
@@ -185,6 +201,7 @@ effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset :
         if total > n - offset then rt_http_body_wait(state, headers, framing) else
           let reuse = bit_and(load_i64(runtime_state(),1680),4)!=0 && rt_queue_request(headers) in
           let fresh = store_i64(state, 112, if reuse then 8 else 0) in
+          let unscanned = store_i64(state, 120, 0) in
           let context = store_ptr(runtime_state(), 1616, state) in
           let generation = store_i64(runtime_state(), 1624, wrapping_add(load_i64(runtime_state(), 1624), 1)) in
           let response = handler_call(handler, ptr_add(input, offset), total) in
@@ -332,6 +349,20 @@ effect fn rt_step (state : ptr, events : i64, handler : ptr) -> unit
 
 ; Only one worker accepts each connection. A shared turn and inherited
 ; socketpairs wake the next worker, distributing connections round-robin.
+; No descriptor is left (EMFILE, ENFILE). The listener would stay ready and
+; the worker spin, so the spare descriptor a worker opens at its start gives
+; way for one accept: that client is answered 503 like one over the connection
+; limit. Without a spare the worker pauses instead.
+cold effect fn rt_accept_starved (listener : i64, address : ptr, size : ptr) -> i64
+  = let spare = load_i64(runtime_state(), 1720) in
+    let freed = if spare > 0 then rt_close(spare - 1) else 0 in
+    let fd = if spare > 0 then rt_accept_peer(listener, address, size) else -1 in
+    let refused = if fd < 0 then noop() else let told = rt_http_refuse_now(fd, 503) in let closed = rt_close(fd) in noop() in
+    let kept = rt_http_spare() in
+    let paused = if fd < 0 then rt_wait_ready(-1, 0, 10) else 0 in -1
+effect fn rt_http_spare () -> unit
+  = store_i64(runtime_state(), 1720, rt_open(data("/dev/null\0"), 0) + 1)
+
 ; The connection takes state `slot` (the count at local@0 grows when slot is
 ; that count); readiness backends need a non-blocking socket, completion
 ; backends (io_uring) a blocking one. Returns the slot, or -1.
@@ -339,7 +370,9 @@ effect fn rt_accept_at (listener : i64, states : ptr, slot : i64, blocking : boo
                         control : ptr, worker : i64, workers : i64{workers >= 1}) -> i64
   = if load_i64(control, 0) != worker then -1 else
     let address = stack_alloc(128) in let size = stack_alloc(8) in let sized = store_i64(size, 0, 128) in
-    let fd = rt_accept_peer(listener, address, size) in
+    let taken = rt_accept_peer(listener, address, size) in
+    let starved = taken < 0 && (let code = i64(load_i32(rt_errno(), 0)) in code == 24 || code == 23) in
+    let fd = if starved then rt_accept_starved(listener, address, size) else taken in
     if fd < 0 then -1 else
       let placed = if slot < 0 || slot >= rt_http_limit(control) || (!blocking && rt_nonblock(fd) < 0) then
           let refused = if slot >= rt_http_limit(control) then rt_http_refuse_now(fd, 503) else noop() in let closed = rt_close(fd) in -1
@@ -465,7 +498,7 @@ effect fn rt_http_sweep_due() -> bool
 ; What the sweep does with a connection: 0 keeps it, 1 closes it, 2 answers 408 and closes it.
 effect fn rt_http_expiry(state:ptr, now:i64, control:ptr) -> i64
   = let close=load_i64(state,48) in
-    if load_i64(state,0)<0 || close==2 || bit_and(load_i64(state,112),4)!=0 || load_i64(state,56)==1 then 0
+    if load_i64(state,0)<0 || close==2 || bit_and(load_i64(state,112),4)!=0 || load_i64(state,56)==1 && load_i64(state,32)==0 then 0
     else if close==4 then (if now-load_i64(state,64)>2000 then 1 else 0)
     else if load_i64(state,32)>0 then rt_http_late(now-load_i64(state,72),load_i64(control,16416),1)
     else if load_i64(state,16)>0 then
@@ -501,6 +534,7 @@ effect fn rt_http_spawn(listener:i64, handler:ptr, control:ptr, worker:i64, work
       let closed=if monitor>0 then rt_close(monitor-1) else 0 in
       let supervised=store_i64(runtime_state(),2024,1) in
       let signal=rt_http_worker_signals(control) in
+      let spare=rt_http_spare() in
       let result=rt_serve_worker(listener,handler,control,worker,workers,parent) in
       let exited=ax_exit(result) in 0
 ; The accept turn never rests with a worker that is gone.
@@ -510,6 +544,12 @@ effect fn rt_http_turn_check(control:ptr, workers:i64{workers>=1}) -> unit
     if successor==turn then noop() else
     let turned=store_i64(control,0,successor) in
     let byte=stack_alloc(8) in let one=store_u8(byte,0,u8(1)) in let wrote=rt_write(load_i64(control,264+successor*16),byte,1) in noop()
+; The event queues a worker held (std:events: owner pid@72, lease@56) end with it.
+effect fn rt_http_reclaim(pid:i64) -> unit
+  = let root=rt_events_root() in if root==null() then noop() else
+    let stride=128+load_i64(root,16)*(80+(load_i64(root,24)+7)/8*8) in
+    let each=loop(i=0) while i<load_i64(root,8) next(let p=ptr_add(root,64+i*stride) in
+      let ended=if atomic_load_i64(p,0)== -1 && load_i64(p,72)==pid then atomic_store_i64(p,56,0) else noop() in i+1) yield i in noop()
 ; A worker exited: forget it, move the turn on, and schedule its replacement
 ; (due@18496+8i) unless the server is stopping or a signal stopped it.
 effect fn rt_http_replace(control:ptr, workers:i64{workers>=1}, pid:i64, status:i64) -> unit
@@ -517,6 +557,7 @@ effect fn rt_http_replace(control:ptr, workers:i64{workers>=1}, pid:i64, status:
     if index>=workers then noop() else
     let gone=store_i64(control,8192+index*8,0) in
     let turned=rt_http_turn_check(control,workers) in
+    let leases=rt_http_reclaim(pid) in
     let signal=bit_and(status,127) in
     if atomic_load_i64(control,8)>0 || signal==2 || signal==15 then noop() else
     let noted=rt_write_all(2,data("neo: an HTTP worker exited; starting another\n"),46) in
@@ -533,16 +574,33 @@ effect fn rt_http_respawn(listener:i64, handler:ptr, control:ptr, workers:i64{wo
       if spawned>0 then true else
       let noted=rt_write_all(2,data("neo: cannot start an HTTP worker\n"),33) in let retry=store_i64(control,18496+i*8,now+1000) in true)
       yield pending
+effect fn rt_http_workers_gone(control:ptr, workers:i64) -> bool
+  = loop(i=0,gone=true) while gone && i<workers next(i+1,load_i64(control,8192+i*8)<=0) yield gone
+; Only the worker with the accept turn takes connections, and a handler that
+; runs long keeps the turn with it. When clients still wait for the worker they
+; waited for at the last look, the turn moves on to the next one. A turn that
+; came back in between moves once too often, which costs nothing.
+effect fn rt_http_stalled(listener:i64, control:ptr, workers:i64{workers>=1}, before:i64) -> i64
+  = if atomic_load_i64(control,8)>0 || rt_wait_ready(listener,1,0)<=0 then 0 else
+    let turn=load_i64(control,0) in if before!=turn+1 then turn+1 else
+    let successor=rt_http_successor(control,turn,workers) in
+    if successor==turn then turn+1 else
+    let turned=store_i64(control,0,successor) in
+    let byte=stack_alloc(8) in let one=store_u8(byte,0,u8(1)) in
+    let wrote=rt_write(load_i64(control,264+successor*16),byte,1) in successor+1
 effect fn rt_http_supervise(listener:i64, handler:ptr, control:ptr, workers:i64{workers>=1}, parent:i64) -> i64
   = let signal=rt_http_worker_signals(control) in
     let status=stack_alloc(8) in
-    let done=loop(running=true) while running next(
+    ; stalled: the worker that held the accept turn, plus one, when the last look
+    ; found clients waiting for it.
+    let done=loop(running=true,stalled=0) while running next(
       let cleared=store_i64(status,0,0) in
       let pid=rt_wait_status(-1,status,1) in
       if pid>0 then let replaced=rt_http_replace(control,workers,pid,i64(load_i32(status,0))) in true
       else if atomic_load_i64(control,8)>0 then
         ; Shutting down: the workers drain; past the grace period they are killed.
-        if pid<0 && i64(load_i32(rt_errno(),0))!=4 then false else
+        ; The application's own children do not hold the shutdown up.
+        if pid<0 && i64(load_i32(rt_errno(),0))!=4 || rt_http_workers_gone(control,workers) then false else
         let late=rt_clock_ns()/1000000>=atomic_load_i64(control,8) in
         let killed=if !late then noop() else
           let each=loop(i=0) while i<workers next(let pid=load_i64(control,8192+i*8) in let k=if pid>0 then rt_kill(pid,9) else 0 in i+1) yield i in noop() in
@@ -552,8 +610,10 @@ effect fn rt_http_supervise(listener:i64, handler:ptr, control:ptr, workers:i64{
         ; A wait that reported no children predates any replacements spawned here.
         let pending=rt_http_respawn(listener,handler,control,workers,parent) in
         if pid<0 && i64(load_i32(rt_errno(),0))!=4 && !pending then false else
-        let woke=if signal<0 then rt_wait_ready(-1,0,100) else rt_wait_ready(signal,1,100) in
-        let taken=if signal>=0 && woke>0 then rt_http_shutdown_signal(control,signal) else noop() in true)
+        let pause=if stalled>0 then 20 else 100 in
+        let woke=if signal<0 then rt_wait_ready(-1,0,pause) else rt_wait_ready(signal,1,pause) in
+        let taken=if signal>=0 && woke>0 then rt_http_shutdown_signal(control,signal) else noop() in true,
+      rt_http_stalled(listener,control,workers,stalled))
       yield 0 in
     let restored=if signal>=0 then rt_signal_monitor_close(signal,load_i64(control,48)) else noop() in 0
 
@@ -601,7 +661,9 @@ export effect fn ax_serve (port : i64, handler : ptr) -> i64
       rt_http_supervise(listener, handler, control, workers, parent)
     else
       let signal=rt_http_worker_signals(control) in
+      let spare=rt_http_spare() in
       let served=rt_serve_worker(listener, handler, control, 0, 1, parent) in
+      let unspared=if load_i64(runtime_state(),1720)>0 then rt_close(load_i64(runtime_state(),1720)-1) else 0 in
       let restored=if signal>=0 then rt_signal_monitor_close(signal,load_i64(control,48)) else noop() in served in
     let unbound=rt_events_bind(null()) in result
 
@@ -623,6 +685,8 @@ private fn rt_chunked_step(bytes:Arr u8 n,state:RuntimeChunked)->RuntimeChunked
   = if state.at<0 || state.at>n then state with {result= -1,done=true} else let end=rt_find(bytes,"\r\n",state.at) in
     if end<0 then state with {result=if n-state.at>1024 then -1 else -2,done=true} else
     if end<state.at || end+2>n then state with {result= -1,done=true} else
+    ; A bare LF inside the line would end it for a more lenient reader.
+    if (loop(i:i64{i>=0}=state.at,bare=false) while !bare && i<end && i<n next(i+1,bytes[i]=='\n') yield bare) then state with {result= -1,done=true} else
     let parsed=loop(i:i64{i>=0}=state.at,value=0,digits=0,ok=true) while ok && i<end && i<n && bytes[i]!=';' next(i+1,
       if value<=16777216 && rt_chunk_hex(bytes[i])>=0 then value*16+rt_chunk_hex(bytes[i]) else value,digits+1,rt_chunk_hex(bytes[i])>=0 && value<=16777216 && digits<8) yield if ok && digits>0 && value<=16777216 then value else -1 in
     if parsed<0 || end-state.at>1024 then state with {result= -1,done=true} else
@@ -633,5 +697,11 @@ private fn rt_chunked_step(bytes:Arr u8 n,state:RuntimeChunked)->RuntimeChunked
       if trailers>=0 then state with {result=if trailers-from<=16384 then trailers+4 else -1,done=true} else state with {result=if n-from>16384 then -1 else -2,done=true} else
     if from+parsed+2>n then state with {result= -2,done=true} else
     if !rt_match(bytes,from+parsed,"\r\n") then state with {result= -1,done=true} else state with {at=from+parsed+2}
-fn rt_chunked_end(bytes:Arr u8 n,start:i64{start>=0})->i64
-  = loop(state=RuntimeChunked {at=start,result= -2,done=false},count=0) while !state.done && count<4096 next(rt_chunked_step(bytes,state),count+1) yield if state.done then state.result else -1
+fn rt_chunked_scan(bytes:Arr u8 n,start:i64)->RuntimeChunked
+  = loop(state=RuntimeChunked {at=start,result= -2,done=false}) while !state.done next(rt_chunked_step(bytes,state)) yield state
+fn rt_chunked_end(bytes:Arr u8 n,start:i64{start>=0})->i64 = rt_chunked_scan(bytes,start).result
+; Continues where the last look at this request's body stopped (state@120).
+effect fn rt_chunked_resume(state:ptr,bytes:Arr u8 n,start:i64)->i64
+  = let seen=load_i64(state,120) in
+    let scan=rt_chunked_scan(bytes,if seen>start && seen<=n then seen else start) in
+    let saved=store_i64(state,120,if scan.result== -2 then scan.at else 0) in scan.result

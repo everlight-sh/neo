@@ -135,6 +135,25 @@ file = "fixtures/md5.neo"
 stdout = "md5 OK\n"
 timeout = 60
 
+# Every length around the steps of the processor's kernels.
+[[test]]
+name = "stdlib-native-kernels"
+file = "fixtures/native_kernels.neo"
+stdout = "base64 ok\nbase64 bytes ok\ncrc32 ok\nsha256 f8bf858f45175d634683641bcb977183f56be2890f988dc4f5050b0fc86fda45\nsha1 3748200e4746c663bff3ec307ba4111eb9a1790c\nsha512 afe2449b71cba043ec4ec6083373ca5e17465a83313cc51d8f54d89e9b09a14ab4a9374cf71f6eca31acba7eb59a40fb0ddce59deb09533128d7520676ef7627\nmd5 d263abf836eca389fedb9a566e374f36\nhmac 9e0da43112298514abfa747a51474ee8c1b4cffce2d7f0e50a6b0d2df9a464d836c448633e7a899cc36fa847570d584f9b0706bb4b185ee579608c583fd31551\nhmac 46cb53a4165268b11e2503da93a45b52db911e518afdf65223fd0d2ced85d5c5\nstream ok\n"
+timeout = 120
+
+[[test]]
+name = "stdlib-native-together"
+file = "fixtures/native_together.neo"
+stdout = "e3XI6vm77KpfOVEgwDQuvAaTaE4e0EWI33Mh8R4Wku8= 749447840\n"
+timeout = 60
+
+[[test]]
+name = "stdlib-text-codecs"
+file = "fixtures/text_codecs.neo"
+stdout = "dates 9df60c0808594f41c9579610858a0629426467b01d5ffa4e02bcc044563f95e6 bad 0\nurls 0b7df402101bb621d4985068e73dcbaab38ac3c979038a5619ed11bd16a8d8a5 bad 0\nfloats 8795edc1c4176288935ec49a2ebf308c13458e031c26b3839194b1c0c47179e5 bad 0\nparsed no no 1709251199000 no no no 1709251199123 1709231399000 1709337539500 no no no no no no no no -62135596800000 \n"
+timeout = 120
+
 [[test]]
 name = "stdlib-dtls"
 file = "fixtures/dtls.neo"
@@ -254,3 +273,18 @@ name = "large-borrowed-records"
 file = "drivers/large_borrow.neo"
 stdout = "large borrowed records OK\n"
 timeout = 240
+
+# exp, log, log1p and pow within one unit in the last place of 60-digit results.
+[[test]]
+name = "stdlib-math-exact"
+file = "fixtures/math_exact.neo"
+stdout = "math exact OK\n"
+timeout = 60
+
+# float_parse gives the bits Python's float() gives, for 1242 numbers.
+[[test]]
+name = "stdlib-float-parse"
+file = "fixtures/float_parse.neo"
+stdin-file = "vectors/float_parse.in"
+stdout = "float parse OK 1242\n"
+timeout = 60

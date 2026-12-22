@@ -1,0 +1,33 @@
+import "std:io"
+import "std:p256"
+import "std:sha256"
+import "std:strings"
+; Reads secrets as lines of 64 hexadecimal digits: the scalars at the edges of
+; P-256's fixed-base multiplication (1, n-1, both sides of n/2, long runs of one
+; digit) and pseudo-random ones. Each secret's public key, its ECDH with the
+; public key before it and its signature go into the digests, which Python's
+; integers gave (RFC 6979 nonces). Each signature verifies, and a changed one,
+; message or key does not.
+type Seen = { keys:Sha256Stream,shared:Sha256Stream,signed:Sha256Stream,before:Arr u8 _,count:i64,bad:i64 }
+fn digit(b:i64) -> i64 = if b>=97 then b-87 else b-48
+fn unhex(borrow text:Arr u8 n,at:i64) -> Arr u8 _ = arr(i in 0..32) u8(bit_and(digit(str_byte(text,at+2*i))*16+digit(str_byte(text,at+2*i+1)),255))
+fn flipped(borrow bytes:Arr u8 n,at:i64) -> Arr u8 _ = arr(i in 0..n) u8(bit_xor(str_byte(bytes,i),if i==at then 1 else 0))
+fn hex(borrow bytes:Arr u8 _) -> Arr u8 _
+  = loop (i=0,out="") while i<len(bytes)
+      next (i+1,let b=str_byte(bytes,i) in concat(out,str_slice("0123456789abcdef",b/16,b/16+1),str_slice("0123456789abcdef",b%16,b%16+1))) yield out
+fn step(move s:Seen,secret:Arr u8 n) -> Seen
+  = let public=p256_public(secret) in let signed=ecdsa_p256_sign_sha256(secret,secret) in let shared=p256_ecdh(secret,s.before) in
+    let signer=p256_signer(secret) in let again=ecdsa_p256_signer_sha256(signer,secret) in
+    if !public.ok || !signed.ok || !shared.ok || !again.ok then s with { bad=s.bad+100,count=s.count+1 } else
+    let good=ecdsa_p256_verify_sha256(public.value,secret,signed.value) && str_equal(signed.value,again.value) &&
+      !ecdsa_p256_verify_sha256(public.value,"other",signed.value) && !ecdsa_p256_verify_sha256(s.before,secret,signed.value) &&
+      !ecdsa_p256_verify_sha256(public.value,secret,flipped(signed.value,20)) in
+    Seen { keys=sha256_stream_add(s.keys,public.value),shared=sha256_stream_add(s.shared,shared.value),signed=sha256_stream_add(s.signed,signed.value),
+      before=public.value,count=s.count+1,bad=s.bad+(if good then 0 else 1) }
+effect(fs) fn main() -> unit
+  = let text=file_read(0,1048576) in if !text.ok then noop() else
+    let start=p256_public(sha256("before")) in
+    let s=loop (at=0,s=Seen { keys=sha256_stream_start(),shared=sha256_stream_start(),signed=sha256_stream_start(),before=start.value,count=0,bad=0 })
+      while at+64<=len(text.value) next (at+65,step(s,unhex(text.value,at))) yield s in
+    let printed=print_out(concat("scalars ",int_text(s.count)," bad ",int_text(s.bad),"\nkeys ",hex(sha256_stream_finish(s.keys)),
+      "\necdh ",hex(sha256_stream_finish(s.shared)),"\nsigned ",hex(sha256_stream_finish(s.signed)),"\n")) in noop()
