@@ -511,7 +511,9 @@ range. Results: `RESULTS-http-compute.md` and `RESULTS-http-ssr.md`.
 program boundary, which is the only place a runtime check is inserted
 without the program asking for one.
 
-zetaDB, a separate project written in Neo, implements a persistent document
+The official [extensions](docs/extensions.md) `web` and `db` are written in Neo.
+`neo init --web` creates an application that uses both. `web` builds sites with
+pages, sign-in and live updates. `db`, called zetaDB before, is a persistent document
 database with collections, computed fields, maintained aggregates, indexes,
 transactions, snapshots and resumable HTTP/SSE watches, using kernel calls
 directly. Its historical byte-key/value engine and benchmark reports remain

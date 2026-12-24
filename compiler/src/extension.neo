@@ -1,0 +1,280 @@
+; Extensions: packages that also provide a command (docs/extensions.md).
+;
+;   [command]                  in the extension's neo.toml
+;   name = "web"
+;   entry = "cli/main.neo"
+;   handles = ["dev", "build"]
+;   opt-level = 0              how to build the command: 0 starts soonest
+;   files = ["cli", "src"]     what neo pkg bundle packs beside neo.toml
+;
+; neo NAME runs that command. neo dev and a neo build without a file go to it
+; in the projects that depend on it. A command is an ordinary Neo program: it
+; is built on first use, kept in Neo's cache and run with NEO_ROOT and
+; NEO_EXTENSION_ROOT set.
+import "std:fs"
+import "std:io"
+import "std:json"
+import "std:random"
+import "std:sha256"
+import "std:strings"
+import "std:toml"
+import "build.neo"
+import "package_command.neo"
+import "package_manifest.neo"
+import "package_source.neo"
+import "packages.neo"
+import "paths.neo"
+import "project_fs.neo"
+import "test_process.neo"
+import "text.neo"
+
+type XtTool = { name:Arr u8 _, root:Arr u8 _, entry:Arr u8 _, level:Arr u8 _, dev:bool, build:bool }
+fn xt_none() -> XtTool = XtTool { name="",root="",entry="",level="",dev=false,build=false }
+fn xt_handles(borrow command:Json,borrow name:Arr u8 _) -> bool
+  = let listed=json_get(command,"handles").value in
+    loop (i=0, found=false) while i<listed.count && !found
+      next (i+1,tx_equal(json_text(json_array_get(listed,i).value).value,name)) yield found
+effect(env,fs,unsafe) fn xt_manifest(borrow root:Arr u8 _) -> Json
+  = let file=pk_manifest_path(root) in let read=if len(file)==0 then bytes_error(2,"",0) else fs_read(file) in
+    if !read.ok || !utf8_valid(read.value) then pk_object() else let data=toml_parse(tx_newlines(read.value)) in if data.ok then data.value else pk_object()
+; The command a package provides; its name is empty when it is a library.
+effect(env,fs,unsafe) fn xt_tool(borrow root:Arr u8 _) -> XtTool
+  = let command=json_get(xt_manifest(root),"command").value in
+    let name=pk_text(command,"name") in let entry=pk_text(command,"entry") in
+    if !pk_name(name) || len(entry)==0 then xt_none() else
+    let level=json_int(json_get(command,"opt-level").value) in
+    XtTool { name=name,root=root,entry=pt_join(root,entry),level=if level.ok && level.value>=0 && level.value<=3 then int_text(level.value) else "",dev=xt_handles(command,"dev"),build=xt_handles(command,"build") }
+
+type XtTools = { items:Arr XtTool _, missing:Arr u8 _ }
+; The commands of a project's direct dependencies.
+effect(env,fs,unsafe) fn xt_project(borrow project:Arr u8 _) -> XtTools
+  = let meta=pk_metadata(project,false) in
+    loop (i=0, out=XtTools { items=arr(k in 0..0) xt_none(),missing="" }) while i<len(meta.specs) next (i+1,
+      let spec=pk_spec(meta.specs,i) in let source=pk_source_root(project,spec) in
+      if pf_kind(source,true)!=4 then (if pk_extension(spec.path) then out with { missing=concat(spec.alias,"@",spec.version) } else out) else
+      let selected=pk_select(project,spec) in if !selected.ok then out else
+      let tool=xt_tool(if len(spec.collection)==0 then source else pt_real_from(project,selected.value)) in
+      if len(tool.name)==0 then out else out with { items=push(out.items,tool) }) yield out
+; An installed extension's directory, in the version neo add last chose.
+effect(env,fs) fn xt_installed(borrow name:Arr u8 _) -> Arr u8 _
+  = let home=pt_join(pk_extension_home(),name) in let chosen=fs_read(pt_join(home,"current")) in
+    if !chosen.ok then "" else let version=str_trim(chosen.value) in
+    if !pk_stable(version).ok then "" else pt_join(pt_join(home,version),name)
+
+; ---------------------------------------------------------------- running
+
+effect fn xt_warn(borrow message:Arr u8 _) -> unit = let shown=print_error(concat("neo: ",message,"\n")) in noop()
+; Replace this process with program, so signals and the exit status are its own.
+effect fn xt_exec(borrow program:Arr u8 _,borrow args:Arr Arr u8 _ _,borrow environment:Arr Arr u8 _ _) -> unit
+  = let a=len(args) in let e=len(environment) in
+    let blob=loop (i=0, text=concat(program,"\0")) while i<a+e next (i+1,concat(text,if i<a then tx_word(args,i) else tx_word(environment,i-a),"\0")) yield text in
+    let n=len(blob) in
+    let storage=stack_alloc(n) in let copied=memcpy(storage,data(blob),n) in let table=stack_alloc((a+e+3)*8) in
+    ; program, the arguments, null, the environment, null
+    let stored=loop (i=0, at=0) while i<a+e+1 next (i+1,
+      let saved=store_ptr(table,(if i>a then i+1 else i)*8,ptr_add(storage,at)) in
+      let end=loop (k=at) while k<n && tx_byte(blob,k)!=0 next (k+1) yield k in end+1) yield at in
+    let ended=store_ptr(table,(a+1)*8,null()) in let finished=store_ptr(table,(a+e+2)*8,null()) in
+    let failed=rt_exec(storage,table,ptr_add(table,(a+2)*8)) in bd_error(concat("cannot run ",program))
+; The arguments after position first.
+effect(env) fn xt_args(first:i64) -> Arr Arr u8 _ _
+  = loop (i=first, out=tx_words()) while cli_arg(i).present next (i+1,push(out,cli_arg(i).value)) yield out
+effect(process,fs,env) fn xt_compiler() -> Arr u8 _
+  = let own=process_executable_path() in if own.ok then own.value else bd_find_tool(cli_arg(0).value)
+effect fn xt_nonce() -> Arr u8 _
+  = let random=random_bytes(8) in if random.ok then tx_hex_bytes("",random.value) else let stopped=bd_error(random.error.message) in ""
+; Builds with this compiler as a child, as a failed build ends its process.
+effect fn xt_compile(borrow root:Arr u8 _,borrow entry:Arr u8 _,borrow package:Arr u8 _,borrow output:Arr u8 _,dev:bool,borrow level:Arr u8 _) -> bool
+  = let args=push(push(push(push(push(push(tx_words(),"build"),entry),"--package-root"),package),"-o"),output) in
+    let args=if dev then push(args,"--dev") else args in
+    let args=if len(level)>0 then push(push(args,"--opt-level"),level) else args in
+    using child=process_start_inherit(xt_compiler(),args,nt_env(env_list(),push(tx_words(),concat("NEO_ROOT=",root)))) in
+    let status=process_join(child) in status.ok && status.exit_code==0 && status.signal==0
+; The command's program, from the cache or built now. Its key covers the
+; package's sources and this compiler.
+effect fn xt_program(borrow root:Arr u8 _,borrow tool:XtTool) -> Arr u8 _
+  = let base=bd_cache_base() in if len(base)==0 then let stopped=bd_error("set HOME or NEO_CACHE_DIR to run extensions") in "" else
+    let sources=pk_digest(tool.root) in if !sources.ok then let stopped=bd_error(sources.error.message) in "" else
+    let key=sha256(concat(bd_tool_identity(xt_compiler()),"\0",tool.root,"\0",tool.entry,"\0",sources.value)) in
+    let directory=pt_join(base,"commands") in let program=pt_join(directory,concat(tool.name,"-",pt_slice(tx_hex_bytes("",key),0,24))) in
+    if fs_executable(program) then program else
+    let made=pf_mkdirs(directory) in if !made.ok then let stopped=bd_error(concat("cannot create ",directory)) in "" else
+    let told=xt_warn(concat("preparing ",tool.name," (once per version)")) in
+    let partial=concat(program,".partial-",xt_nonce()) in
+    if !xt_compile(root,tool.entry,tool.root,partial,false,tool.level) then
+      let removed=fs_remove(partial) in let stopped=bd_error(concat("cannot build the ",tool.name," command")) in ""
+    else let moved=fs_rename(partial,program) in if moved.ok then program else let stopped=bd_error(concat("cannot place ",program)) in ""
+effect fn xt_run(borrow root:Arr u8 _,borrow tool:XtTool,borrow args:Arr Arr u8 _ _) -> unit
+  = let program=xt_program(root,tool) in
+    xt_exec(program,args,nt_env(env_list(),push(push(tx_words(),concat("NEO_ROOT=",root)),concat("NEO_EXTENSION_ROOT=",tool.root))))
+
+; ---------------------------------------------------------------- dev and build
+
+; Which extension takes over an action in this project. Two that both claim
+; it need a choice in the project's neo.toml: [commands] dev = "web".
+effect fn xt_handler(borrow project:Arr u8 _,borrow action:Arr u8 _) -> XtTool
+  = let tools=xt_project(project) in let dev=tx_equal(action,"dev") in
+    let choice=pk_text(json_get(xt_manifest(project),"commands").value,action) in
+    let found=loop (i=0, out=arr(k in 0..0) xt_none()) while i<len(tools.items) next (i+1,
+      check i>=0 && i<len(tools.items) in let tool=tools.items[i] in
+      if (if dev then tool.dev else tool.build) && (len(choice)==0 || tx_equal(choice,tool.name)) then push(out,tool) else out) yield out in
+    if len(tools.missing)>0 then let stopped=bd_error(concat(tools.missing," is not installed; run neo add ",tools.missing)) in xt_none()
+    else if len(found)>1 then
+      let stopped=bd_error(concat("both ",found[0].name," and ",found[1].name," provide neo ",action,"; choose one in neo.toml:\n[commands]\n",action," = \"",found[0].name,"\"")) in xt_none()
+    else if len(found)==0 && len(choice)>0 then let stopped=bd_error(concat("[commands] ",action,": no dependency named ",choice," provides it")) in xt_none()
+    else if len(found)==1 then found[0] else xt_none()
+; True when a file is named, which is always Neo's own build.
+effect(env) fn xt_names_file(first:i64) -> bool
+  = loop (i=first, found=false) while cli_arg(i).present && !found
+      next (i+1,bi_neo(cli_arg(i).value)) yield found
+fn bi_neo(borrow name:Arr u8 _) -> bool = len(name)>4 && tx_equal(pt_slice(name,len(name)-4,len(name)),".neo")
+effect fn xt_takes_over(borrow root:Arr u8 _,borrow action:Arr u8 _) -> unit
+  = if xt_names_file(2) then noop() else let project=pk_root(".") in if !project.ok then noop() else
+    let tool=xt_handler(project.value,action) in if len(tool.name)==0 then noop() else xt_run(root,tool,xt_args(1))
+
+; neo NAME: the project's extension, else the installed one. Returns when
+; there is none.
+effect fn xt_named(borrow root:Arr u8 _,borrow name:Arr u8 _) -> unit
+  = if !pk_name(name) then noop() else
+    let project=pk_root(".") in
+    let tools=if project.ok then xt_project(project.value).items else arr(k in 0..0) xt_none() in
+    let own=loop (i=0, out=xt_none()) while i<len(tools) && len(out.name)==0 next (i+1,
+      check i>=0 && i<len(tools) in if tx_equal(tools[i].name,name) then tools[i] else out) yield out in
+    let installed=if len(own.name)>0 then "" else xt_installed(name) in
+    let tool=if len(installed)>0 then xt_tool(installed) else own in
+    if len(tool.name)>0 then xt_run(root,tool,xt_args(2)) else
+    if json_get(xt_catalog(root).value,name).present then bd_error(concat(name," is not installed; run neo add ",name)) else noop()
+
+; ---------------------------------------------------------------- add
+
+; The extensions tested with this Neo: NEO_CATALOG, or extensions.toml beside
+; the compiler. A source is a bundle (neo pkg bundle) at a git tag or a path.
+effect(env,fs) fn xt_catalog(borrow root:Arr u8 _) -> JsonResult
+  = let named=env_get("NEO_CATALOG") in
+    let path=if named.present && len(named.value)>0 then pt_abspath(named.value) else pt_join(root,"extensions.toml") in
+    let read=fs_read(path) in if !read.ok then JsonResult { ok=false,value=pk_object(),error=read.error } else
+    let parsed=toml_parse(tx_newlines(read.value)) in if parsed.ok then parsed else parsed with { value=pk_object() }
+; Every file of a bundle, in path order: names, sizes and contents.
+effect(fs,unsafe) fn xt_files(borrow root:Arr u8 _,borrow relative:Arr u8 _,move files:PkFiles) -> PkFiles
+  = let listing=pf_directory_result(pt_join(root,relative)) in
+    if !listing.ok then files with { error=concat("cannot read ",pt_join(root,relative)) } else
+    let names=pk_sorted_entries(listing.entries) in
+    loop (i=0, found=files) while i<len(names) && len(found.error)==0 next (i+1,
+      let name=tx_word(names,i) in let path=pt_join(relative,name) in let kind=pf_kind(pt_join(root,path),false) in
+      if pk_ignored(name) then found else if kind==4 then xt_files(root,path,found) else
+      if kind==8 && utf8_valid(path) then found with { paths=push(found.paths,path) } else found with { error=concat("not a plain file: ",pt_join(root,path)) }) yield found
+effect(fs,unsafe) fn xt_digest(borrow root:Arr u8 _) -> BytesResult
+  = let files=xt_files(root,"",PkFiles { paths=tx_words(),error="" }) in
+    if len(files.error)>0 then bytes_error(5,files.error,0) else
+    let hashed=loop (i=0, state=PkDigest { hash=sha256_stream_start(),error="" }) while i<len(files.paths) && len(state.error)==0
+      next (i+1,let path=tx_word(files.paths,i) in pk_hash_file(pt_join(root,path),path,state.hash)) yield state in
+    if len(hashed.error)>0 then bytes_error(5,hashed.error,0) else bytes_ok(tx_hex_bytes("",sha256_stream_finish(hashed.hash)))
+effect(fs,unsafe) fn xt_copy(borrow source:Arr u8 _,borrow target:Arr u8 _) -> Arr u8 _
+  = let files=xt_files(source,"",PkFiles { paths=tx_words(),error="" }) in if len(files.error)>0 then files.error else
+    loop (i=0, error="") while i<len(files.paths) && len(error)==0 next (i+1,let path=tx_word(files.paths,i) in
+      let copied=pk_copy_file(pt_join(source,path),pt_join(target,path)) in if copied.ok then "" else concat("cannot copy ",path)) yield error
+
+; Installs name at the catalog's version, unless it is there. "" or the error.
+effect fn xt_install(borrow root:Arr u8 _,borrow name:Arr u8 _,borrow wanted:Arr u8 _) -> Arr u8 _
+  = let catalog=xt_catalog(root) in let listed=json_get(catalog.value,name) in let version=pk_text(listed.value,"version") in
+    let home=pk_extension_home() in if len(home)==0 then "set HOME or NEO_EXTENSIONS to install extensions" else
+    let kept=if len(wanted)>0 then wanted else version in
+    let place=pt_join(pt_join(home,name),kept) in
+    if pk_stable(kept).ok && pf_kind(pt_join(place,name),true)==4 then xt_choose(home,name,kept) else
+    if !listed.present then concat("no official extension is named ",name) else
+    if !pk_stable(version).ok then concat("the extension list has no version for ",name) else
+    if !tx_equal(kept,version) then concat(name," ",kept," is not installed, and this Neo provides ",name," ",version) else
+    let path=pk_text(listed.value,"path") in let git=pk_text(listed.value,"git") in let expected=pk_text(listed.value,"sha256") in
+    if len(path)==0 && len(git)==0 then concat(name," ",version," is not published yet") else
+    if len(git)>0 && !pk_sha(expected) then concat("the extension list has no hash for ",name) else
+    let made=pf_mkdirs(pt_parent(place)) in if !made.ok then concat("cannot create ",pt_parent(place)) else
+    let stage=concat(place,".partial-",xt_nonce()) in
+    let fetched=if len(git)>0 then pk_clone(PkSpec { collection="",alias=name,path="",version=version,git=git,tag=pk_text(listed.value,"tag") },stage)
+      else xt_copy(pt_abspath(path),stage) in
+    let digest=if len(fetched)>0 then bytes_ok("") else xt_digest(stage) in let tool=xt_tool(pt_join(stage,name)) in
+    let error=if len(fetched)>0 then fetched else if !digest.ok then digest.error.message
+      else if len(expected)>0 && !tx_equal(expected,digest.value) then concat(name," ",version," does not match its published hash; nothing was installed")
+      else if !tx_equal(tool.name,name) || !tx_equal(pk_metadata(pt_join(stage,name),false).version,version) then concat("the source of ",name," is not a bundle of ",name," ",version)
+      else let moved=fs_rename(stage,place) in if moved.ok || pf_kind(place,false)==4 then "" else concat("cannot place ",place) in
+    let cleared=if pf_kind(stage,false)==4 then pk_remove_stage(stage) else noop() in
+    if len(error)>0 then error else xt_choose(home,name,version)
+effect(fs,process) fn xt_choose(borrow home:Arr u8 _,borrow name:Arr u8 _,borrow version:Arr u8 _) -> Arr u8 _
+  = let saved=fs_atomic_replace_mode(pt_join(pt_join(home,name),"current"),concat(version,"\n"),438) in if saved.ok then "" else saved.error.message
+
+; ---------------------------------------------------------------- the project's list
+
+fn xt_line_end(borrow text:Arr u8 _,at:i64) -> i64 = loop (i=at) while i<len(text) && tx_byte(text,i)!=10 next (i+1) yield i
+type XtEdit = { at:i64, header:i64, inside:bool, from:i64, to:i64 }
+; neo.toml with name = "version" under [dependencies], every other line kept.
+fn xt_listed(borrow text:Arr u8 _,borrow name:Arr u8 _,borrow version:Arr u8 _) -> Arr u8 _
+  = let line=concat(name," = \"",version,"\"\n") in
+    let edit=loop (s=XtEdit { at=0,header= -1,inside=false,from= -1,to= -1 }) while s.at<len(text) next (
+      let end=xt_line_end(text,s.at) in let after=if end<len(text) then end+1 else end in let words=str_trim(pt_slice(text,s.at,end)) in
+      if tx_byte(words,0)==91 then
+        let here=tx_equal(words,"[dependencies]") in s with { at=after,inside=here,header=if here then after else s.header } else
+      let split=loop (i=0) while i<len(words) && tx_byte(words,i)!=61 next (i+1) yield i in
+      if s.inside && split<len(words) && tx_equal(str_trim(pt_slice(words,0,split)),name) then s with { from=s.at,to=after,at=after } else s with { at=after }) yield s in
+    let gap=if len(text)==0 || tx_byte(text,len(text)-1)==10 then "" else "\n" in
+    if edit.from>=0 then concat(pt_slice(text,0,edit.from),line,pt_slice(text,edit.to,len(text)))
+    else if edit.header>=0 then concat(pt_slice(text,0,edit.header),if edit.header==len(text) then gap else "",line,pt_slice(text,edit.header,len(text)))
+    else concat(text,gap,"\n[dependencies]\n",line)
+effect fn xt_list(borrow project:Arr u8 _,borrow name:Arr u8 _,borrow version:Arr u8 _) -> Arr u8 _
+  = let file=pk_manifest_path(project) in let read=fs_read(file) in if !read.ok then concat("cannot read ",file) else
+    let edited=xt_listed(read.value,name,version) in
+    if !toml_parse(tx_newlines(edited)).ok then concat("cannot add ",name," to ",file) else
+    let saved=if tx_equal(edited,read.value) then int_ok(0) else fs_atomic_replace_mode(file,edited,438) in if !saved.ok then saved.error.message else
+    let lock=pk_create(project) in if len(lock.error)>0 then lock.error else
+    let locked=pk_save_lock(pk_lock_path(project),concat(pk_pretty(lock.value,0),"\n")) in if locked.ok then "" else locked.error.message
+
+; neo add NAME[@VERSION]
+effect fn xt_add(borrow root:Arr u8 _,borrow request:Arr u8 _) -> unit
+  = let at=loop (i=0) while i<len(request) && tx_byte(request,i)!=64 next (i+1) yield i in
+    let name=pt_slice(request,0,at) in let wanted=if at<len(request) then pt_slice(request,at+1,len(request)) else "" in
+    if !pk_name(name) || at<len(request) && !pk_stable(wanted).ok then bd_error("usage: neo add NAME[@VERSION]") else
+    let error=xt_install(root,name,wanted) in if len(error)>0 then bd_error(error) else
+    let version=pk_metadata(xt_installed(name),false).version in let project=pk_root(".") in
+    let listed=if project.ok then xt_list(project.value,name,version) else "" in
+    if len(listed)>0 then bd_error(listed) else
+    let shown=print_out(concat("Added ",name," ",version,if project.ok then " to this project" else "","\n")) in noop()
+
+; neo init --web [DIRECTORY]: the web extension writes the starter, here
+; unless a directory is named.
+effect fn xt_init_web(borrow root:Arr u8 _,borrow args:Arr Arr u8 _ _) -> unit
+  = let web=xt_install(root,"web","") in if len(web)>0 then bd_error(web) else
+    let db=xt_install(root,"db","") in if len(db)>0 then bd_error(db) else
+    let rest=loop (i=0, out=push(tx_words(),"init")) while i<len(args) next (i+1,if tx_equal(tx_word(args,i),"--web") then out else push(out,tx_word(args,i))) yield out in
+    let rest=if len(rest)==1 then push(rest,".") else rest in
+    xt_run(root,xt_tool(xt_installed("web")),rest)
+
+; ---------------------------------------------------------------- bundle
+
+fn xt_above(borrow path:Arr u8 _,borrow root:Arr u8 _) -> bool = !tx_equal(path,root) && pt_within(root,path)
+; neo pkg bundle OUT: the project and its local dependencies in one directory
+; that keeps their places beside each other, for publishing as an extension.
+; [command] files names what to pack of the project; without it, everything.
+effect(env,fs,unsafe) fn xt_pack(borrow root:Arr u8 _,borrow place:Arr u8 _,borrow files:Json) -> Arr u8 _
+  = if files.count==0 then xt_copy(root,place) else
+    loop (i= -1, error="") while i<files.count && len(error)==0 next (i+1,
+      let name=if i<0 then pt_relative_to(pk_manifest_path(root),root) else json_text(json_array_get(files,i).value).value in
+      let source=pt_join(root,name) in let kind=pf_kind(source,false) in
+      if len(name)==0 || pt_abs(name) || !pt_within(pt_abspath(source),root) || kind!=4 && kind!=8 then concat("[command] files: no file or directory named ",name) else
+      if kind==4 then xt_copy(source,pt_join(place,name)) else
+      let copied=pk_copy_file(source,pt_join(place,name)) in if copied.ok then "" else concat("cannot copy ",name)) yield error
+effect fn xt_bundle(borrow output:Arr u8 _) -> unit
+  = let project=pk_root(".") in if !project.ok then bd_error(project.error.message) else
+    let root=project.value in let lock=pk_create(root) in if len(lock.error)>0 then bd_error(lock.error) else
+    let tool=xt_tool(root) in if len(tool.name)==0 then bd_error("neo.toml has no [command]; only extensions are bundled") else
+    let out=pt_abspath(output) in if pf_kind(out,false)>=0 then bd_error(concat(out," already exists")) else
+    let packages=pk_get(lock.value,"packages") in let keys=json_object_keys(packages) in
+    let paths=loop (i=0, out=tx_words()) while i<len(keys) next (i+1,push(out,pt_realpath(pk_resolve(root,pk_text(pk_get(packages,tx_word(keys,i)),"path"))))) yield out in
+    let base=loop (at=pt_parent(root), i=0) while i<len(paths) next (if xt_above(at,tx_word(paths,i)) then at else pt_parent(at),if xt_above(at,tx_word(paths,i)) then i+1 else i) yield at in
+    if !tx_equal(pt_parent(root),base) then bd_error("a dependency lies outside the project's parent directory; move it beside the project") else
+    let files=json_get(json_get(xt_manifest(root),"command").value,"files").value in
+    let copied=loop (i=0, error="") while i<len(paths) && len(error)==0 next (i+1,let path=tx_word(paths,i) in
+      let place=if tx_equal(path,root) then tool.name else pt_relative_to(path,base) in
+      if !tx_equal(path,root) && tx_equal(place,tool.name) then concat("a dependency is also named ",place) else if tx_equal(path,root) then xt_pack(root,pt_join(out,place),files) else xt_copy(path,pt_join(out,place))) yield error in
+    let locked=if len(copied)>0 then PkLock { value=pk_object(),error=copied } else pk_create(pt_join(out,tool.name)) in
+    if len(locked.error)>0 then bd_error(locked.error) else
+    let saved=pk_save_lock(pk_lock_path(pt_join(out,tool.name)),concat(pk_pretty(locked.value,0),"\n")) in if !saved.ok then bd_error(saved.error.message) else
+    let digest=xt_digest(out) in if !digest.ok then bd_error(digest.error.message) else
+    let shown=print_out(concat("[",tool.name,"]\nversion = \"",pk_metadata(root,false).version,"\"\npath = ",pk_quote(out),"\nsha256 = \"",digest.value,"\"\n")) in noop()

@@ -1,0 +1,71 @@
+; neo dev without an extension: build the program, run it, and build and start
+; it again when its sources change. A failed build leaves the running program
+; alone. The program leads its own process group, so the workers of a server
+; stop with it.
+import "std:fs"
+import "std:io"
+import "std:process"
+import "std:signals"
+import "std:time"
+import "build.neo"
+import "extension.neo"
+import "package_manifest.neo"
+import "package_source.neo"
+import "paths.neo"
+import "project_fs.neo"
+import "test_process.neo"
+import "text.neo"
+
+effect(fs,unsafe) fn dw_pause(milliseconds:i64) -> unit = let waited=rt_poll_timeout(stack_alloc(8),0,milliseconds) in noop()
+; The sources a change is looked for in: the project and its local packages.
+effect(env,fs,unsafe) fn dw_roots(borrow project:Arr u8 _) -> Arr Arr u8 _ _
+  = let meta=pk_metadata(project,false) in
+    loop (i=0, out=push(tx_words(),project)) while i<len(meta.specs) next (i+1,let spec=pk_spec(meta.specs,i) in
+      if pk_extension(spec.path) then out else let path=pk_source_root(project,spec) in if pf_kind(path,true)==4 then push(out,path) else out) yield out
+type DwStamp = { count:i64, mark:i64 }
+; Changes when a source is written, added or removed.
+effect(env,fs,unsafe) fn dw_stamp(borrow roots:Arr Arr u8 _ _) -> DwStamp
+  = loop (r=0, out=DwStamp { count=0,mark=0 }) while r<len(roots) next (r+1,let root=tx_word(roots,r) in
+      let files=pk_walk(root,"",PkFiles { paths=tx_words(),error="" }).paths in
+      loop (i=0, s=out) while i<len(files) next (i+1,let file=tx_word(files,i) in let info=fs_stat(pt_join(root,file),true) in
+        DwStamp { count=s.count+1,mark=wrapping_add(wrapping_mul(s.mark,1000003),wrapping_add(info.mtime_ns,info.size)) }) yield s) yield out
+
+type DwSetup = { root:Arr u8 _, project:Arr u8 _, entry:Arr u8 _, binary:Arr u8 _, args:Arr Arr u8 _ _, roots:Arr Arr u8 _ _ }
+effect fn dw_build(borrow setup:DwSetup) -> bool
+  = let partial=concat(setup.binary,".partial") in
+    if !xt_compile(setup.root,setup.entry,setup.project,partial,true,"") then false else fs_rename(partial,setup.binary).ok
+effect fn dw_stop(process:Process) -> unit
+  = let asked=process_signal_group(process,15) in
+    let waited=loop (i=0) while i<100 && process_status(process).running next (let slept=dw_pause(20) in i+1) yield i in
+    let ended=process_signal_group(process,9) in let joined=process_join(process) in noop()
+
+; Watch while process runs. code: -1 to start the program again, else the exit status.
+type DwWatch = { stamp:DwStamp, code:i64, done:bool, live:bool }
+effect fn dw_look(borrow setup:DwSetup,signals:ShutdownSignal,process:Process,move w:DwWatch) -> DwWatch
+  = let slept=dw_pause(150) in let signal=shutdown_signal_poll(signals) in
+    if signal.ok && signal.value>0 then w with { done=true,code=if signal.value==2 then 0 else 128+signal.value } else
+    let status=if w.live then process_status(process) else ProcessStatus { ok=true,running=true,exit_code=0,signal=0,error=no_error() } in
+    let told=if status.running then noop() else xt_warn(concat("the program ended",if status.signal!=0 then concat(" by signal ",int_text(status.signal)) else concat(" with status ",int_text(status.exit_code)),"; waiting for a change")) in
+    let w=if status.running then w else w with { live=false } in
+    let now=dw_stamp(setup.roots) in
+    if now.count==w.stamp.count && now.mark==w.stamp.mark then w else
+    let told=xt_warn("building") in
+    if dw_build(setup) then w with { stamp=now,done=true,code= -1 }
+    else let told=xt_warn("build failed; the previous program keeps running") in w with { stamp=now }
+effect fn dw_life(borrow setup:DwSetup,signals:ShutdownSignal,built:bool,stamp:DwStamp) -> DwWatch
+  = using process=process_start_in(if built then setup.binary else "/usr/bin/true",if built then setup.args else tx_words(),env_list(),"",3) in
+    let watched=loop (w=DwWatch { stamp=stamp,code=0,done=false,live=built }) while !w.done next (dw_look(setup,signals,process,w)) yield w in
+    let stopped=dw_stop(process) in watched
+
+effect fn dw_command(borrow root:Arr u8 _,borrow entry:Arr u8 _,first:i64) -> unit
+  = let found=pk_root(entry_directory(entry)) in let project=if found.ok then found.value else entry_directory(entry) in
+    let directory=pt_join(project,".neo-build/dev") in let made=pf_mkdirs(directory) in
+    if !made.ok then bd_error(concat("cannot create ",directory)) else
+    let name=pt_tail(entry) in
+    let setup=DwSetup { root=root,project=project,entry=entry,binary=pt_join(directory,pt_slice(name,0,if bi_neo(name) then len(name)-4 else len(name))),args=xt_args(first),roots=dw_roots(project) } in
+    let stamp=dw_stamp(setup.roots) in let built=dw_build(setup) in
+    let told=if built then noop() else xt_warn("build failed; waiting for a change") in
+    using signals=shutdown_signal() in
+    let last=loop (w=dw_life(setup,signals,built,stamp)) while w.code<0 next (dw_life(setup,signals,true,w.stamp)) yield w in
+    process_exit(last.code)
+fn entry_directory(borrow entry:Arr u8 _) -> Arr u8 _ = pt_parent(entry)

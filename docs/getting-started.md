@@ -42,7 +42,10 @@ neo run
 ```
 
 `neo init PATH` creates `neo.toml` and a starter `src/main.neo` in a new or
-empty directory.
+empty directory. `neo init --web PATH` creates a web application instead, with
+sign-in, stored notes and a page that updates itself; run it with `neo dev`.
+It uses the `web` and `db` [extensions](extensions.md): packages that also give
+Neo a command.
 
 `neo.toml` selects the entry file. `neo build` and `neo run` use it when no
 file is supplied. Pass application arguments after `--`: `neo run -- 8080`.
@@ -174,7 +177,7 @@ the signed i64 interpretation; these operations do not imply arithmetic bounds.
 The constant folder, independent interpreter and native backend agree on these
 operations, including negative values and the sign bit.
 
-zetaDB, a separate project written in Neo, demonstrates persistent document
+The `db` [extension](extensions.md), written in Neo, demonstrates persistent document
 collections, computed fields, atomic batches, snapshots and HTTP/SSE watches
 with explicit systems resource ownership. Its sources use `.neo` and build
 with the current `neoc` compiler.

@@ -64,11 +64,13 @@ fn pk_graph_empty() -> PkGraph
 fn pk_visit_error(move graph:PkGraph, borrow error:Arr u8 _) -> PkVisit
   = PkVisit { graph=graph with { error=error },identity="" }
 
-effect(fs,unsafe) fn pk_visit_edge(move edges:PkEdges, borrow root:Arr u8 _, borrow from:Arr u8 _,
+effect(fs,env,unsafe) fn pk_visit_edge(move edges:PkEdges, borrow root:Arr u8 _, borrow from:Arr u8 _,
                                   borrow active:Arr Arr u8 _ _, borrow spec:PkSpec, borrow fence:Arr u8 _) -> PkEdges
   = let source=pk_source_root(from,spec) in
     if len(spec.git)>0 && pf_kind(source,true)!=4 then
       edges with { graph=edges.graph with { error=concat("dependency ",spec.alias," is not fetched; run neo pkg fetch") } } else
+    if pk_extension(spec.path) && pf_kind(source,true)!=4 then
+      edges with { graph=edges.graph with { error=concat(spec.alias," ",spec.version," is not installed; run neo add ",spec.alias,"@",spec.version) } } else
     let selected=pk_select(from,spec) in
     if !selected.ok then edges with {graph=edges.graph with {error=selected.error.message}} else
     let path=if len(spec.collection)==0 then source else pt_real_from(from,selected.value) in
@@ -83,7 +85,7 @@ effect(fs,unsafe) fn pk_visit_edge(move edges:PkEdges, borrow root:Arr u8 _, bor
       PkEdges { graph=child.graph,dependencies=pk_set_text(edges.dependencies,spec.alias,child.identity),
         paths=pk_set_text(edges.paths,spec.alias,selected.value) }
 
-effect(fs,unsafe) fn pk_visit(move graph:PkGraph, borrow root:Arr u8 _, borrow path:Arr u8 _,
+effect(fs,env,unsafe) fn pk_visit(move graph:PkGraph, borrow root:Arr u8 _, borrow path:Arr u8 _,
                              borrow active:Arr Arr u8 _ _, borrow meta:PkMeta, borrow fence:Arr u8 _) -> PkVisit
   = if len(active)>64 then pk_visit_error(graph,"dependencies nest too deeply") else
     let cycle=loop (i=0, seen=false) while i<len(active) && !seen next (i+1,tx_equal(tx_word(active,i),path)) yield seen in
@@ -105,7 +107,7 @@ effect(fs,unsafe) fn pk_visit(move graph:PkGraph, borrow root:Arr u8 _, borrow p
     let is_root=tx_equal(root,path) in
     let hash=if is_root then bytes_ok("") else pk_digest(path) in
     if !hash.ok then pk_visit_error(graph,hash.error.message) else
-    let item=pk_set_text(pk_set_text(pk_set_text(pk_object(),"name",meta.name),"version",meta.version),"path",pt_relpath(path,root)) in
+    let item=pk_set_text(pk_set_text(pk_set_text(pk_object(),"name",meta.name),"version",meta.version),"path",pk_portable(path,root)) in
     let item=pk_put(item,"sha256",if is_root then json_value_null() else json_value_string(hash.value).value) in
     let item=pk_put(pk_put(item,"dependencies",edges.dependencies),"dependency_paths",edges.paths) in
     PkVisit { identity=identity,graph=graph with {
@@ -114,7 +116,7 @@ effect(fs,unsafe) fn pk_visit(move graph:PkGraph, borrow root:Arr u8 _, borrow p
 type PkLock = { value:Json, error:Arr u8 _ }
 fn pk_invalid(borrow error:Arr u8 _) -> PkLock = PkLock { value=json_value_null(),error=error }
 
-effect(fs,unsafe) fn pk_create(borrow root:Arr u8 _) -> PkLock
+effect(fs,env,unsafe) fn pk_create(borrow root:Arr u8 _) -> PkLock
   = let meta=pk_metadata(root,true) in if len(meta.error)>0 then pk_invalid(meta.error) else
     let visited=pk_visit(pk_graph_empty(),root,root,tm_words(),meta,"") in
     if len(visited.graph.error)>0 then pk_invalid(visited.graph.error)
@@ -139,7 +141,7 @@ fn pk_shape(borrow identity:Arr u8 _, borrow item:Json, is_root:bool) -> Arr u8 
 fn pk_vendor_path(borrow item:Json) -> Arr u8 _
   = concat(".neo/vendor/",pk_text(item,"name"),"-",pk_text(item,"version"),"-",pt_slice(pk_text(item,"sha256"),0,12))
 
-effect(fs) fn pk_verify_edge(borrow root:Arr u8 _, borrow packages:Json, borrow identity:Arr u8 _, borrow path:Arr u8 _,
+effect(env,fs) fn pk_verify_edge(borrow root:Arr u8 _, borrow packages:Json, borrow identity:Arr u8 _, borrow path:Arr u8 _,
                               borrow item:Json, borrow spec:PkSpec) -> Arr u8 _
   = let target=pk_text(pk_get(item,"dependencies"),spec.alias) in let child=json_get(packages,target) in
     let requested=pk_get(pk_get(item,"dependency_paths"),spec.alias) in let label=concat(identity,"/",spec.alias) in
@@ -147,16 +149,18 @@ effect(fs) fn pk_verify_edge(borrow root:Arr u8 _, borrow packages:Json, borrow 
     if requested.kind!=4 || !(tx_equal(selected,spec.path) ||
         len(spec.collection)>0 && pk_stable(version).ok && tx_equal(selected,pt_join(spec.path,version))) then concat("locked dependency path changed: ",label)
     else if !child.present || !pk_satisfies(version,spec.version) then concat("locked dependency version changed: ",label)
-    else let actual=pt_realpath(pt_join(root,pk_text(child.value,"path"))) in
+    else let actual=pt_realpath(pk_resolve(root,pk_text(child.value,"path"))) in
     if json_bool(pk_get(child.value,"vendored")).value then
       if tx_equal(actual,pt_realpath(pt_join(root,pk_vendor_path(child.value)))) then "" else concat("invalid vendored source location ",target)
-    else if !tx_equal(actual,pt_realpath(pt_join(path,selected))) then concat("locked dependency source path changed: ",label)
+    else if !tx_equal(actual,pt_realpath(pk_resolve(path,selected))) then concat("locked dependency source path changed: ",label)
     else ""
 
-effect(fs,unsafe) fn pk_verify_item(borrow root:Arr u8 _, borrow packages:Json, borrow identity:Arr u8 _, is_root:bool) -> Arr u8 _
-  = let item=pk_get(packages,identity) in let path=pt_realpath(pt_join(root,pk_text(item,"path"))) in
+effect(fs,env,unsafe) fn pk_verify_item(borrow root:Arr u8 _, borrow packages:Json, borrow identity:Arr u8 _, is_root:bool) -> Arr u8 _
+  = let item=pk_get(packages,identity) in let path=pt_realpath(pk_resolve(root,pk_text(item,"path"))) in
     let meta=pk_metadata(path,false) in
-    if len(meta.error)>0 then meta.error else
+    if len(meta.error)>0 then
+      if pk_extension(pk_text(item,"path")) && pf_kind(path,true)!=4 then concat(pk_text(item,"name")," ",pk_text(item,"version")," is not installed; run neo add ",pk_text(item,"name"),"@",pk_text(item,"version"))
+      else meta.error else
     let hash=if is_root then bytes_ok("") else pk_digest(path) in
     if !hash.ok then hash.error.message
     else if !tx_equal(pk_identity(meta),identity) || !tx_equal(meta.name,pk_text(item,"name")) ||
@@ -169,7 +173,7 @@ effect(fs,unsafe) fn pk_verify_item(borrow root:Arr u8 _, borrow packages:Json, 
     else loop (i=0, error="") while len(error)==0 && i<len(meta.specs)
       next (i+1,pk_verify_edge(root,packages,identity,path,item,pk_spec(meta.specs,i))) yield error
 
-effect(fs,unsafe) fn pk_validate(borrow root:Arr u8 _, borrow lock:Json) -> Arr u8 _
+effect(fs,env,unsafe) fn pk_validate(borrow root:Arr u8 _, borrow lock:Json) -> Arr u8 _
   = let version=pk_get(lock,"format") in let identity=pk_text(lock,"root") in let packages=pk_get(lock,"packages") in
     let root_item=json_get(packages,identity) in
     if !json_object_unique(lock) || !json_int(version).ok || json_int(version).value!=1 || pk_get(lock,"root").kind!=4 ||
@@ -178,24 +182,24 @@ effect(fs,unsafe) fn pk_validate(borrow root:Arr u8 _, borrow lock:Json) -> Arr 
     let shape=loop (i=0, error="") while i<len(keys) && len(error)==0
       next (i+1,let key=tx_word(keys,i) in pk_shape(key,pk_get(packages,key),tx_equal(key,identity))) yield error in
     if len(shape)>0 then shape else
-    if !tx_equal(root,pt_realpath(pt_join(root,pk_text(root_item.value,"path")))) then "locked root must be the current project"
+    if !tx_equal(root,pt_realpath(pk_resolve(root,pk_text(root_item.value,"path")))) then "locked root must be the current project"
     else loop (i=0, error="") while i<len(keys) && len(error)==0 next (i+1,
       let key=tx_word(keys,i) in pk_verify_item(root,packages,key,tx_equal(key,identity))) yield error
 
-effect(fs,unsafe) fn pk_verify(borrow root:Arr u8 _) -> PkLock
+effect(fs,env,unsafe) fn pk_verify(borrow root:Arr u8 _) -> PkLock
   = let file=pk_lock_path(root) in
     let read=if pf_kind(file,true)==8 then fs_read(file) else bytes_error(2,"missing lock",0) in
     let lock=json_parse(read.value) in
     if !read.ok || !lock.ok then pk_invalid("missing or invalid neo.lock; run neo pkg lock")
     else PkLock { value=lock.value,error=pk_validate(root,lock.value) }
 
-effect(fs,process,unsafe) fn pk_vendor(borrow root:Arr u8 _, borrow lock:Json) -> PkLock
+effect(fs,env,process,unsafe) fn pk_vendor(borrow root:Arr u8 _, borrow lock:Json) -> PkLock
   = let original=pk_get(lock,"packages") in let identity=pk_text(lock,"root") in
     let keys=json_object_keys(original) in
     let copied=loop (i=0, state=PkLock { value=original,error="" }) while i<len(keys) && len(state.error)==0 next (i+1,
       let key=tx_word(keys,i) in if tx_equal(key,identity) then state else
       let item=pk_get(original,key) in let relative=pk_vendor_path(item) in
-      let source=pt_realpath(pt_join(root,pk_text(item,"path"))) in
+      let source=pt_realpath(pk_resolve(root,pk_text(item,"path"))) in
       let saved=pk_vendor_source(source,pt_join(root,relative),pk_text(item,"sha256")) in
       if !saved.ok then state with { error=saved.error.message } else
       let vendored=pk_put(pk_set_text(item,"path",relative),"vendored",json_value_bool(true)) in

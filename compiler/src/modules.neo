@@ -136,7 +136,7 @@ fn md_std_valid(borrow rel:Arr u8 _) -> bool
   = len(rel)>0 && loop (i=0, ok=true) while ok && i<=len(rel)
       next (pt_part_end(rel,i)+1, let j=pt_part_end(rel,i) in j>i && !pt_is_dots(rel,i,j,2)) yield ok
 
-effect(fs,unsafe) fn md_target(borrow m:Mods, borrow name:Arr u8 _, borrow from:Arr u8 _) -> BytesResult
+effect(fs,env,unsafe) fn md_target(borrow m:Mods, borrow name:Arr u8 _, borrow from:Arr u8 _) -> BytesResult
   = if len(name)>=4 && bytes_match_at(name,0,"std:") then
       let rel=pt_slice(name,4,len(name)) in
       if !md_std_valid(rel) then bytes_error(1,"invalid standard module path",0)
@@ -146,7 +146,7 @@ effect(fs,unsafe) fn md_target(borrow m:Mods, borrow name:Arr u8 _, borrow from:
 
 type Scan = { m:Mods, k:i64, kids:Arr i64 _ }
 ; One token of a module being read: an import is followed at once.
-effect(fs,unsafe) fn md_scan(move s:Scan, borrow toks:Arr i64 _, borrow text:Arr u8 _, borrow path:Arr u8 _) -> Scan
+effect(fs,env,unsafe) fn md_scan(move s:Scan, borrow toks:Arr i64 _, borrow text:Arr u8 _, borrow path:Arr u8 _) -> Scan
   = let t=lx_tok(toks,s.k) in
     if t.kind!=tk_kw() || t.code!=31 then s with { k=s.k+1 } else
     let u=lx_tok(toks,s.k+1) in
@@ -168,7 +168,7 @@ effect(fs,unsafe) fn md_scan(move s:Scan, borrow toks:Arr i64 _, borrow text:Arr
 
 ; Reads, lexes and follows the imports of path; parent is the importing file
 ; (empty for a root) and line, col the import.
-effect(fs,unsafe) fn md_visit(move m:Mods, borrow path:Arr u8 _, borrow parent:Arr u8 _, line:i64, col:i64) -> Mods
+effect(fs,env,unsafe) fn md_visit(move m:Mods, borrow path:Arr u8 _, borrow parent:Arr u8 _, line:i64, col:i64) -> Mods
   = if !m.ok then m
     else let at=if len(parent)>0 then pt_copy(parent) else pt_copy(path) in
     if md_active(m,path) then let msg=concat("cyclic import: ",md_cycle(m,path)) in md_fail(m,msg,at,line,col)
@@ -220,11 +220,11 @@ fn md_parse_one(move m:Mods, k:i64, borrow names:HashMap<Arr u8 _,i64>) -> Mods
 ; modules.py _identity: a hash of the package name, version and the path in
 ; the package, from the nearest manifest that parses; or of the path relative
 ; to the entry's directory.
-effect(fs) fn md_manifest(borrow dir:Arr u8 _) -> BytesResult
+effect(env,fs) fn md_manifest(borrow dir:Arr u8 _) -> BytesResult
   = let first=fs_read(pt_join(dir,"neo.toml")) in if first.ok then first else fs_read(pt_join(dir,"axon.toml"))
 fn md_digest(borrow text:Arr u8 _) -> Arr u8 _ = tx_hex_bytes(tx_empty(),byte_slice(sha256(text),0,8))
 type Ident = { dir:Arr u8 _, done:bool, hash:Arr u8 _ }
-effect(fs) fn md_ident_step(move s:Ident, borrow path:Arr u8 _) -> Ident
+effect(env,fs) fn md_ident_step(move s:Ident, borrow path:Arr u8 _) -> Ident
   = let read=md_manifest(s.dir) in
     if read.ok then
       if !utf8_valid(read.value) then s with { done=true } else
@@ -235,7 +235,7 @@ effect(fs) fn md_ident_step(move s:Ident, borrow path:Arr u8 _) -> Ident
       s with { done=true, hash=md_digest(key) }
     else if tx_equal(s.dir,"/") then s with { done=true }
     else let up=pt_parent(s.dir) in s with { dir=up }
-effect(fs) fn md_identity(borrow path:Arr u8 _, borrow entry:Arr u8 _) -> Arr u8 _
+effect(env,fs) fn md_identity(borrow path:Arr u8 _, borrow entry:Arr u8 _) -> Arr u8 _
   = let found=loop (s=Ident { dir=pt_parent(path), done=false, hash=tx_empty() }) while !s.done next (md_ident_step(s,path)) yield s in
     if len(found.hash)>0 then found.hash else md_digest(pt_relpath(path,pt_parent(entry)))
 
@@ -257,7 +257,7 @@ fn md_declare_one(move m:Mods, k:i64, borrow prefix:Arr u8 _, id:i64, function:b
     let m=m with { canon=set_at(m.canon,id,md_last(m)), owners=set_at(m.owners,id,k) } in
     if function then m else md_variants(m,k,prefix,n)
 fn set_at(move a:Arr i64 _, i:i64, value:i64) -> Arr i64 _ = if i>=0 && i<len(a) then set(a,i,value) else a
-effect(fs) fn md_declare(move m:Mods, k:i64) -> Mods
+effect(env,fs) fn md_declare(move m:Mods, k:i64) -> Mods
   = if !m.ok then m else let path=pt_copy(md_path(m,k)) in
     let trusted=pt_within(path,m.stdlib) || pt_within(path,m.runtime) in
     let prefix=if trusted then tx_empty() else concat("__m",md_identity(path,m.entry),"_") in
@@ -450,7 +450,7 @@ fn md_rewrite(move m:Mods, k:i64) -> Mods
 ; ---------------------------------------------------------------- loading
 fn md_no_overlays() -> HashMap<Arr u8 _,Arr u8 _> = hashmap_empty::<Arr u8 _,Arr u8 _>(43,47)
 
-effect(fs,unsafe) fn md_load_overlay(borrow root:Arr u8 _, borrow entry:Arr u8 _, borrow target:Arr u8 _,
+effect(fs,env,unsafe) fn md_load_overlay(borrow root:Arr u8 _, borrow entry:Arr u8 _, borrow target:Arr u8 _,
                                     borrow package_root:Arr u8 _, borrow overlays:HashMap<Arr u8 _,Arr u8 _>) -> Mods
   = let base=pt_realpath(root) in let entry=pt_realpath(entry) in
     let m=Mods { stdlib=pt_join(base,"stdlib"), runtime=pt_join(base,"runtime"), entry=entry,
@@ -478,7 +478,7 @@ effect(fs,unsafe) fn md_load_overlay(borrow root:Arr u8 _, borrow entry:Arr u8 _
     let m=loop (s=m, k=0) while s.ok && k<len(s.paths) next (md_scope(s,k), k+1) yield s in
     loop (s=m, k=0) while s.ok && k<len(s.paths) next (md_rewrite(s,k), k+1) yield s
 
-effect(fs,unsafe) fn md_load_program(borrow root:Arr u8 _, borrow entry:Arr u8 _, borrow target:Arr u8 _,
+effect(fs,env,unsafe) fn md_load_program(borrow root:Arr u8 _, borrow entry:Arr u8 _, borrow target:Arr u8 _,
                                      borrow package_root:Arr u8 _) -> Mods
   = md_load_overlay(root,entry,target,package_root,md_no_overlays())
 

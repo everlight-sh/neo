@@ -102,7 +102,7 @@ effect fn lc_compile(borrow config:BdConfig, borrow cache:Arr u8 _, borrow ir:Ar
     let written=fs_write(source,ir) in
     let status=if written.ok then bd_exit_code(bd_execute(config.clang,bd_compile_arguments(config,source,object,""),false).status) else 1 in
     let artifact=if !written.ok then bytes_error(written.error.code,written.error.message,0)
-      else if status==0 then bd_read_object(object) else bytes_error(5,"Clang could not prepare the dependency object",0) in
+      else if status==0 then bd_read_object(object) else bytes_error(5,if status==137 then "Clang was stopped while it prepared the dependency object, usually because the computer ran out of memory; run fewer builds at once" else "Clang could not prepare the dependency object",0) in
     let clean_source=fs_remove(source) in let clean_object=fs_remove(object) in let removed=fs_rmdir(stage) in
     if artifact.ok && !removed.ok then bytes_error(removed.error.code,removed.error.message,0) else artifact
 

@@ -56,7 +56,7 @@ effect fn main() -> unit
     let a=dv_expect(tx_equal(dv_read(a_path),dv_read(b_path)),"two releases of the same tree differ") in
     let listing=rs_listing(ru_tool_output("tar",push(push(push(md_words(),"-tvzf"),a_path),"--numeric-owner"))) in
     let b=dv_expect(len(listing.problems)==0,listing.problems) in
-    let c=dv_expect(lp_contains(listing.names,"skills.md") && lp_contains(listing.names,"MANIFEST.json"),"skills.md or MANIFEST.json is missing") in
+    let c=dv_expect(lp_contains(listing.names,"skills.md") && lp_contains(listing.names,"extensions.toml") && lp_contains(listing.names,"MANIFEST.json"),"skills.md, extensions.toml or MANIFEST.json is missing") in
     let unpack=pt_join(dir,"unpack") in let made=fs_mkdir(unpack) in
     let unpacked=ru_tool_output("tar",push(push(push(push(md_words(),"-xzf"),a_path),"-C"),unpack)) in
     let top=md_word(ru_names(unpack),0) in let base=pt_join(unpack,top) in

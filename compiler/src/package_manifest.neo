@@ -8,19 +8,19 @@ import "project_fs.neo"
 import "text.neo"
 import "toml.neo"
 
-effect(fs,unsafe) fn pk_pick(borrow root:Arr u8 _, borrow name:Arr u8 _, borrow legacy:Arr u8 _) -> Arr u8 _
+effect(fs,env,unsafe) fn pk_pick(borrow root:Arr u8 _, borrow name:Arr u8 _, borrow legacy:Arr u8 _) -> Arr u8 _
   = let primary=pt_join(root,name) in let old=pt_join(root,legacy) in
     if pf_kind(primary,true)!=8 && pf_kind(old,true)==8 then old else primary
 
 ; An empty result means neither spelling names a regular file. Do
 ; the check here once, including for callers that only test existence.
-effect(fs,unsafe) fn pk_manifest_path(borrow root:Arr u8 _) -> Arr u8 _
+effect(fs,env,unsafe) fn pk_manifest_path(borrow root:Arr u8 _) -> Arr u8 _
   = let primary=pt_join(root,"neo.toml") in if pf_kind(primary,true)==8 then primary else
     let old=pt_join(root,"axon.toml") in if pf_kind(old,true)==8 then old else ""
-effect(fs,unsafe) fn pk_lock_path(borrow root:Arr u8 _) -> Arr u8 _
+effect(fs,env,unsafe) fn pk_lock_path(borrow root:Arr u8 _) -> Arr u8 _
   = pk_pick(root,"neo.lock","axon.lock")
 
-effect(fs,unsafe) fn pk_root(borrow input:Arr u8 _) -> BytesResult
+effect(fs,env,unsafe) fn pk_root(borrow input:Arr u8 _) -> BytesResult
   = let path=pt_realpath(pt_pathname(input)) in
     let first=if pf_kind(path,true)==4 then path else pt_parent(path) in
     let dir=loop (dir=first) while len(dir)>0 && !tx_equal(dir,"/") && len(pk_manifest_path(dir))==0
@@ -54,6 +54,21 @@ fn pk_path_prefix(borrow left:Arr Arr u8 _ _, borrow right:Arr Arr u8 _ _) -> bo
   = len(left)<=len(right) && loop (i=0, ok=true) while ok && i<len(left)
     next (i+1,check i>=0 && i<len(left) && i<len(right) in tx_equal(left[i],right[i])) yield ok
 
+; Installed extensions live outside the project, one directory per version:
+; <home>/<name>/<version>/<name>/neo.toml. Manifests and locks name them
+; extension:<name>/<version>/<name>, which is the same on every machine.
+effect(env,fs) fn pk_extension_home() -> Arr u8 _
+  = let named=env_get("NEO_EXTENSIONS") in let home=env_get("HOME") in
+    if named.present && len(named.value)>0 then pt_realpath(pt_abspath(named.value)) else
+    if home.present && len(home.value)>0 then pt_realpath(pt_join(home.value,".neo/extensions")) else ""
+fn pk_extension_path(borrow alias:Arr u8 _,borrow version:Arr u8 _) -> Arr u8 _ = concat("extension:",alias,"/",version,"/",alias)
+fn pk_extension(borrow path:Arr u8 _) -> bool = str_starts(path,"extension:")
+effect(env,fs) fn pk_resolve(borrow from:Arr u8 _,borrow path:Arr u8 _) -> Arr u8 _
+  = if pk_extension(path) then pt_join(pk_extension_home(),pt_slice(path,10,len(path))) else pt_join(from,path)
+effect(env,fs) fn pk_portable(borrow path:Arr u8 _,borrow root:Arr u8 _) -> Arr u8 _
+  = let home=pk_extension_home() in
+    if len(home)>0 && !tx_equal(path,home) && pt_within(path,home) && !pt_within(root,home) then concat("extension:",pt_relative_to(path,home)) else pt_relpath(path,root)
+
 fn pk_dep_error(borrow alias:Arr u8 _) -> Arr u8 _
   = concat("dependency ",alias," requires a path, tagged git source or registry and a version")
 
@@ -77,7 +92,10 @@ fn pk_read_spec(borrow fields:Arr TmPackageField _, borrow alias:Arr u8 _, stric
         if !pk_alias_field(fields[i].path,alias) then spec else
         let field=pk_field(fields,i) in let keys=field.path in
         if len(keys)==2 then
-          if field.kind==2 || field.kind==4 then spec else spec with { error=pk_dep_error(alias) }
+          if field.kind==2 || field.kind==4 then spec
+          ; web = "0.3.0" is the extension of that name, installed by neo add.
+          else if field.kind==1 && pk_stable(field.value).ok then spec with { path=pk_extension_path(alias,field.value),has_path=true,version=field.value,has_version=true }
+          else spec with { error=pk_dep_error(alias) }
         else let key=tx_word(keys,2) in
         if !tx_equal(key,"path") && !tx_equal(key,"version") && !tx_equal(key,"git") && !tx_equal(key,"tag") && !tx_equal(key,"registry") && !tx_equal(key,"package") then
           if strict then spec with { error=pk_dep_error(alias) } else spec
@@ -118,7 +136,7 @@ fn pk_metadata_field(move meta:PkMetaRead, borrow fields:Arr TmPackageField _, i
       else meta with { entry=field.value, has_entry=true }
     else meta
 
-effect(fs,unsafe) fn pk_metadata(borrow root:Arr u8 _, strict:bool) -> PkMeta
+effect(fs,env,unsafe) fn pk_metadata(borrow root:Arr u8 _, strict:bool) -> PkMeta
   = let file=pk_manifest_path(root) in
     let read=if len(file)>0 then fs_read(file) else bytes_error(2,"missing manifest",0) in
     let empty=pk_meta_empty() in
@@ -156,7 +174,8 @@ effect(fs,unsafe) fn pk_metadata(borrow root:Arr u8 _, strict:bool) -> PkMeta
            else if !pk_git(spec.git) || !pk_tag(spec.tag) then meta with { error=concat("invalid git address or tag: ",alias) }
            else meta with { specs=push(meta.specs,PkSpec { collection="",alias=alias,path=pk_git_path(alias,spec.tag),version=spec.version,git=spec.git,tag=spec.tag }) })
         else if !spec.has_path || !spec.has_version then meta with { error=pk_dep_error(alias) }
-        else if tx_has(spec.path,0) then meta with { error=concat("invalid dependency path: ",alias) }
+        else if tx_has(spec.path,0) || pk_extension(spec.path) && !tx_equal(spec.path,pk_extension_path(alias,spec.version)) then
+          meta with { error=concat("invalid dependency path: ",alias) }
         else meta with { specs=push(meta.specs,PkSpec { collection="",alias=alias,path=spec.path,version=spec.version,git="",tag="" }) }) yield meta
 
 fn pk_identity(borrow meta:PkMeta) -> Arr u8 _ = concat(meta.name,"@",meta.version)
@@ -166,7 +185,7 @@ fn pk_spec(borrow specs:Arr PkSpec _, i:i64) -> PkSpec
 ; A collection can publish a single package at <member>/neo.toml, or
 ; multiple versions under <member>/<major>.<minor>.<patch>/neo.toml.
 ; Only lock and fetch select a version. Verify never enumerates candidates.
-effect(fs,unsafe) fn pk_select(borrow from:Arr u8 _,borrow spec:PkSpec) -> BytesResult
+effect(fs,env,unsafe) fn pk_select(borrow from:Arr u8 _,borrow spec:PkSpec) -> BytesResult
   = if len(spec.collection)==0 then bytes_ok(spec.path) else
     let dir=pt_join(from,spec.path) in
     if len(pk_manifest_path(dir))>0 then bytes_ok(spec.path) else
@@ -178,5 +197,6 @@ effect(fs,unsafe) fn pk_select(borrow from:Arr u8 _,borrow spec:PkSpec) -> Bytes
     if len(best)==0 then bytes_error(2,concat("no matching release for ",spec.alias," ",spec.version),0)
     else bytes_ok(pt_join(spec.path,best))
 
-effect(fs) fn pk_source_root(borrow from:Arr u8 _,borrow spec:PkSpec) -> Arr u8 _
-  = pt_real_from(from,if len(spec.collection)>0 then spec.collection else spec.path)
+effect(env,fs) fn pk_source_root(borrow from:Arr u8 _,borrow spec:PkSpec) -> Arr u8 _
+  = if pk_extension(spec.path) then pt_realpath(pk_resolve(from,spec.path)) else
+    pt_real_from(from,if len(spec.collection)>0 then spec.collection else spec.path)

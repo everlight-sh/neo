@@ -163,6 +163,9 @@ effect fn main (port : i64{port > 0, port < 65536}) -> i64 = serve(port, handle)
 | `neo test` | Project tests and `tests/*_test.neo` `test_*` functions |
 | `neo fmt` | Format source files |
 | `neo init dir` | New project with `neo.toml` |
+| `neo init --web dir` | New web application with sign-in, a database and a live page |
+| `neo add NAME` | Adds an extension, such as `web` or `db`; `neo NAME` runs its command |
+| `neo dev` | Runs the project and rebuilds on every change |
 | `neo lsp` | Language server |
 | `neo doctor` | Check that Clang and a linker work by building a small program |
 

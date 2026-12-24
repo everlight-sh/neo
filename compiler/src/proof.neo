@@ -1,0 +1,93 @@
+; neo proof: what the checker proved about a program, what the program checks
+; while it runs, and what is assumed. The program must pass the checker first,
+; so every array access and integer division counted here is proved.
+import "std:fs"
+import "std:io"
+import "std:strings"
+import "ast.neo"
+import "check.neo"
+import "effects.neo"
+import "modules.neo"
+import "package_manifest.neo"
+import "packages.neo"
+import "paths.neo"
+import "text.neo"
+
+type PvCount = { functions:i64, access:i64, divide:i64, ranges:i64, checks:i64, unsafes:i64, external:i64, places:Arr Arr u8 _ _ }
+fn pv_zero() -> PvCount = PvCount { functions=0,access=0,divide=0,ranges=0,checks=0,unsafes=0,external=0,places=tx_words() }
+; The parts of a node that hold expressions, in one flat list of ids.
+fn pv_fields(borrow m:Mods,list:i64,second:bool) -> Arr i64 _
+  = loop (i=0, out=tx_ints()) while i<ast_list_len(m.ast,list)
+      next (i+1,let part=md_node(m,ast_list_at(m.ast,list,i)) in push(out,if second then part.b else part.c)) yield out
+fn pv_kids(borrow m:Mods,n:Node) -> Arr i64 _
+  = let k=n.kind in let one=push(tx_ints(),n.a) in
+    if k==n_bin() then push(push(tx_ints(),n.b),n.c)
+    else if k==n_un() || k==n_cast() then push(tx_ints(),n.b)
+    else if k==n_index() || k==n_check() then push(one,n.b)
+    else if k==n_call() then md_ids(m,n.b)
+    else if k==n_let() || k==n_using() then push(push(tx_ints(),n.b),n.c)
+    else if k==n_if() then push(push(one,n.b),n.c)
+    else if k==n_sum() || k==n_arrc() then push(push(push(tx_ints(),n.b),n.c),n.d)
+    else if k==n_loop() then push(push(md_with_all(pv_fields(m,n.a,false),md_ids(m,n.c)),n.b),n.d)
+    else if k==n_len() || k==n_field() || k==n_try() then one
+    else if k==n_reclit() then pv_fields(m,n.b,true)
+    else if k==n_with() then md_with_all(one,pv_fields(m,n.b,true))
+    else if k==n_match() then md_with_all(one,pv_fields(m,n.b,false)) else tx_ints()
+fn pv_loop_ranges(borrow m:Mods,n:Node) -> i64
+  = if n.kind!=n_loop() then 0 else loop (i=0, count=0) while i<ast_list_len(m.ast,n.a)
+      next (i+1,let state=md_node(m,ast_list_at(m.ast,n.a,i)) in count+(if state.b>=0 && ast_list_len(m.ast,md_node(m,state.b).b)>0 then 1 else 0)) yield count
+fn pv_scan(borrow m:Mods,move c:PvCount,id:i64) -> PvCount
+  = if id<0 then c else let n=md_node(m,id) in let kids=pv_kids(m,n) in
+    let c=if n.kind==n_index() then c with { access=c.access+1 }
+      else if n.kind==n_bin() && (n.a==27 || n.a==28) then c with { divide=c.divide+1 }
+      else if n.kind==n_check() then c with { checks=c.checks+1 }
+      else if n.kind==n_call() && te_builtin(md_str(m,n.a))==32 then c with { unsafes=c.unsafes+1 }
+      else if n.kind==n_loop() then c with { ranges=c.ranges+pv_loop_ranges(m,n) } else c in
+    loop (i=0, out=c) while i<len(kids) next (i+1,pv_scan(m,out,tx_at(kids,i))) yield out
+; A module's names carry its prefix, __m, sixteen hex digits and _.
+fn pv_plain(borrow name:Arr u8 _) -> Arr u8 _ = if len(name)>20 && str_starts(name,"__m") && tx_byte(name,19)==95 then pt_slice(name,20,len(name)) else pt_slice(name,0,len(name))
+fn pv_function(borrow m:Mods,borrow own:Arr u8 _,move c:PvCount,k:i64,id:i64,named:bool) -> PvCount
+  = let f=md_node(m,id) in if ast_flag(f,fl_external()) then c with { external=c.external+1 } else if ast_flag(f,fl_method()) then c else
+    let ranges=loop (i=0, count=if ast_list_len(m.ast,f.e)>0 then 1 else 0) while i<ast_list_len(m.ast,f.b)
+      next (i+1,count+(if ast_list_len(m.ast,md_node(m,ast_list_at(m.ast,f.b,i)).c)>0 then 1 else 0)) yield count in
+    let before=c.unsafes in
+    let c=pv_scan(m,c with { functions=c.functions+1,ranges=c.ranges+ranges },f.d) in
+    if !named || c.unsafes==before then c else
+    c with { places=push(c.places,concat(pt_relative_to(md_path(m,k),own),":",int_text(f.line)," ",pv_plain(md_str(m,f.a)))) }
+; 0 the program's own modules, 1 packages, 2 the standard library, 3 the runtime.
+fn pv_group(borrow m:Mods,borrow own:Arr u8 _,k:i64) -> i64
+  = let path=md_path(m,k) in if pt_within(path,m.stdlib) then 2 else if pt_within(path,m.runtime) then 3 else if pt_within(path,own) then 0 else 1
+fn pv_total(borrow m:Mods,borrow own:Arr u8 _,group:i64) -> PvCount
+  = loop (k=0, c=pv_zero()) while k<len(m.paths) next (k+1,if pv_group(m,own,k)!=group then c else
+      let fns=md_list(m.fns,k) in loop (i=0, c=c) while i<len(fns) next (i+1,pv_function(m,own,c,k,tx_at(fns,i),group==0)) yield c) yield c
+
+fn pv_pad(borrow text:Arr u8 _,width:i64) -> Arr u8 _ = loop (out=text) while len(out)<width next (concat(" ",out)) yield out
+fn pv_name(borrow text:Arr u8 _) -> Arr u8 _ = loop (out=text) while len(out)<34 next (concat(out," ")) yield out
+fn pv_row(borrow name:Arr u8 _,a:i64,b:i64,c:i64,d:i64) -> Arr u8 _
+  = concat("  ",pv_name(name),pv_pad(int_text(a),10),pv_pad(int_text(b),10),pv_pad(int_text(c),10),pv_pad(int_text(d),10),"\n")
+fn pv_json(borrow name:Arr u8 _,c:PvCount) -> Arr u8 _
+  = concat("\"",name,"\":{\"functions\":",int_text(c.functions),",\"array_accesses_proved\":",int_text(c.access),",\"divisions_proved\":",int_text(c.divide),",\"declared_ranges_proved\":",int_text(c.ranges),
+      ",\"runtime_checks\":",int_text(c.checks),",\"unsafe_operations\":",int_text(c.unsafes),",\"external_functions\":",int_text(c.external),",\"unsafe_in\":[",
+      loop (i=0, text="") while i<len(c.places) next (i+1,concat(text,if i>0 then "," else "",pk_quote(tx_word(c.places,i)))) yield text,"]}")
+; m has passed the checker.
+effect fn pv_command(borrow m:Mods,borrow path:Arr u8 _,json:bool) -> unit
+  = let file=pt_realpath(path) in let project=pk_root(pt_parent(file)) in let own=if project.ok then project.value else pt_parent(file) in
+    let a=pv_total(m,own,0) in let b=pv_total(m,own,1) in let c=pv_total(m,own,2) in let d=pv_total(m,own,3) in
+    if json then let shown=print_out(concat("{\"file\":",pk_quote(file),",",pv_json("program",a),",",pv_json("packages",b),",",pv_json("stdlib",c),",",pv_json("runtime",d),"}\n")) in noop() else
+    let head=concat("Proof report for ",pt_relative_to(file,own),"\n\n  ",pv_name(""),pv_pad("program",10),pv_pad("packages",10),pv_pad("stdlib",10),pv_pad("runtime",10),"\n") in
+    let places=loop (i=0, text="") while i<len(a.places) next (i+1,concat(text,"    ",tx_word(a.places,i),"\n")) yield text in
+    let shown=print_out(concat(head,
+      "Proved for every input, before the program runs\n",
+      pv_row("Array accesses stay in bounds",a.access,b.access,c.access,d.access),
+      pv_row("Integer divisions are safe *",a.divide,b.divide,c.divide,d.divide),
+      pv_row("Declared number ranges hold",a.ranges,b.ranges,c.ranges,d.ranges),
+      "Checked while the program runs (it stops if one is false)\n",
+      pv_row("check expressions",a.checks,b.checks,c.checks,d.checks),
+      "Assumed, not proved\n",
+      pv_row("Unsafe operations",a.unsafes,b.unsafes,c.unsafes,d.unsafes),
+      pv_row("External functions",a.external,b.external,c.external,d.external),
+      "  Functions in all                  ",pv_pad(int_text(a.functions),10),pv_pad(int_text(b.functions),10),pv_pad(int_text(c.functions),10),pv_pad(int_text(d.functions),10),"\n",
+      if len(places)>0 then concat("\n  Unsafe operations in this program:\n",places) else "",
+      "\n  * f64 divisions need no proof; u64 arithmetic is checked while the program runs.\n",
+      "  Neo's checker, LLVM, the linker and the operating system are trusted.\n",
+      "  The report says nothing about whether the program does what you meant.\n")) in noop()

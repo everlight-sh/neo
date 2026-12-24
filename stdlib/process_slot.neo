@@ -1,0 +1,22 @@
+; Values a process keeps between calls, such as a database handle that every
+; request of a web server's worker uses.
+;
+;   process_slot_put(0,session)                  ; moves the value in
+;   process_slot_filled(0)
+;   let session=process_slot_take::<Session>(0)  ; moves it out, leaving it empty
+;
+; There are four slots. A slot does not know the type of what it holds: take it
+; with the type that was put. Slots 0 and 1 belong to the database package, slot 2
+; to the web package; slot 3 is free for your program. A forked
+; child starts with every slot empty and keeps nothing of its parent's, so each
+; worker of a server fills its own. The effects are unsafe: wrap a slot in a
+; package that owns it and gives callers a checked interface.
+; Words 1648 to 1672 of the runtime state; rt_fork clears them in the child.
+effect(process,unsafe) fn process_slot_filled(slot:i64{slot>=0,slot<4}) -> bool
+  = load_ptr(runtime_state(),1648+slot*8)!=null()
+effect(process,unsafe) fn process_slot_put<T>(slot:i64{slot>=0,slot<4},move value:T) -> unit
+  = let held=load_ptr(runtime_state(),1648+slot*8) in check held==null() in store_ptr(runtime_state(),1648+slot*8,value_box(value))
+effect(process,unsafe) fn process_slot_take<T>(slot:i64{slot>=0,slot<4}) -> T
+  = let box=load_ptr(runtime_state(),1648+slot*8) in check box!=null() in
+    let cleared=store_ptr(runtime_state(),1648+slot*8,null()) in
+    let value=value_unbox::<T>(box) in let freed=ax_release(box) in value
