@@ -15,9 +15,15 @@ fn str_starts (text: Arr u8 n, prefix: Arr u8 m) -> bool
   = m <= n && loop (i: i64{i >= 0} = 0, equal = true) while equal && i < m
       next (i + 1, text[i] == prefix[i]) yield equal
 
+; Eight bytes at a time: the lowest byte of x that is zero is the lowest one
+; that (x - 0x01..) & ~x & 0x80.. marks.
 private fn str_find_byte(borrow text:Arr u8 n, needle:u8,start:i64{start>=0}) -> i64
-  = loop(i=start) while i>=0 && i<len(text) && text[i]!=needle
-      next(i+1) yield if i<n then i else -1
+  = let wanted=wrapping_mul(i64(needle),72340172838076673) in
+    loop(i:i64{i>=0}=start,marks=0) while marks==0 && i<=n-8
+      next(i+8,let x=bit_xor(byte_read_le(text,i,8),wanted) in
+        bit_and(bit_and(wrapping_sub(x,72340172838076673),bit_xor(x,-1)),-9187201950435737472))
+      yield if marks!=0 then i-8+count_trailing_zeros(marks)/8 else
+        loop(j:i64{j>=0}=i) while j<n && text[j]!=needle next(j+1) yield if j<n then j else -1
 
 ; Two-Way string matching. Compute the critical split under both byte orders.
 ; The suffix starts just after the last byte shared with the left half.
@@ -75,9 +81,9 @@ fn str_find (text: Arr u8 n, needle: Arr u8 m) -> OptionInt
       loop (i:i64{i>=0}=0, position= -1) while position<0 && i<=n-4
         next (i+1,if byte_read_le(text,i,4)==word then i else -1) yield position
     else
-    loop (i = 0, position = -1) while position < 0 && i + m <= n
-      next (i + 1, let equal=loop(j=0,same=true) while same && j<m
-        next(j+1,check j>=0 && j<m && i+j>=0 && i+j<n in text[i+j]==needle[j]) yield same in if equal then i else -1) yield position in
+    loop (i:i64{i>=0} = 0, position = -1) while position < 0 && i <= n - m
+      next (let at = str_find_byte(text, needle[0], i) in if at < 0 then n else at + 1,
+        let at = str_find_byte(text, needle[0], i) in if at >= 0 && bytes_match_at(text, at, needle) then at else -1) yield position in
     if found < 0 then none_int() else some_int(found)
 fn str_trim (text: Arr u8 n) -> Arr u8 _
   = let start = loop (i = 0) while i < n && (str_byte(text, i) == 32 || str_byte(text, i) == 9 || str_byte(text, i) == 10 || str_byte(text, i) == 13) next (i + 1) yield i in

@@ -11,6 +11,7 @@ import "intrinsics.neo"
 import "native_asm.neo"
 import "native_crypto.neo"
 import "native_kernels.neo"
+import "native_kernels_arm.neo"
 import "regions.neo"
 import "sort_kernel.neo"
 import "fuse.neo"
@@ -3761,11 +3762,14 @@ fn cg_literal_result(borrow m:Mods, id:i64) -> bool
   = let n=md_node(m,id) in n.kind==n_str() ||
     (n.kind==n_if() && cg_literal_result(m,n.b) && cg_literal_result(m,n.c))
 
+private fn cg_native_arm(borrow name:Arr u8 _) -> bool
+  = tx_equal(name,"native_level") || tx_equal(name,"native_sha256") || tx_equal(name,"native_sha1")
 ; The functions of std:native, whose bodies on x86-64 call the kernels in
-; native_kernels.neo. A kernel trusts its arguments, so what it reads and
-; writes is checked here first. env holds the parameters.
+; native_kernels.neo and, for the hashes on AArch64, native_kernels_arm.neo. A
+; kernel trusts its arguments, so what it reads and writes is checked here
+; first. env holds the parameters.
 fn cg_native_owner(borrow m:Mods, id:i64, borrow target:Arr u8 _, borrow name:Arr u8 _) -> bool
-  = str_starts(name,"native_") && str_starts(target,"x86_64-") && len(m.stdlib)>0 &&
+  = str_starts(name,"native_") && (str_starts(target,"x86_64-") || cg_native_arm(name) && na_arm_hashes(target)) && len(m.stdlib)>0 &&
     tx_equal(md_path(m,tx_at(m.owners,id)),pt_join(m.stdlib,"native.neo"))
 fn cg_native_within(move s:CgState, borrow left:Arr u8 _, borrow right:Arr u8 _) -> CgState
   = cg_arithmetic_guard(cg_ins(s,n_t_bool(),concat("icmp ugt i64 ",left,", ",right)),"native kernel bounds")
@@ -4474,8 +4478,8 @@ fn cg_program_part(borrow m:Mods, borrow target:Arr u8 _, allocation_stats:bool,
         (tx_equal(md_str(m,n.a),"view") || tx_equal(md_str(m,n.a),"handler_call"))) yield found in
     let header=concat("source_filename = \"neo\"\n",if len(target)==0 then "" else concat("target triple = \"",target,"\"\n"),
       "\n%ax_arr = type { ptr, i64, i64, ptr }\n\n",
-      if partition==2 || (len(target)>0 && !source_runtime) then "@ax_runtime_state = external hidden global [256 x i64]\n"
-      else concat("@ax_runtime_state = ",if partition==1 then "hidden" else "internal"," global [256 x i64] zeroinitializer, align ",
+      if partition==2 || (len(target)>0 && !source_runtime) then "@ax_runtime_state = external hidden global [257 x i64]\n"
+      else concat("@ax_runtime_state = ",if partition==1 then "hidden" else "internal"," global [257 x i64] zeroinitializer, align ",
         if str_starts(target,"x86_64-") && str_find(target,"-linux").present then "4096\n" else "16\n"),
       if partition==2 then "@neo_threads = external hidden global i64\n"
       else concat("@neo_threads = ",if partition==1 then "hidden" else "internal"," global i64 0, align 8\n"),
@@ -4532,7 +4536,8 @@ fn cg_program_part(borrow m:Mods, borrow target:Arr u8 _, allocation_stats:bool,
     let text=if str_find(text,"@neo_sort_small(").present then concat(text,sk_module(str_starts(target,"x86_64-"))) else text in
     let text=if str_find(text,"@neo_esc_put(").present then concat(text,cg_escape_runtime()) else text in
     let crypto=na_crypto(target,text) in
-    let text=concat(text,na_runtime(target,text,partition),crypto,nk_module(target,text,crypto),cg_wide_runtime(text,wide),
+    let text=concat(text,na_runtime(target,text,partition),crypto,
+      if na_arm_hashes(target) then nr_module(if str_starts(target,"arm64-apple-darwin") then "" else na_auxv(),text) else nk_module(target,text,crypto),cg_wide_runtime(text,wide),
       if !source_runtime && str_find(text,"call ptr @ax_alloc(").present then "declare ptr @ax_alloc(i64)\n" else "",
       if !source_runtime && str_find(text,"call i64 @ax_serve(").present then "declare i64 @ax_serve(i64, ptr)\n" else "",
       if !source_runtime && str_find(text,"@ax_esc_put(").present then "declare i64 @ax_esc_len(ptr, i64)\ndeclare i64 @ax_esc_put(ptr, ptr, i64)\n" else "") in

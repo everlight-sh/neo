@@ -20,3 +20,21 @@ effect(process,unsafe) fn process_slot_take<T>(slot:i64{slot>=0,slot<4}) -> T
   = let box=load_ptr(runtime_state(),1648+slot*8) in check box!=null() in
     let cleared=store_ptr(runtime_state(),1648+slot*8,null()) in
     let value=value_unbox::<T>(box) in let freed=ax_release(box) in value
+
+; Memory that a process shares with the children it forks after making it, which
+; is how a server's workers see a change without a system call: atomic_load_i64
+; and atomic_store_i64 on it. There is one, and it belongs to the database
+; package. process_shared is null until process_shared_make has made it, zeroed;
+; making it again gives the same memory. Word 2048 of the runtime state, which
+; rt_fork leaves alone.
+effect(process,unsafe) fn process_shared() -> ptr = load_ptr(runtime_state(),2048)
+effect(process,unsafe) fn process_shared_make(bytes:i64{bytes>0,bytes<=1048576}) -> ptr
+  = if process_shared()!=null() then process_shared() else
+    let address=rt_mmap(bytes) in if address<0 then null() else
+    let made=ptr_from_i64(address) in let kept=store_ptr(runtime_state(),2048,made) in made
+
+; The number of the HTTP request that this process is answering now, or 0 when
+; it is answering none: two calls that give the same number, not 0, belong to
+; one request.
+effect(process,unsafe) fn process_request() -> i64
+  = if load_ptr(runtime_state(),1616)==null() then 0 else load_i64(runtime_state(),1624)

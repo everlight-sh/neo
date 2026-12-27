@@ -1,6 +1,7 @@
 ; Work the processor has instructions for: SHA-1 and SHA-256 rounds, carry-less
 ; multiplication for CRC-32, 32-byte vectors for base64 and SHA-512, and two
-; carry chains for P-256. MD5 is here for the order of its additions. On x86-64 the
+; carry chains for P-256. MD5 is here for the order of its additions. On x86-64, and
+; for native_sha1 and native_sha256 on AArch64 (native_kernels_arm.neo), the
 ; compiler gives these functions other bodies (compiler/src/native_kernels.neo);
 ; the ones below are what every other target gets. A module calls one only
 ; where native_level() has its bit, and has portable code for the rest:

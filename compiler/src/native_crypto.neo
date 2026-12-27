@@ -399,18 +399,11 @@ exit:
 ; wide-kernel-end
 "
 
-fn na_crypto_arm(apple:bool) -> Arr u8 _
-  = concat("declare <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8>, <16 x i8>)
-declare <16 x i8> @llvm.aarch64.crypto.aesmc(<16 x i8>)
-declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64)
-",if apple then "define internal i1 @neo_crypto_hardware() { ret i1 true }\n" else "@ax_aes_state = internal global i8 0
-define internal i1 @neo_crypto_hardware() {
-entry:
-  %known = load atomic i8, ptr @ax_aes_state monotonic, align 1
-  %ready = icmp ne i8 %known, 0
-  br i1 %ready, label %done, label %probe
-probe:
-  %envp = load ptr, ptr @ax_runtime_state, align 8
+; Finds Linux's HWCAP in the auxiliary vector, after the environment: from the
+; block probe to the block decide, where %bits is 0 from probe and aux, and
+; %value from match.
+fn na_auxv() -> Arr u8 _
+  = "  %envp = load ptr, ptr @ax_runtime_state, align 8
   %none = icmp eq ptr %envp, null
   br i1 %none, label %decide, label %env
 env:
@@ -432,7 +425,19 @@ match:
 next:
   %a1 = getelementptr i64, ptr %a, i64 2
   br label %aux
-decide:
+"
+fn na_crypto_arm(apple:bool) -> Arr u8 _
+  = concat("declare <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8>, <16 x i8>)
+declare <16 x i8> @llvm.aarch64.crypto.aesmc(<16 x i8>)
+declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64)
+",if apple then "define internal i1 @neo_crypto_hardware() { ret i1 true }\n" else concat("@ax_aes_state = internal global i8 0
+define internal i1 @neo_crypto_hardware() {
+entry:
+  %known = load atomic i8, ptr @ax_aes_state monotonic, align 1
+  %ready = icmp ne i8 %known, 0
+  br i1 %ready, label %done, label %probe
+probe:
+",na_auxv(),"decide:
   %bits = phi i64 [ 0, %probe ], [ 0, %aux ], [ %value, %match ]
   %crypto = and i64 %bits, 24
   %has = icmp eq i64 %crypto, 24
@@ -445,7 +450,7 @@ done:
   ret i1 %yes
 }
 
-","define internal i64 @neo_crypto_aes_round_low(i64 %a, i64 %b, i64 %c, i64 %d) #77 {
+"),"define internal i64 @neo_crypto_aes_round_low(i64 %a, i64 %b, i64 %c, i64 %d) #77 {
 entry:
   %x0 = insertelement <2 x i64> poison, i64 %a, i32 0
   %x = insertelement <2 x i64> %x0, i64 %b, i32 1
@@ -622,3 +627,6 @@ fn na_crypto_enable(borrow target:Arr u8 _, move text:Arr u8 _) -> Arr u8 _
         if na_word(text,i)!=word then out else let open=na_header_open(text,i+1) in if open<0 then out else
           concat(out,na_part(text,from,open),"\"target-features\"=\"",features,"\" "))
       yield concat(out,na_part(text,from,n)) in done
+; Whether the target has SHA instructions this compiler knows (native_kernels_arm.neo).
+fn na_arm_hashes(borrow target:Arr u8 _) -> bool
+  = str_starts(target,"arm64-apple-darwin") || (str_starts(target,"aarch64-") || str_starts(target,"arm64-")) && str_find(target,"-linux").present

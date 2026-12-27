@@ -8,7 +8,11 @@ type Sha256State = { a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64 }
 ; Sixteen message-schedule words of one block, oldest first.
 type ShaWords = { w0:i64,w1:i64,w2:i64,w3:i64,w4:i64,w5:i64,w6:i64,w7:i64,w8:i64,w9:i64,w10:i64,w11:i64,w12:i64,w13:i64,w14:i64,w15:i64 }
 fn crypto_equal(a:Arr u8 n,b:Arr u8 m) -> bool
-  = loop(i=0,difference=bit_xor(n,m)) while i<n
+  ; Whole words when the sizes agree, then the bytes that are left.
+  = let words=if n==m then n/8*8 else 0 in
+    let first=loop(i=0,difference=bit_xor(n,m)) while i<words
+      next(i+8,bit_or(difference,bit_xor(byte_read_le(a,i,8),byte_read_le(b,i,8)))) yield difference in
+    loop(i=words,difference=first) while i<n
       next(i+1,check i>=0 && i<n in bit_or(difference,bit_xor(i64(a[i]),if i<m then check i>=0 && i<m in i64(b[i]) else 0))) yield difference==0
 private fn sha_u32(value:i64) -> i64 = bit_and(value,4294967295)
 ; Rotations and shifts take the low 32 bits of their input, so words may carry

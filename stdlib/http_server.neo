@@ -208,14 +208,22 @@ fn web_routed(request:WebRequest,pattern:Arr u8 n) -> WebRequest
 fn web_request_header(request:WebRequest,name:Arr u8 n) -> Arr u8 _ = web_header(request.raw,http_lower(name))
 fn web_form(request:WebRequest,name:Arr u8 n) -> OptionBytes
   = if str_starts(http_lower(web_request_header(request,"content-type")),"application/x-www-form-urlencoded") then web_query_get(request.body,name) else none_bytes()
+; Where a cookie's value is in the header; matches is not 1 when the cookie is
+; missing or ambiguous.
+private type WebCookieScan = { from:i64,to:i64,matches:i64 }
+private fn web_blank(byte:i64) -> bool = byte==32 || byte==9 || byte==10 || byte==13
+private fn web_cookie_piece(borrow raw:Arr u8 _,start:i64,end:i64,borrow name:Arr u8 m,scan:WebCookieScan) -> WebCookieScan
+  = let from=loop(i=start) while i<end && web_blank(str_byte(raw,i)) next(i+1) yield i in
+    if from+m>=end || str_byte(raw,from+m)!=61 || !bytes_match_at(raw,from,name) then scan else
+    let to=loop(i=end) while i>from && web_blank(str_byte(raw,i-1)) next(i-1) yield i in
+    WebCookieScan { from=from+m+1,to=to,matches=scan.matches+1 }
 fn web_cookie(request:WebRequest,name:Arr u8 n) -> OptionBytes
-  = let raw=web_request_header(request,"cookie") in
-    loop(at=0,value=none_bytes(),matches=0) while at<len(raw)
-      next(let found=str_find(str_slice(raw,at,len(raw)),";") in if found.present then at+found.value+1 else len(raw),
-        let found=str_find(str_slice(raw,at,len(raw)),";") in let piece=str_trim(str_slice(raw,at,if found.present then at+found.value else len(raw))) in let equal=str_find(piece,"=") in
-        if equal.present && str_equal(str_slice(piece,0,equal.value),name) then some_bytes(str_slice(piece,equal.value+1,len(piece))) else value,
-        let found=str_find(str_slice(raw,at,len(raw)),";") in let piece=str_trim(str_slice(raw,at,if found.present then at+found.value else len(raw))) in let equal=str_find(piece,"=") in
-        matches+(if equal.present && str_equal(str_slice(piece,0,equal.value),name) then 1 else 0)) yield if matches==1 then value else none_bytes()
+  = let raw=web_request_header(request,"cookie") in let size=len(raw) in
+    if str_find(name,"=").present then none_bytes() else
+    let found=loop(at=0,i=0,scan=WebCookieScan { from=0,to=0,matches=0 }) while i<=size
+      next(if i==size || str_byte(raw,i)==59 then i+1 else at,i+1,
+        if i==size || str_byte(raw,i)==59 then web_cookie_piece(raw,at,i,name,scan) else scan) yield scan in
+    if found.matches==1 then some_bytes(str_slice(raw,found.from,found.to)) else none_bytes()
 fn web_cookie_value(value:Arr u8 n) -> bool
   = loop(i=0,valid=true) while valid && i<n next(i+1,let c=str_byte(value,i) in c>=33 && c<=126 && c!=34 && c!=44 && c!=59 && c!=92) yield valid
 fn web_set_cookie(response:WebResponse,name:Arr u8 n,value:Arr u8 m,age:i64,secure:bool) -> WebResponse
