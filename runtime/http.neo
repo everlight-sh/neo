@@ -140,10 +140,41 @@ effect fn rt_drop (state : ptr) -> unit
       ; A child of this process may hold the socket too; closing it here then
       ; does not take it out of the epoll set, so that is done first.
       let unwatched = if load_i64(runtime_state(), 1816) == 0 then noop() else rt_http_unwatch(fd) in
-      let closed = rt_close(fd) in
+      let closed = rt_close(fd) in let counted = rt_http_count(-1) in
       let input = ax_release(load_ptr(state, 8)) in
       let output = ax_release(load_ptr(state, 24)) in
       let cleared = memset(state, i32(0), 128) in store_i64(state, 0, -1)
+
+; Replies can wait for work that serves many of them at once, such as one disk
+; sync for the saves of every request in a batch. A handler names the work
+; (rt_hold: word 992); from then on nothing is sent, and the worker runs it
+; when it has handled the batch, then sends the replies. Word 1000 is 1 (3 on io_uring) while a
+; worker handles a batch and will do that, and 2 after the work has failed: the
+; connections that wait get a 500 in place of their replies, and are closed. Word 1008: some reply
+; of this batch has waited, so the batch is gone through again. Whatever else a
+; handler sends to the outside (rt_send in the standard library) runs the work
+; first, so nobody learns of something that is not done.
+effect fn rt_held() -> bool = load_ptr(runtime_state(),992)!=null() || load_i64(runtime_state(),1000)==2
+effect fn rt_hold_open() -> unit = let clean=store_i64(runtime_state(),1008,0) in store_i64(runtime_state(),1000,1)
+effect fn rt_hold_can() -> bool
+  = let state=load_ptr(runtime_state(),1616) in
+    bit_and(load_i64(runtime_state(),1000),1)!=0 && state!=null() && rt_fiber_current()==null() && load_i64(state,48)==0
+effect fn rt_hold(work:ptr) -> bool
+  = let held=load_ptr(runtime_state(),992) in if !rt_hold_can() || held!=null() && held!=work then false else
+    let kept=store_ptr(runtime_state(),992,work) in let noted=store_i64(runtime_state(),1008,1) in true
+; Runs the work. True when there was none or it succeeded.
+effect fn rt_hold_settle() -> bool
+  = let work=load_ptr(runtime_state(),992) in
+    if work==null() then load_i64(runtime_state(),1000)!=2 else
+    let taken=store_ptr(runtime_state(),992,null()) in let word=stack_alloc(8) in
+    let done=len(handler_call(work,word,0))>0 in
+    let noted=if done then noop() else let failed=if load_i64(runtime_state(),1000)!=0 then store_i64(runtime_state(),1000,2) else noop() in store_i32(rt_errno(),0,i32(5)) in done
+; A connection of a batch whose work is settled, or has failed. After a failure
+; its client is told 500, unless a part of an earlier reply is still on its way.
+effect fn rt_hold_release(state:ptr, done:bool) -> unit
+  = if load_i64(state,0)<0 || load_i64(state,32)==0 then noop() else if done then rt_flush(state) else
+    if load_i64(state,40)!=0 then rt_drop(state) else
+    let told=rt_http_refuse_now(load_i64(state,0),500) in let dropped=store_i64(state,32,0) in rt_http_linger(state)
 
 ; Milliseconds on the monotonic clock as of this worker's latest wait.
 effect fn rt_http_now() -> i64 = load_i64(runtime_state(),2008)
@@ -162,6 +193,7 @@ private fn rt_http_refusal(status:i64) -> Arr u8 _
   = if status==413 then "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     else if status==431 then "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     else if status==408 then "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    else if status==500 then "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     else if status==503 then "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
     else "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 cold effect fn rt_http_refuse(state:ptr, status:i64) -> i64
@@ -204,19 +236,26 @@ effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset :
           let unscanned = store_i64(state, 120, 0) in
           let context = store_ptr(runtime_state(), 1616, state) in
           let generation = store_i64(runtime_state(), 1624, wrapping_add(load_i64(runtime_state(), 1624), 1)) in
+          let closing = rt_connection_token(headers,framing.connection_field,"close") ||
+            (framing.old_http && !rt_connection_token(headers,framing.connection_field,"keep-alive")) in
+          ; From which size on the handler may send its reply itself (rt_http_reply).
+          let least = store_i64(runtime_state(), 1592, if closing || load_i64(state, 32) != 0 || load_i64(state, 48) != 0 then 0
+            else if batch_sends || offset + total != n then 16384 else 2048) in
+          ; The reply names the close (web_closing).
+          let told = store_i64(runtime_state(), 1016, if closing then 1 else 0) in
           let response = handler_call(handler, ptr_add(input, offset), total) in
-          let cleared = store_ptr(runtime_state(), 1616, null()) in
+          let cleared = store_ptr(runtime_state(), 1616, null()) in let untold = store_i64(runtime_state(), 1016, 0) in
+          let replied = load_i64(runtime_state(), 1592) < 0 in let ended = store_i64(runtime_state(), 1592, 0) in
+          if replied then total else
           if len(response)==0 && load_i64(state,48)==2 then total else
           if len(response) == 0 then let dropped = rt_drop(state) in 0 else
-            let closing = rt_connection_token(headers,framing.connection_field,"close") ||
-              (framing.old_http && !rt_connection_token(headers,framing.connection_field,"keep-alive")) in
             let length = load_i64(state, 32) in
             ; A busy ring can submit small replies together. For a lone
             ; request, send immediately to avoid a second trip through the ring.
             ; Small pipelined replies stay batched and an async owner keeps
             ; its usual write path. Large replies can already bypass the
             ; buffer. A short write queues only the unsent suffix.
-            let early = if !closing && length == 0 &&
+            let early = if !closing && length == 0 && !rt_held() &&
               (len(response) >= 16384 || (!batch_sends && offset + total == n && load_i64(state,48) == 0))
               then rt_send_now(load_i64(state, 0), data(response), len(response)) else 0 in
             let skip = if early > 0 then early else 0 in
@@ -232,6 +271,19 @@ effect fn rt_request (state : ptr, handler : ptr, input : ptr, n : i64, offset :
               let copied = memcpy(ptr_add(load_ptr(state, 24), length), ptr_add(data(response), skip), rest) in
               store_i64(state, 32, length + rest) in
             let closed = store_i64(state, 48, if load_i64(state,48)==2 then 2 else if closing then 1 else 0) in total
+
+; A handler's reply in two pieces, sent from where they are: a large body is not
+; copied behind its head first. False when the reply has to be returned instead,
+; to go out behind others or because it is small. After true, what the handler
+; returns is ignored. Only what the socket does not take now is copied.
+effect fn rt_http_reply (head:ptr, m:i64, body:ptr, n:i64) -> bool
+  = let least=load_i64(runtime_state(),1592) in let state=load_ptr(runtime_state(),1616) in
+    if least<=0 || n<least || m<1 || state==null() || rt_held() || rt_fiber_current()!=null() || load_i64(state,48)!=0 || load_i64(state,32)!=0 then false else
+    let done=store_i64(runtime_state(),1592,-1) in
+    let given=rt_send_image(load_i64(state,0),head,m,body,n) in
+    let count=if given>=0 then given else rt_send_two(load_i64(state,0),head,m,body,n) in let sent=if count>0 then count else 0 in
+    let first=if sent<m then rt_async_queue(state,ptr_add(head,sent),m-sent) else noop() in let skip=if sent>m then sent-m else 0 in
+    let rest=if skip<n then rt_async_queue(state,ptr_add(body,skip),n-skip) else noop() in true
 
 ; Headers are complete and the body is not: the body timeout applies from now
 ; on, and an HTTP/1.1 "Expect: 100-continue" is answered once with 100 Continue.
@@ -270,12 +322,20 @@ effect fn rt_prepare_from (state : ptr, handler : ptr, input : ptr, n : i64, bat
       let started = if batch.offset > 0 && batch.offset < n then store_i64(state, 64, rt_http_now()) else noop() in
       store_i64(state, 56, if batch.more && batch.offset < n then 1 else 0)
 
+; The last bytes of a connection: the kernel holds them for the end of the
+; stream, which follows here, and sends both in one packet. The client wakes once.
+effect fn rt_send_last (fd : i64, p : ptr, n : i64) -> i64
+  = let count = rt_send_more(fd, p, n) in let ended = if count == n then rt_shutdown_write(fd) else 0 in count
+
 ; Never waits: an io_uring worker's sockets are blocking, and a render task
 ; can flush one between its handler's commit and the hand-over to readiness.
 effect fn rt_flush (state : ptr) -> unit
-  = let length = load_i64(state, 32) in
+  = if rt_held() then noop() else
+    let length = load_i64(state, 32) in
     let offset = load_i64(state, 40) in
-    let count = rt_send_now(load_i64(state, 0), ptr_add(load_ptr(state, 24), offset), length - offset) in
+    let rest = ptr_add(load_ptr(state, 24), offset) in
+    let count = if load_i64(state, 48) == 1 then rt_send_last(load_i64(state, 0), rest, length - offset)
+      else rt_send_now(load_i64(state, 0), rest, length - offset) in
     if count < 0 then if rt_retry() then noop() else rt_drop(state)
     else if count == 0 then rt_drop(state)
     else let progress = store_i64(state, 72, rt_http_now()) in let sent = offset + count in
@@ -302,7 +362,7 @@ effect fn rt_http_sent (state : ptr) -> unit
 ; The standard library bounds writes by a monotonic deadline. No fd ownership
 ; escapes: the runtime closes it when the handler returns an empty response.
 effect fn rt_http_stream_fd(deadline:i64) -> i64
-  = let state=load_ptr(runtime_state(),1616) in if state==null() || rt_fiber_current()!=null() then -1 else
+  = let state=load_ptr(runtime_state(),1616) in if state==null() || rt_fiber_current()!=null() || !rt_hold_settle() then -1 else
     let fd=load_i64(state,0) in if fd<0 || rt_nonblock(fd)<0 then -1 else
     let drained=loop(done=load_i64(state,32)==0,alive=true) while !done && alive
       next(let flushed=rt_flush(state) in load_i64(state,32)==0,
@@ -339,7 +399,7 @@ effect fn rt_step (state : ptr, events : i64, handler : ptr) -> unit
         let received = if load_i64(state, 48)<2 && load_i64(state, 32) == 0 && (events % 2 == 1 || events / 16 % 2 == 1) then
           let n = load_i64(state, 16) in
           let room = rt_http_input_room(state) in
-          let count = if room>0 then rt_read(load_i64(state, 0), ptr_add(load_ptr(state, 8), n), room) else 0 in
+          let count = if room>0 then rt_recv_now(load_i64(state, 0), ptr_add(load_ptr(state, 8), n), room) else 0 in
           if count > 0 then
             let saved = store_i64(state, 16, n + count) in let stamped = rt_http_received(state, n) in rt_prepare(state, handler)
           else if count == 0 then rt_drop(state)
@@ -370,16 +430,14 @@ effect fn rt_accept_at (listener : i64, states : ptr, slot : i64, blocking : boo
                         control : ptr, worker : i64, workers : i64{workers >= 1}) -> i64
   = if load_i64(control, 0) != worker then -1 else
     let address = stack_alloc(128) in let size = stack_alloc(8) in let sized = store_i64(size, 0, 128) in
-    let taken = rt_accept_peer(listener, address, size) in
+    let taken = rt_accept_ready(listener, address, size, blocking) in
     let starved = taken < 0 && (let code = i64(load_i32(rt_errno(), 0)) in code == 24 || code == 23) in
     let fd = if starved then rt_accept_starved(listener, address, size) else taken in
     if fd < 0 then -1 else
-      let placed = if slot < 0 || slot >= rt_http_limit(control) || (!blocking && rt_nonblock(fd) < 0) then
+      let placed = if slot < 0 || slot >= rt_http_limit(control) then
           let refused = if slot >= rt_http_limit(control) then rt_http_refuse_now(fd, 503) else noop() in let closed = rt_close(fd) in -1
         else let state = ptr_add(states, slot * 128) in
           let cleared = memset(state, i32(0), 128) in
-          let one = stack_alloc(8) in let value = store_i32(one, 0, i32(1)) in
-          let nodelay = rt_setsockopt(fd, 6, 1, one, 4) in
           ; Keep fresh input and output in the worker's small-block pool.
           ; Larger headers and bodies grow on demand in rt_http_input_room.
           let input = store_ptr(state, 8, ax_alloc(2048)) in
@@ -388,12 +446,36 @@ effect fn rt_accept_at (listener : i64, states : ptr, slot : i64, blocking : boo
           let active = store_i64(state, 72, rt_http_now()) in
           let descriptor = store_i64(state, 0, fd) in
           let counted = if slot == load_i64(local, 0) then store_i64(local, 0, slot + 1) else noop() in slot in
-      let successor = rt_http_successor(control, worker, workers) in
+      let counted = if placed < 0 then noop() else rt_http_count(1) in
+      let successor = if workers == 1 then worker else rt_http_lightest(control, worker, workers) in
       let advanced = store_i64(control, 0, successor) in
-      let notified = if workers > 1 then
+      let notified = if successor != worker then
         let byte = stack_alloc(8) in let ready = store_u8(byte, 0, u8(1)) in
         let wrote = rt_write(load_i64(control, 264 + successor * 16), byte, 1) in noop()
       else noop() in placed
+
+; Open connections of each worker, in the control page at 20544+8i; word 1248 is
+; the address of this worker's (null outside a worker). Word 1256 is its
+; allowance: up by two with each connection that closes (to 16 at most), down by
+; one with each that it takes, so only connections that come and go raise it.
+effect fn rt_http_counted(control:ptr, worker:i64) -> unit
+  = let own=ptr_add(control,20544+worker*8) in let none=store_i64(own,0,0) in
+    let strict=store_i64(runtime_state(),1256,0) in store_ptr(runtime_state(),1248,own)
+effect fn rt_http_count(change:i64) -> unit
+  = let own=load_ptr(runtime_state(),1248) in if own==null() then noop() else
+    let allowed=load_i64(runtime_state(),1256)+(if change<0 then 2 else -1) in
+    let kept=store_i64(runtime_state(),1256,if allowed>16 then 16 else if allowed<0 then 0 else allowed) in
+    store_i64(own,0,load_i64(own,0)+change)
+; Who accepts next: the worker with the fewest connections, but this one again as
+; long as it is ahead by no more than its allowance. Connections that stay are
+; spread evenly; under short ones the turn, which costs a notification each
+; time, moves only now and then.
+effect fn rt_http_lightest(control:ptr, worker:i64, workers:i64{workers>=1}) -> i64
+  = let own=load_i64(control,20544+worker*8) in
+    loop(k=1,best=worker,least=own) while k<workers next(k+1,
+      let other=(worker+k)%workers in if load_i64(control,8192+other*8)!=0 && load_i64(control,20544+other*8)<least then other else best,
+      let other=(worker+k)%workers in let count=load_i64(control,20544+other*8) in if load_i64(control,8192+other*8)!=0 && count<least then count else least)
+    yield if own>least+load_i64(runtime_state(),1256) then best else worker
 
 ; The next worker to take the accept turn: supervised workers that are gone
 ; (pid 0 at 8192+8i while they are replaced) are skipped.
@@ -462,7 +544,8 @@ effect fn rt_http_worker (listener : i64, handler : ptr, control : ptr, worker :
 ; progress@16400 (NEO_HTTP_BODY_TIMEOUT_MS, 30 s between reads), keep-alive
 ; idle@16408 (NEO_HTTP_IDLE_TIMEOUT_MS, 60 s), response progress@16416
 ; (NEO_HTTP_WRITE_TIMEOUT_MS, 30 s between writes). Supervision: worker start
-; times@16448+8i, replacement due times@18496+8i (both ms; 256 workers at most).
+; times@16448+8i, replacement due times@18496+8i (both ms; 256 workers at most);
+; open connections@20544+8i.
 effect fn rt_http_setting(name:ptr, fallback:i64, lowest:i64, highest:i64) -> i64
   = let text=rt_getenv(name) in if text==null() then fallback else
     let value=ax_parse_i64(text,name) in if value<lowest then lowest else if value>highest then highest else value
@@ -635,6 +718,8 @@ effect fn rt_http_pairs(control:ptr,workers:i64)->i64
 export effect fn ax_serve_shared (port : i64, handler : ptr) -> i64 = ax_serve(port, handler)
 export effect fn ax_serve (port : i64, handler : ptr) -> i64
   = let listener = rt_listener(port) in
+    ; Accepted connections take TCP_NODELAY over from the listener.
+    let one = stack_alloc(8) in let value = store_i32(one, 0, i32(1)) in let nodelay = rt_setsockopt(listener, 6, 1, one, 4) in
     ; The HTTP worker count set in code (http_workers, state 1712) comes before NEO_THREADS and the core count.
     let chosen = load_i64(runtime_state(), 1712) in
     let workers = if chosen >= 1 && chosen <= 256 then chosen else rt_threads() in

@@ -1,0 +1,19 @@
+; What a process shares with the children it forks afterwards, and what it does
+; not: std:process_slot. The clocks are read in the child too.
+import "std:process_slot"
+import "std:time"
+import "std:io"
+effect fn child(memory:ptr) -> unit
+  = let own=process_shared()==memory && !process_slot_filled(3) && process_request()==0 in
+    let clock=monotonic_ns().value>0 && time_unix_ms().value>1700000000000 in
+    let counted=loop(i=0) while i<1000 next(let added=atomic_store_i64(memory,8,atomic_load_i64(memory,8)+1) in i+1) yield i in
+    process_exit(if own && clock then 7 else 1)
+effect fn main() -> unit
+  = let before=process_shared()==null() in let memory=process_shared_make(8192) in
+    let same=process_shared_make(4096)==memory in let empty=load_i64(memory,0)==0 && load_i64(memory,8184)==0 in
+    let kept=process_slot_put(3,"slot") in
+    let pid=rt_fork() in if pid==0 then child(memory) else
+    let status=stack_alloc(8) in let cleared=store_i64(status,0,0) in let waited=rt_wait_status(pid,status,0) in
+    let a=monotonic_ns().value in let b=monotonic_ns().value in
+    let shown=print_out(concat(if before && same && empty then "made " else "wrong ",int_text(atomic_load_i64(memory,8))," exit ",int_text(i64(load_i32(status,0))/256),
+      if process_slot_filled(3) then " slot kept" else " slot lost",if b>=a then " clock ok" else " clock back","\n")) in noop()

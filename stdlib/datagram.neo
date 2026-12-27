@@ -36,7 +36,7 @@ effect(net) fn datagram_try_send(socket:Datagram,host:Arr u8 _,port:i64,bytes:Ar
     if fd<0 then int_error(9,"datagram owner closed",0) else
     let size=if port<1 then -1 else datagram_address(host,port,address) in
     if size<0 || n>65507 then int_error(22,"invalid datagram destination or size",0) else
-    let result=rt_sendto(fd,data(bytes),n,address,size) in if result<0 then int_error(i64(load_i32(rt_errno(),0)),"datagram send failed",0) else
+    let result=if !rt_hold_settle() then -1 else rt_sendto(fd,data(bytes),n,address,size) in if result<0 then int_error(i64(load_i32(rt_errno(),0)),"datagram send failed",0) else
     if result!=n then int_error(5,"partial datagram send",result) else int_ok(result)
 private fn datagram_error(code:i64,message:Arr u8 _) -> DatagramRead
   = DatagramRead { ok=false,bytes="",host="",port=0,error=Error { code=code,message=message,position=0 } }

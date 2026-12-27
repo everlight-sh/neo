@@ -43,16 +43,31 @@ effect fn rt_listen (fd : i64, backlog : i64) -> i64 = rt_result(syscall6(106, f
 effect fn rt_accept_fd (fd : i64) -> i64 = rt_cloexec(rt_result(syscall6(30, fd, 0, 0, 0, 0, 0)))
 ; accept with the peer's sockaddr in `address`, its capacity at `size` (socklen_t).
 effect fn rt_accept_peer (fd : i64, address : ptr, size : ptr) -> i64 = rt_cloexec(rt_result(syscall6(30, fd, ptr_to_i64(address), ptr_to_i64(size), 0, 0, 0)))
+; The same for a connection to serve: unless `blocking` it is non-blocking.
+effect fn rt_accept_ready (fd : i64, address : ptr, size : ptr, blocking : bool) -> i64
+  = let taken = rt_accept_peer(fd, address, size) in
+    if taken < 0 || blocking || rt_nonblock(taken) >= 0 then taken else let closed = rt_close(taken) in -1
 ; 4 for AF_INET, 6 for AF_INET6, else 0 (Darwin: sa_len@0, sa_family@1).
 effect fn rt_sockaddr_family (address : ptr) -> i64 = let family=i64(load_u8(address,1)) in if family==2 then 4 else if family==30 then 6 else 0
 effect fn rt_fcntl (fd : i64, command : i64, arg : i64) -> i64 = rt_result(syscall6(92, fd, command, arg, 0, 0, 0))
 effect fn rt_send (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(133, fd, ptr_to_i64(p), n, 524288, 0, 0))
+effect fn rt_recv_now (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(29, fd, ptr_to_i64(p), n, 128, 0, 0))
 ; Like rt_send, but never blocks (MSG_DONTWAIT): returns what the kernel takes now.
 effect fn rt_send_now (fd : i64, p : ptr, n : i64) -> i64 = rt_result(syscall6(133, fd, ptr_to_i64(p), n, 524416, 0, 0))
+effect fn rt_send_more (fd : i64, p : ptr, n : i64) -> i64 = rt_send_now(fd, p, n)
+effect fn rt_send_image (fd:i64, head:ptr, m:i64, body:ptr, n:i64) -> i64 = -1
+; Two pieces of a reply in one call, as rt_send_now: the bytes the kernel took.
+effect fn rt_send_two (fd:i64, a:ptr, m:i64, b:ptr, n:i64) -> i64
+  = let parts=stack_alloc(32) in let a0=store_ptr(parts,0,a) in let a1=store_i64(parts,8,m) in
+    let b0=store_ptr(parts,16,b) in let b1=store_i64(parts,24,n) in
+    let message=stack_alloc(64) in let cleared=memset(message,i32(0),64) in
+    let listed=store_ptr(message,16,parts) in let counted=store_i64(message,24,2) in
+    rt_result(syscall6(28,fd,ptr_to_i64(message),524416,0,0,0))
 effect fn rt_poll (fds : ptr, count : i64) -> i64 = rt_result(syscall6(230, ptr_to_i64(fds), count, 1000, 0, 0, 0))
 ; HTTP workers serve with kqueue; NEO_HTTP_POLL=1 selects the older poll loop.
 effect fn rt_serve_worker (listener : i64, handler : ptr, control : ptr, worker : i64, workers : i64{workers >= 1}, parent : i64) -> i64
   = let fallback = rt_getenv_legacy(data("NEO_HTTP_POLL\0"), data("AXON_HTTP_POLL\0")) in
+    let counting = rt_http_counted(control, worker) in
     if load_i64(control,16)==0 && fallback != null() && load_u8(fallback, 0) == '1' then rt_http_worker(listener, handler, control, worker, workers, parent)
     else rt_http_kqueue_worker(listener, handler, control, worker, workers, parent)
 ; Closing a descriptor takes it out of its kqueue.

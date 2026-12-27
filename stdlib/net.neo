@@ -104,7 +104,7 @@ effect(net,time) fn net_wait (fd: i64, mask: i64, deadline: i64) -> bool
       next(net_wait_once(fd,mask,deadline)) yield result.ok && result.value>0
 effect(net,time) fn net_send_step (fd: i64, request: Arr u8 n, offset: i64, deadline: i64) -> NetProgress
   = if offset < 0 || offset > n || net_remaining(deadline) == 0 then NetProgress { offset = offset, error = 110 } else
-    let count = rt_send(fd, ptr_add(data(request), offset), n - offset) in
+    let count = if !rt_hold_settle() then -1 else rt_send(fd, ptr_add(data(request), offset), n - offset) in
     if count > 0 then NetProgress { offset = offset + count, error = 0 } else
     if count == 0 then NetProgress { offset = offset, error = 5 } else
       let code = i64(load_i32(rt_errno(), 0)) in
@@ -189,7 +189,7 @@ private effect(net,time) fn net_send_cancel_step(fd:i64,bytes:Arr u8 n,offset:i6
     if deadline_remaining(deadline)==0 then NetProgress { offset=offset,error=110 } else
     ; A writable socket needs just one syscall. Never block in send, even
     ; if the descriptor came from outside the nonblocking connect path.
-    let count=rt_send_now(fd,ptr_add(data(bytes),offset),n-offset) in
+    let count=if !rt_hold_settle() then -1 else rt_send_now(fd,ptr_add(data(bytes),offset),n-offset) in
     let error=if count<0 then i64(load_i32(rt_errno(),0)) else if count==0 then 5 else 0 in
     if error==rt_again() then (
       let ready=net_wait_cancel(fd,4,deadline,identity) in

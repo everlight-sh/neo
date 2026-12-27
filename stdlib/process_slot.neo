@@ -38,3 +38,18 @@ effect(process,unsafe) fn process_shared_make(bytes:i64{bytes>0,bytes<=1048576})
 ; one request.
 effect(process,unsafe) fn process_request() -> i64
   = if load_ptr(runtime_state(),1616)==null() then 0 else load_i64(runtime_state(),1624)
+
+; For a handler of an HTTP server: its reply, and every later one of the requests
+; that the server handles together with this one, waits until work has run, once
+; for all of them. The database package syncs its file there: many saves, one
+; sync. work gives "" when it failed; the requests then get a plain 500 and
+; their connections close. False when replies cannot wait here (outside a handler, in
+; an async page or a stream, with other work waiting, or on macOS): do the work
+; now. A handler that sends something else to the outside runs the work first.
+effect(process,unsafe) fn process_reply_after(work:Effect<fs,net,time,process,unsafe>(Arr u8 _)->Arr u8 _) -> bool
+  = rt_hold(callback_address(work))
+; Whether replies wait now for the work at this address (callback_address).
+effect(unsafe) fn process_reply_waits_for(work:i64) -> bool = work!=0 && load_i64(runtime_state(),992)==work
+; Whether process_reply_after would say yes to a program that has asked before,
+; or first.
+effect(process,unsafe) fn process_reply_can() -> bool = rt_hold_can()

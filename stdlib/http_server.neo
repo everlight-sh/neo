@@ -62,23 +62,48 @@ fn web_redirect(location:Arr u8 n,status:i64) -> WebResponse
 ; defaults; names match at the start of a header line, in any case.
 private type WebOverrides = { cache:bool, policy:bool, date:bool }
 private fn web_overrides(borrow fields:Arr u8 n) -> WebOverrides
-  = loop(i:i64{i>=0}=0, line=true, flags=WebOverrides { cache=false,policy=false,date=false }) while i<n
-      next(i+1,fields[i]=='\n',if !line then flags
-        else if web_field_matches(fields,i,n,"cache-control") then flags with { cache=true }
-        else if web_field_matches(fields,i,n,"content-security-policy") then flags with { policy=true }
-        else if web_field_matches(fields,i,n,"date") then flags with { date=true }
+  = loop(at=0, flags=WebOverrides { cache=false,policy=false,date=false }) while at<n
+      next(let end=str_find_from(fields,"\n",at) in if end.present then end.value+1 else n,
+        if web_field_matches(fields,at,n,"cache-control") then flags with { cache=true }
+        else if web_field_matches(fields,at,n,"content-security-policy") then flags with { policy=true }
+        else if web_field_matches(fields,at,n,"date") then flags with { date=true }
         else flags) yield flags
-private fn web_encode_wire(response:WebResponse,head:bool,close:bool,stamp:i64) -> Arr u8 _
+; date is the text of a Date header, or empty for none.
+private fn web_encode_head(response:WebResponse,close:bool,borrow date:Arr u8 _) -> Arr u8 _
   = let empty=response.status==204 || response.status==304 in
     let own=web_overrides(response.headers) in
     concat("HTTP/1.1 ",int_text(response.status)," ",web_reason(response.status),"\r\n",if empty then "" else concat("Content-Length: ",int_text(len(response.body)),"\r\n"),
       "Content-Type: ",if web_header_safe(response.content_type) then response.content_type else "application/octet-stream","\r\n",
       if own.cache then "" else concat("Cache-Control: ",if response.immutable then "public, max-age=31536000, immutable" else "no-store","\r\n"),
-      if stamp<0 || own.date then "" else concat("Date: ",web_http_date(stamp),"\r\n"),
+      if len(date)==0 || own.date then "" else concat("Date: ",date,"\r\n"),
       "X-Content-Type-Options: nosniff\r\n",
       if own.policy then ""
         else "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'self'; frame-ancestors 'none'\r\n",
-      response.headers,if close then "Connection: close\r\n\r\n" else "Connection: keep-alive\r\n\r\n",if head || empty then "" else response.body)
+      response.headers,if close then "Connection: close\r\n\r\n" else "Connection: keep-alive\r\n\r\n")
+private fn web_bodiless(response:WebResponse,head:bool) -> bool = head || response.status==204 || response.status==304
+private fn web_encode_wire(response:WebResponse,head:bool,close:bool,stamp:i64) -> Arr u8 _
+  = concat(web_encode_head(response,close,if stamp<0 then "" else web_http_date(stamp)),if web_bodiless(response,head) then "" else response.body)
+; Whether the server closes the connection after the request being handled: the
+; client asked for it. The reply then says so.
+effect(process,unsafe) fn web_closing() -> bool = load_i64(runtime_state(),1016)!=0
+; web_encode_at for the request being handled, with the right Connection header.
+effect(process,unsafe) fn web_encode_reply(response:WebResponse,head:bool,stamp:i64) -> Arr u8 _
+  = concat(web_encode_head(response,web_closing(),web_date_kept(stamp)),if web_bodiless(response,head) then "" else response.body)
+; web_http_date, kept for the requests of the same second: word 480 of the
+; runtime state points to the second and its text.
+private effect(process,unsafe) fn web_date_kept(stamp:i64) -> Arr u8 _
+  = let second=if stamp<0 then 0 else stamp/1000 in let known=load_ptr(runtime_state(),480) in
+    if known!=null() && load_i64(known,0)==second then byte_slice(view(ptr_add(known,8),29),0,29) else
+    let date=web_http_date(second*1000) in if len(date)!=29 then date else
+    let block=if known!=null() then known else ax_alloc(40) in let kept=store_ptr(runtime_state(),480,block) in
+    let noted=store_i64(block,0,second) in let copied=memcpy(ptr_add(block,8),data(date),29) in date
+; web_encode_reply for the last thing a serve_effect handler does: a large body
+; goes to the client from where it is, not through a copy. Return what this
+; gives, and do not use it for anything else: it may be only the head.
+effect(net,process,unsafe) fn web_respond_at(response:WebResponse,head:bool,stamp:i64) -> Arr u8 _
+  = let body=response.body in if len(body)<2048 || web_bodiless(response,head) then web_encode_reply(response,head,stamp) else
+    let top=web_encode_head(response,web_closing(),web_date_kept(stamp)) in
+    if rt_http_reply(data(top),len(top),data(body),len(body)) then top else concat(top,body)
 fn web_encode_connection(response:WebResponse,head:bool,close:bool) -> Arr u8 _ = web_encode_wire(response,head,close,-1)
 private fn web_two(value:i64) -> Arr u8 _ = if value<10 then concat("0",int_text(value)) else int_text(value)
 ; IMF-fixdate for Unix milliseconds, e.g. "Sun, 06 Nov 1994 08:49:37 GMT". The
@@ -220,9 +245,9 @@ private fn web_cookie_piece(borrow raw:Arr u8 _,start:i64,end:i64,borrow name:Ar
 fn web_cookie(request:WebRequest,name:Arr u8 n) -> OptionBytes
   = let raw=web_request_header(request,"cookie") in let size=len(raw) in
     if str_find(name,"=").present then none_bytes() else
-    let found=loop(at=0,i=0,scan=WebCookieScan { from=0,to=0,matches=0 }) while i<=size
-      next(if i==size || str_byte(raw,i)==59 then i+1 else at,i+1,
-        if i==size || str_byte(raw,i)==59 then web_cookie_piece(raw,at,i,name,scan) else scan) yield scan in
+    let found=loop(at=0,scan=WebCookieScan { from=0,to=0,matches=0 }) while at<size
+      next(let cut=str_find_from(raw,";",at) in if cut.present then cut.value+1 else size,
+        let cut=str_find_from(raw,";",at) in web_cookie_piece(raw,at,if cut.present then cut.value else size,name,scan)) yield scan in
     if found.matches==1 then some_bytes(str_slice(raw,found.from,found.to)) else none_bytes()
 fn web_cookie_value(value:Arr u8 n) -> bool
   = loop(i=0,valid=true) while valid && i<n next(i+1,let c=str_byte(value,i) in c>=33 && c<=126 && c!=34 && c!=44 && c!=59 && c!=92) yield valid

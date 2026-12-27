@@ -405,8 +405,10 @@ process only supervises: a worker that exits while the server is not shutting
 down is replaced (a second later if it lived less than one). Each worker owns a
 dense vector of up to 1,024 connections (`NEO_HTTP_CONNECTIONS=N` changes the
 limit; a full worker answers 503), with an input buffer that starts at 2 KiB and grows on demand.
-A shared accept turn and inherited notification socketpairs assign connections
-round-robin; the turn skips a worker that is being replaced.
+A shared accept turn and inherited notification socketpairs assign connections:
+the worker with the fewest open connections gets it next. Under many short
+connections a worker keeps the turn until it is up to 16 connections ahead. The
+turn skips a worker that is being replaced.
 Idle and slow connections are closed: headers must be complete 10 s after a
 request's first byte (answered 408), a body must make progress every 30 s, a
 response must make progress every 30 s, and a keep-alive connection may stay
@@ -416,18 +418,18 @@ disables one); every backend checks them once a second.
 Each event can batch up to 64 responses, with a 256 KiB flush threshold. Retained
 output buffers handle partial writes and backpressure; buffered complete
 requests keep progressing even when no new input bytes arrive.
-x86-64 Linux serves with io_uring (Linux 6.1+): one ring per worker and one
+Linux serves with io_uring (Linux 6.1+): one ring per worker and one
 `io_uring_enter` per loop for every queued operation. Each connection keeps
 one multishot receive armed over a ring of provided buffers, instead of
 queuing a receive (and usually a poll) per request, and has at most one send
 in flight; `NEO_HTTP_URING_MULTISHOT=0` queues a receive per request (also
 the fallback where the kernel refuses buffer rings). Where a ring cannot be created (older
-kernels, Docker's default seccomp profile) and on ARM64 Linux, it uses
+kernels, Docker's default seccomp profile), it uses
 persistent, level-triggered epoll registrations, with write readiness
 enabled only for queued output or buffered requests. Registrations survive
 ordinary requests; closing connections compacts their slots only after the
 entire ready batch has been handled. `NEO_HTTP_URING=0` selects epoll,
-`NEO_HTTP_URING=1` requests io_uring on ARM64 too and reports a fallback, and
+`NEO_HTTP_URING=1` reports a fallback from io_uring, and
 `NEO_HTTP_POLL=1` selects the previous Linux ppoll backend for diagnostics.
 A server that calls `http_server_options` uses the same backends: the io_uring
 loop runs interval timers, tasks, continuations and the shutdown grace period

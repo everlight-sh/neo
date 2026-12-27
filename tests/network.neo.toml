@@ -177,7 +177,7 @@ stdout = "PASS an interval registered before serving runs in worker zero only wi
 timeout = 120
 
 # The same four servers with http_server_options on epoll, which is not the
-# default backend on x86-64 Linux.
+# default backend.
 [[test]]
 name = "worker-timer-epoll"
 file = "drivers/worker_timer.neo"
@@ -397,8 +397,7 @@ timeout = 300
 
 # http_smoke.py: examples/http.neo (4 workers on the default backend and on
 # epoll, 1 worker) and bench/http/protocol_test.neo. The default backend is
-# io_uring on x86_64 Linux and epoll on ARM64, and the driver expects a ring
-# only on x86_64.
+# io_uring, and the driver expects a ring.
 [[test]]
 name = "http-smoke"
 file = "drivers/http_smoke.neo"
@@ -667,3 +666,11 @@ file = "drivers/network_vectors.neo"
 args = ["fixtures/x509_web.neo", "vectors/x509_constraints/x509.in", "X.509 name constraints and chain order"]
 stdout = "X.509 name constraints and chain order: 18 cases OK\n"
 timeout = 300
+
+# How replies are sent: Connection: close, bodies sent from where they are,
+# order, a slow reader, and replies that wait for work they share.
+[[test]]
+name = "http-replies"
+file = "drivers/http_replies.neo"
+stdout = "PASS epoll\nPASS epoll, 3 workers\nPASS poll\nPASS io_uring\nPASS io_uring, 3 workers\n"
+timeout = 120

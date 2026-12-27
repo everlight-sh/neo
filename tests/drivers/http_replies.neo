@@ -1,0 +1,123 @@
+; How the HTTP runtime sends replies, over real sockets in
+; tests/fixtures/http_replies.neo, on epoll with one and three workers, on the
+; poll loop and on io_uring: Connection: close where the server closes, bodies
+; sent from where they are (made for the request, or in the program), replies in
+; request order, a slow reader, replies that wait for work they share, and how
+; the workers divide the connections that stay.
+import "std:arena"
+import "std:fs"
+import "std:io"
+import "std:process"
+import "std:socket"
+import "std:strings"
+import "std:time"
+import "../support/driver.neo"
+import "../support/network.neo"
+import "../../compiler/src/modules.neo"
+import "../../compiler/src/paths.neo"
+import "../../compiler/src/text.neo"
+
+fn hr_letters(count:i64{count>=0}) -> Arr u8 _ = arr(i in 0..count) u8(97+i%26)
+fn hr_request(borrow method:Arr u8 _, borrow path:Arr u8 _, borrow extra:Arr u8 _) -> Arr u8 _
+  = concat(method," ",path," HTTP/1.1\r\nHost: x\r\n",extra,"\r\n")
+
+effect(net,time) fn hr_wire(port:i64, borrow request:Arr u8 _) -> Arr u8 _
+  = let deadline=deadline_after(10000) in using socket=tcp_connect_ipv4("127.0.0.1",port,deadline.value) in
+    let sent=socket_write(socket,request,deadline.value) in let wire=nw_until_closed(socket,deadline.value) in
+    if sent.ok && wire.ok then wire.value else "<error>"
+effect(net,time) fn hr_closes(port:i64, borrow request:Arr u8 _, borrow body:Arr u8 _, borrow name:Arr u8 _) -> Arr u8 _
+  = let wire=hr_wire(port,request) in
+    nw_note("",nw_contains(wire,"\r\nConnection: close\r\n") && nw_ends(wire,concat("\r\n\r\n",body)),concat(name,": ",int_text(len(wire))," bytes ",nw_excerpt(wire)))
+
+effect(net,time) fn hr_plain(port:i64) -> Arr u8 _
+  = let large=hr_letters(300000) in let static=hr_letters(200000) in let close="Connection: close\r\n" in
+    let a=concat(hr_closes(port,hr_request("GET","/",close),"now","close"),hr_closes(port,"GET / HTTP/1.0\r\n\r\n","now","HTTP/1.0"),
+      hr_closes(port,hr_request("GET","/large",close),large,"large close"),hr_closes(port,hr_request("GET","/static",close),static,"static close"),
+      hr_closes(port,hr_request("HEAD","/static",close),"","HEAD close")) in
+    ; Four on one connection, in one piece: replies in order, the last closes.
+    let four=hr_wire(port,concat(hr_request("GET","/static",""),hr_request("GET","/",""),hr_request("GET","/large",""),hr_request("GET","/",close))) in
+    let first=nw_response(four,false) in let second=nw_response(first.rest,false) in let third=nw_response(second.rest,false) in let last=nw_response(third.rest,false) in
+    let order=tx_equal(first.body,static) && tx_equal(second.body,"now") && tx_equal(third.body,large) && tx_equal(last.body,"now") && nw_contains(first.head,"keep-alive") in
+    ; A connection that goes on after bodies sent from where they are.
+    let deadline=deadline_after(20000) in using socket=tcp_connect_ipv4("127.0.0.1",port,deadline.value) in
+    let kept=loop(i=0,ok=true) while ok && i<12 next(i+1,
+      let which=i%4 in let path=if which==0 then "/static" else if which==1 then "/large" else if which==2 then "/" else "/static" in
+      let sent=socket_write(socket,hr_request(if which==3 then "HEAD" else "GET",path,""),deadline.value) in
+      let read=nw_read_response(socket,"",deadline.value,which==3) in
+      sent.ok && read.response.status==200 && tx_equal(read.response.body,if which==0 then static else if which==1 then large else if which==2 then "now" else "")) yield ok in
+    ; Unread replies fill the socket; the rest is sent as the client reads.
+    let asked=socket_write(socket,concat(hr_request("GET","/static",""),hr_request("GET","/large",""),hr_request("GET","/static",""),hr_request("GET","/static",""),hr_request("GET","/large",close)),deadline.value) in
+    let paused=sleep_ms(300) in let others=nw_get_is(port,"/",200,"now") in
+    let slow=nw_until_closed(socket,deadline.value) in
+    let s1=nw_response(slow.value,false) in let s2=nw_response(s1.rest,false) in let s3=nw_response(s2.rest,false) in let s4=nw_response(s3.rest,false) in let s5=nw_response(s4.rest,false) in
+    let whole=slow.ok && tx_equal(s1.body,static) && tx_equal(s2.body,large) && tx_equal(s3.body,static) && tx_equal(s4.body,static) && tx_equal(s5.body,large) in
+    ; Clients that leave in the middle of a body sent from the program.
+    let left=loop(i=0) while i<20 next(let deadline=deadline_after(2000) in using gone=tcp_connect_ipv4("127.0.0.1",port,deadline.value) in
+      let sent=socket_write(gone,concat(hr_request("GET","/static",""),hr_request("GET","/static",""),hr_request("GET","/static","")),deadline.value) in i+1) yield i in
+    let sizes=nw_get_is(port,"/sizes",200,"39845890") && nw_get_is(port,"/sizes",200,"39845890") in
+    let alive=nw_get_is(port,"/",200,"now") in
+    nw_note(nw_note(nw_note(nw_note(nw_note(nw_note(a,order,"pipelined replies differ"),kept,"replies on a kept connection differ"),asked.ok && whole,"a slow reader got something else"),
+      others,"others waited for a slow reader"),alive,"clients that left stopped the server"),sizes,"blocks of every size differ")
+
+; Sends /wait on many connections before it reads the first reply.
+effect fn hr_many(arena:Arena, port:i64, left:i64, deadline:i64) -> i64
+  = if left==0 then 0 else
+    let held=nw_open(arena,port,deadline) in let sent=socket_write(borrow_ref(held),hr_request("GET","/wait",""),deadline) in
+    let rest=hr_many(arena,port,left-1,deadline) in
+    let reply=nw_read_response(borrow_ref(held),"",deadline,false) in if tx_equal(reply.response.body,"waited") then rest+1 else rest
+effect(net,time) fn hr_count(port:i64) -> i64 = let r=nw_get(port,"/count","") in nw_int(r.body)
+effect fn hr_waits(port:i64) -> Arr u8 _
+  = let before=hr_count(port) in let deadline=deadline_after(20000) in
+    let good=using arena=new_arena(60) in hr_many(arena,port,40,deadline.value) in
+    let rounds=hr_count(port)-before in
+    let late=hr_closes(port,hr_request("GET","/wait-large","Connection: close\r\n"),hr_letters(300000),"large waiting close") in
+    let pair=hr_wire(port,concat(hr_request("GET","/wait",""),hr_request("GET","/","Connection: close\r\n"))) in
+    let first=nw_response(pair,false) in let second=nw_response(first.rest,false) in
+    let failed=hr_wire(port,hr_request("GET","/fail","")) in
+    let after=nw_get_is(port,"/wait",200,"waited") in
+    nw_note(nw_note(nw_note(nw_note(nw_note(late,good==40,concat(int_text(good)," of 40 waiting replies")),rounds>=1 && rounds<=20,concat("40 replies took ",int_text(rounds)," rounds of work")),
+      tx_equal(first.body,"waited") && tx_equal(second.body,"now"),"a reply overtook one that waits"),nw_starts(failed,"HTTP/1.1 500 ") && !nw_contains(failed,"waited"),concat("failed work was answered with: ",nw_excerpt(failed))),after,"no reply after work had failed once")
+
+; Connections that stay are divided evenly, also after many that were closed.
+effect fn hr_holders(arena:Arena, port:i64, left:i64, deadline:i64) -> Arr u8 _
+  = if left==0 then "" else
+    let held=nw_open(arena,port,deadline) in let sent=socket_write(borrow_ref(held),hr_request("GET","/who",""),deadline) in
+    let reply=nw_read_response(borrow_ref(held),"",deadline,false) in concat(reply.response.body,hr_holders(arena,port,left-1,deadline))
+fn hr_times(borrow text:Arr u8 _, borrow needle:Arr u8 _) -> i64
+  = loop(at=0,count=0,more=true) while more next(let found=str_find(nw_after(text,at),needle) in at+found.value+1,
+      if str_find(nw_after(text,at),needle).present then count+1 else count,str_find(nw_after(text,at),needle).present) yield count
+fn hr_fewest(borrow holders:Arr u8 _) -> i64
+  = loop(at=0,seen=0,fewest=1000) while at<len(holders) next(
+      let size=str_find(nw_after(holders,at),">") in if size.present then at+size.value+1 else len(holders),
+      let mine=nw_after(holders,at) in let size=str_find(mine,">") in let id=pt_slice(mine,0,size.value+1) in
+        if str_find(pt_slice(holders,0,at),id).present then seen else seen+1,
+      let mine=nw_after(holders,at) in let size=str_find(mine,">") in let id=pt_slice(mine,0,size.value+1) in
+        let count=hr_times(holders,id) in if count<fewest then count else fewest)
+    yield if seen==3 then fewest else 0
+effect fn hr_spread(port:i64) -> Arr u8 _
+  = let deadline=deadline_after(20000) in
+    let fresh=(using arena=new_arena(40) in hr_holders(arena,port,30,deadline.value)) in
+    let closed=loop(i=0) while i<100 next(let gone=hr_wire(port,hr_request("GET","/","Connection: close\r\n")) in i+1) yield i in
+    let later=(using arena=new_arena(40) in hr_holders(arena,port,30,deadline.value)) in
+    nw_note(nw_note("",hr_fewest(fresh)>=7,concat("30 connections were divided: ",fresh)),hr_fewest(later)>=4,concat("30 connections after 100 short ones: ",later))
+
+effect fn hr_serve(borrow binary:Arr u8 _, borrow name:Arr u8 _, borrow setting:Arr u8 _, workers:i64, waits:bool) -> unit
+  = let problems=(let port=nw_port() in
+      using server=process_start(binary,push(md_words(),int_text(port)),dv_environment(push(push(md_words(),setting),concat("NEO_THREADS=",int_text(workers))))) in
+      if !nw_wait_port(port,5000) then "the server did not start\n" else
+      let found=concat(hr_plain(port),if waits then hr_waits(port) else "",if workers==3 then hr_spread(port) else "") in
+      let signalled=nw_signal_tree(server,15) in let done=nw_finish(server,nw_child(),3000) in
+      nw_note(found,!nw_contains(done.errors,"exited"),done.errors)) in
+    let checked=dv_expect(len(problems)==0,concat(name,":\n",problems)) in
+    let shown=print_out(concat("PASS ",name,"\n")) in noop()
+
+effect fn main() -> unit
+  = let tools=dv_tools() in let dir=dv_temp("http-replies") in let binary=pt_join(dir,"replies") in
+    let fixture=fs_read(pt_join(tools.here,"../fixtures/http_replies.neo")) in let at=str_find(fixture.value,"static page") in
+    let source=pt_join(dir,"replies.neo") in
+    let written=fs_write(source,concat(pt_slice(fixture.value,0,at.value),hr_letters(200000),nw_after(fixture.value,at.value+11))) in
+    let built=dv_build(tools,source,binary,md_words()) in
+    let a=hr_serve(binary,"epoll","NEO_HTTP_URING=0",1,true) in let b=hr_serve(binary,"epoll, 3 workers","NEO_HTTP_URING=0",3,false) in
+    let c=hr_serve(binary,"poll","NEO_HTTP_POLL=1",1,false) in let d=hr_serve(binary,"io_uring","NEO_HTTP_URING=1",1,true) in
+    let e=hr_serve(binary,"io_uring, 3 workers","NEO_HTTP_URING=1",3,false) in
+    dv_clean(dir)

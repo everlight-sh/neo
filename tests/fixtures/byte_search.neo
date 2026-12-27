@@ -1,0 +1,19 @@
+; str_find and crypto_equal against a byte-by-byte search, on random texts of
+; 0 to 63 bytes full of near matches.
+import "std:strings"
+import "std:sha256"
+import "std:io"
+fn slow(text:Arr u8 n,needle:Arr u8 m) -> i64
+  = loop(i=0,at= -1) while at<0 && i+m<=n next(i+1,if (loop(j=0,same=true) while same && j<m next(j+1,str_byte(text,i+j)==str_byte(needle,j)) yield same) then i else -1) yield at
+effect fn main() -> unit
+  = let bad=loop(seed=1,round=0,bad=0,hits=0,bytes=0) while round<400000
+      next(bit_and(seed*1103515245+12345,2147483647),round+1,
+        let n=bit_and(shift_right(seed,7),63) in let m=1+bit_and(shift_right(seed,14),7) in let k=if bit_and(seed,512)!=0 then 1 else 3 in check n>=0 && m>=0 in
+        let text=arr(i in 0..n) u8(if bit_and(shift_right(seed*(i+7)*31,9),k)==0 then 255 else if bit_and(i*seed,16)!=0 then 0 else 254) in
+        let needle=if n>m && bit_and(seed,1024)!=0 then let from=shift_right(seed,20)%(n-m+1) in str_slice(text,from,from+m) else arr(i in 0..m) u8(if bit_and(shift_right(seed,i),1)==0 then 255 else 254) in
+        let found=str_find(text,needle) in let want=slow(text,needle) in
+        let changed=if n>0 then byte_write_le(text,round%n,bit_xor(str_byte(text,round%n),128),1) else "x" in
+        bad+(if (if found.present then found.value else -1)==want then 0 else 1)+(if crypto_equal(text,str_slice(text,0,n)) then 0 else 1)+(if crypto_equal(text,changed) then 1 else 0)+(if n>0 && crypto_equal(text,str_slice(text,0,n-1)) then 1 else 0),
+        let n=bit_and(shift_right(seed,7),63) in let k=if bit_and(seed,512)!=0 then 1 else 3 in check n>=0 in
+        let text=arr(i in 0..n) u8(if bit_and(shift_right(seed*(i+7)*31,9),k)==0 then 255 else 254) in hits+(if str_find(text,"\xff\xfe").present then 1 else 0),bytes+bit_and(shift_right(seed,7),63)) yield concat(int_text(bad)," matches ",int_text(hits)," bytes ",int_text(bytes)) in
+    let shown=print_out(concat("mismatches ",bad,"\n")) in noop()

@@ -1,7 +1,10 @@
 ; Ported from tests/test_runtime_layout.py: the freestanding runtime state is
 ; page-aligned on x86-64 Linux and 16-byte aligned on ARM64 Linux and macOS,
-; in the LLVM IR of each target.
+; in the LLVM IR of each target. No fixed word of it lies in the parts that the
+; allocator (lists and counts for 27 sizes) and the thread pool index themselves.
+import "std:fs"
 import "std:io"
+import "std:strings"
 import "../support/driver.neo"
 import "../support/runtime.neo"
 import "../../compiler/src/modules.neo"
@@ -13,8 +16,26 @@ effect fn rl_target(borrow tools:DvTools, borrow source:Arr u8 _, borrow triple:
   = let args=push(push(push(push(push(push(md_words(),"build"),tools.root),source),"--emit-llvm"),"--target"),triple) in
     let ir=nt_process(tools.compiler,args,dv_environment(md_words()),60000,67108864) in
     let a=dv_expect(ir.ok && ir.code==0,concat("--emit-llvm for ",triple," failed: ",nt_diagnostic(ir))) in
-    dv_expect(ru_contains(ir.output,concat("@ax_runtime_state = internal global [256 x i64] zeroinitializer, align ",alignment,"\n")),
+    dv_expect(ru_contains(ir.output,concat("@ax_runtime_state = internal global [257 x i64] zeroinitializer, align ",alignment,"\n")),
       concat("the runtime state of ",triple," is not aligned to ",alignment))
+
+fn rl_taken(word:i64) -> bool
+  = word>=256 && word<472 || word>=512 && word<728 || word>=768 && word<984 || word>=1024 && word<1240 || word>=1536 && word<1584
+fn rl_number(borrow text:Arr u8 _, at:i64) -> i64
+  = let start=if str_byte(text,at)==32 then at+1 else at in
+    loop(i=start,value=0) while str_byte(text,i)>=48 && str_byte(text,i)<=57 next(i+1,value*10+str_byte(text,i)-48) yield if i==start then -1 else value
+; The words that a source loads or stores by number and that are taken.
+fn rl_clashes(borrow name:Arr u8 _, borrow text:Arr u8 _) -> Arr u8 _
+  = let mark="(runtime_state()," in
+    loop(found=str_find_from(text,mark,0),out=tx_empty()) while found.present next(str_find_from(text,mark,found.value+1),
+      let word=rl_number(text,found.value+len(mark)) in
+      let direct=bytes_match_at(text,found.value-7,"ptr_add") in
+      if direct || !rl_taken(word) then out else concat(out," ",name,":",int_text(word))) yield out
+effect fn rl_words(borrow folder:Arr u8 _) -> unit
+  = let list=fs_list(folder) in
+    let clashes=loop(i=0,out=tx_empty()) while i<len(list.entries) next(i+1,check i>=0 && i<len(list.entries) in
+      let name=list.entries[i].name in if !bytes_match_at(name,len(name)-4,".neo") then out else concat(out,rl_clashes(name,fs_read(pt_join(folder,name)).value))) yield out in
+    dv_expect(list.ok && len(list.entries)>10 && len(clashes)==0,concat("runtime state words in use by the allocator or the thread pool:",clashes))
 
 effect fn main() -> unit
   = let tools=dv_tools() in let dir=dv_temp("runtime-layout") in let source=pt_join(dir,"zero.neo") in
@@ -22,4 +43,5 @@ effect fn main() -> unit
     let a=rl_target(tools,source,"x86_64-unknown-linux-gnu","4096") in
     let b=rl_target(tools,source,"aarch64-unknown-linux-gnu","16") in
     let c=rl_target(tools,source,"arm64-apple-darwin","16") in
+    let words=rl_words(pt_join(tools.root,"runtime")) in let words=rl_words(pt_join(tools.root,"stdlib")) in
     let cleaned=dv_clean(dir) in let shown=print_out("runtime layout OK\n") in noop()

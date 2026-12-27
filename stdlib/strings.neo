@@ -57,34 +57,44 @@ private fn str_search_step(borrow text:Arr u8 n,borrow pat:Arr u8 m,step:StrScan
     let start=loop(j=split) while j>step.known && str_byte(pat,j-1)==str_byte(text,pos+j-1) next(j-1) yield j in
     if start<=step.known then step with { found=true }
     else StrScan { pos=pos+period,known=overlap,found=false }
-private fn str_long_find(borrow text:Arr u8 n,borrow pat:Arr u8 m) -> i64
+private fn str_long_find(borrow text:Arr u8 n,borrow pat:Arr u8 m,start:i64) -> i64
   = let a=str_factor(pat,false) in let b=str_factor(pat,true) in
     let f=if a.split>b.split then a else b in let cut=f.split in
     let periodic=f.period<=m-cut && loop(i=0,ok=true) while ok && i<cut
       next(i+1,str_byte(pat,i)==str_byte(pat,i+f.period)) yield ok in
     let period=if periodic then f.period else (if cut>m-cut then cut else m-cut+1) in
     let overlap=if periodic then m-period else 0 in
-    loop(s=StrScan { pos=0,known=0,found=false }) while !s.found && s.pos<=n-m
+    loop(s=StrScan { pos=start,known=0,found=false }) while !s.found && s.pos<=n-m
       next(str_search_step(text,pat,s,cut,period,overlap)) yield if s.found then s.pos else -1
 
-fn str_find (text: Arr u8 n, needle: Arr u8 m) -> OptionInt
-  = let found = if m>n then -1 else if m==0 then 0 else
+; For 2 to 15 bytes: the next place where the first two bytes are right, eight
+; at a time. A mark above the lowest one of either byte can be wrong, so the
+; place may be too, and is compared in full.
+private inline fn str_zero_bytes(x:i64) -> i64 = bit_and(bit_and(wrapping_sub(x,72340172838076673),bit_xor(x,-1)),-9187201950435737472)
+private fn str_find_pair(borrow text:Arr u8 n,first:u8,second:u8,start:i64{start>=0}) -> i64
+  = let a=wrapping_mul(i64(first),72340172838076673) in let b=wrapping_mul(i64(second),72340172838076673) in
+    loop(i:i64{i>=0}=start,marks=0) while marks==0 && i<=n-9
+      next(i+8,bit_and(str_zero_bytes(bit_xor(byte_read_le(text,i,8),a)),str_zero_bytes(bit_xor(byte_read_le(text,i+1,8),b))))
+      yield if marks!=0 then i-8+count_trailing_zeros(marks)/8 else
+        loop(j:i64{j>=0}=i) while j<n-1 && (text[j]!=first || text[j+1]!=second) next(j+1) yield if j<n-1 then j else -1
+; The first place at or after `start` where the needle begins. It reads the text
+; where it is: searching on from a position never copies what is left.
+fn str_find_from (borrow text: Arr u8 n, borrow needle: Arr u8 m, start: i64) -> OptionInt
+  = let found = if start<0 || m>n-start then -1 else if m==0 then start else
+    check m>0 in
     if m>=16 then (
       ; Eliminate candidates before factoring a long needle. The first
       ; occurrence of its final byte is a lower bound on the match end.
-      if m<64 then (if bytes_match_at(text,0,needle) then 0 else str_long_find(text,needle)) else
-      let end=str_find_byte(text,needle[m-1],m-1) in
-      if end<0 then -1 else let start=end-m+1 in
-      if bytes_match_at(text,start,needle) then start else str_long_find(text,needle)) else
-    if m==1 then str_find_byte(text,needle[0],0) else
-    if m==4 then let word=byte_read_le(needle,0,4) in
-      loop (i:i64{i>=0}=0, position= -1) while position<0 && i<=n-4
-        next (i+1,if byte_read_le(text,i,4)==word then i else -1) yield position
-    else
-    loop (i:i64{i>=0} = 0, position = -1) while position < 0 && i <= n - m
-      next (let at = str_find_byte(text, needle[0], i) in if at < 0 then n else at + 1,
-        let at = str_find_byte(text, needle[0], i) in if at >= 0 && bytes_match_at(text, at, needle) then at else -1) yield position in
+      if m<64 then (if bytes_match_at(text,start,needle) then start else str_long_find(text,needle,start)) else
+      let last=start+m-1 in check last>=0 in
+      let end=str_find_byte(text,needle[m-1],last) in
+      if end<0 then -1 else let first=end-m+1 in
+      if bytes_match_at(text,first,needle) then first else str_long_find(text,needle,first)) else
+    if m==1 then str_find_byte(text,needle[0],start) else
+    loop (at=str_find_pair(text,needle[0],needle[1],start)) while at>=0 && at<=n-m && !bytes_match_at(text,at,needle)
+      next (let i=at+1 in check i>=0 in str_find_pair(text,needle[0],needle[1],i)) yield if at<=n-m then at else -1 in
     if found < 0 then none_int() else some_int(found)
+fn str_find (text: Arr u8 n, needle: Arr u8 m) -> OptionInt = str_find_from(text,needle,0)
 fn str_trim (text: Arr u8 n) -> Arr u8 _
   = let start = loop (i = 0) while i < n && (str_byte(text, i) == 32 || str_byte(text, i) == 9 || str_byte(text, i) == 10 || str_byte(text, i) == 13) next (i + 1) yield i in
     let end = loop (i = n) while i > start && (str_byte(text, i - 1) == 32 || str_byte(text, i - 1) == 9 || str_byte(text, i - 1) == 10 || str_byte(text, i - 1) == 13) next (i - 1) yield i in

@@ -143,6 +143,24 @@ stdout = "base64 ok\nbase64 bytes ok\ncrc32 ok\nsha256 f8bf858f45175d634683641bc
 timeout = 120
 
 [[test]]
+name = "stdlib-byte-search"
+file = "fixtures/byte_search.neo"
+stdout = "mismatches 0 matches 352243 bytes 12600891\n"
+timeout = 60
+
+[[test]]
+name = "stdlib-text-scan"
+file = "fixtures/text_scan.neo"
+stdout = "quote mismatches 0 find mismatches 0 edge 0\n"
+timeout = 60
+
+[[test]]
+name = "stdlib-process-shared"
+file = "fixtures/process_shared.neo"
+stdout = "made 1000 exit 7 slot kept clock ok\n"
+timeout = 60
+
+[[test]]
 name = "stdlib-native-together"
 file = "fixtures/native_together.neo"
 stdout = "e3XI6vm77KpfOVEgwDQuvAaTaE4e0EWI33Mh8R4Wku8= 749447840\n"

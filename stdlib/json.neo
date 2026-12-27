@@ -628,15 +628,22 @@ fn json_get_atom(value:Json,name:Arr u8 n) -> JsonAtom
       let kind=if c==110 then 1 else if c==116 || c==102 then 2 else if c==34 then 4 else if c==91 then 5 else if c==123 then 6 else 3 in
       json_atom_span(raw,start,end,kind)
 fn json_quote (borrow text: Arr u8 n) -> Arr u8 _
-  = let extra=sum(i in 0..n) if text[i]==u8(34) || text[i]==u8(92) then 1 else if text[i]<u8(32) then 5 else 0 in
-    let size=n+extra+2 in check size>=2 in let initial=arr(i in 0..size) if i==0 || i==size-1 then u8(34) else u8(0) in
-    loop(i=0,at=1,out=initial) while i<n next(i+1,
-      check i>=0 && i<n in let c=text[i] in at+(if c==u8(34) || c==u8(92) then 2 else if c<u8(32) then 6 else 1),
-      check i>=0 && i<n && at>=1 && at<len(out)-1 in let c=text[i] in
-      if c==u8(34) || c==u8(92) then check at+1<len(out) in set(set(out,at,u8(92)),at+1,c)
-      else if c<u8(32) then check at+5<len(out) in
-        set(set(set(set(set(set(out,at,u8(92)),at+1,u8(117)),at+2,u8(48)),at+3,u8(48)),at+4,json_hex_digit(i64(c)/16)),at+5,json_hex_digit(i64(c)%16))
-      else set(out,at,c)) yield out
+  = let first=json_plain_end(text,0) in if first>=n then concat("\"",text,"\"") else
+    let extra=loop(at=first,count=0) while at<n next(json_plain_end(text,at+1),
+      check at>=0 && at<n in count+(if text[at]<u8(32) then 5 else 1)) yield count in
+    let size=n+extra+2 in check size>=2 in let initial=arr(i in 0..size) u8(34) in
+    ; Copy up to the next byte to escape, then write its escape.
+    loop(i=0,stop=first,at=1,out=initial) while i<n next(
+      if stop<n then stop+1 else n,
+      if stop+1<n then json_plain_end(text,stop+1) else n,
+      at+(stop-i)+(if stop>=n then 0 else check stop>=0 && stop<n in if text[stop]<u8(32) then 6 else 2),
+      let copied=loop(k=i,to=at,out=out) while k<stop next(k+1,to+1,check k>=0 && k<n && to>=0 && to<len(out) in set(out,to,text[k])) yield out in
+      if stop>=n then copied else
+      check stop>=0 && stop<n in let c=text[stop] in let to=at+(stop-i) in
+      if c>=u8(32) then check to>=0 && to+1<len(copied) in set(set(copied,to,u8(92)),to+1,c)
+      else check to>=0 && to+5<len(copied) in
+        set(set(set(set(set(set(copied,to,u8(92)),to+1,u8(117)),to+2,u8(48)),to+3,u8(48)),to+4,json_hex_digit(i64(c)/16)),to+5,json_hex_digit(i64(c)%16)))
+      yield out
 fn json_hex_digit (value: i64) -> u8
   = let digits = "0123456789abcdef" in if value >= 0 && value < 16 then digits[value] else '0'
 fn json_compact (source: Arr u8 n) -> Arr u8 _

@@ -114,7 +114,7 @@ effect(process,fs) fn process_try_write(process:Process,bytes:Arr u8 n,offset:i6
   = let address=rt_handle_fd(process.token,10) in if address<0 then int_error(9,"invalid process owner",0) else
     if load_i64(ptr_from_i64(address),16)<0 then int_error(9,"process input is inherited",0) else
     if offset<0 || offset>n then int_error(22,"invalid write offset",0) else
-      let count=rt_send(load_i64(ptr_from_i64(address),16),ptr_add(data(bytes),offset),n-offset) in
+      let count=if !rt_hold_settle() then -1 else rt_send(load_i64(ptr_from_i64(address),16),ptr_add(data(bytes),offset),n-offset) in
       ; A full pipe is code 11 on every system (the system's own number for it
       ; is 11 on Linux and 35 on macOS), so a caller can tell it from a failure.
       if count<0 then let code=i64(load_i32(rt_errno(),0)) in int_error(if code==rt_again() then 11 else code,"child write failed",offset)

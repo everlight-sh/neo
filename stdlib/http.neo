@@ -8,7 +8,11 @@ fn http_path (request: Arr u8 n) -> Arr u8 _
     if !end.present then "" else let path = str_slice(rest, 0, end.value) in
       let query = str_find(path, "?") in if query.present then str_slice(path, 0, query.value) else path
 fn http_body (request: Arr u8 n) -> Arr u8 _
-  = let boundary = str_find(request, "\r\n\r\n") in if !boundary.present then "" else str_slice(request, boundary.value + 4, n)
+  ; It starts after the first empty line that is not the very first one.
+  = let start = loop (at = 0, start = -1) while start < 0 && at < n
+      next (let end = http_line_end(request, at) in if end < 0 then n else end + 2,
+        if at > 0 && http_line_end(request, at) == at then at + 2 else -1) yield start in
+    if start < 0 then "" else str_slice(request, start, n)
 fn http_response (status: i64, body: Arr u8 n, content_type: Arr u8 m) -> Arr u8 _
   = let reason = if status == 200 then "OK" else if status == 201 then "Created" else if status == 202 then "Accepted" else if status == 204 then "No Content"
       else if status == 400 then "Bad Request" else if status == 404 then "Not Found" else if status == 405 then "Method Not Allowed"
@@ -74,8 +78,8 @@ fn http_field_value(text:Arr u8 n) -> bool
       next(i+1,let byte=text[i] in byte=='\t' || byte>=' ' && byte!=u8(127)) yield valid
 fn http_lower (text: Arr u8 n) -> Arr u8 _
   = arr(i in 0..n) if text[i] >= 'A' && text[i] <= 'Z' then u8(i64(text[i]) + 32) else text[i]
-fn http_line_end (bytes: Arr u8 n, start: i64) -> i64
-  = let found = str_find(str_slice(bytes, start, n), "\r\n") in if found.present then start + found.value else -1
+fn http_line_end (borrow bytes: Arr u8 n, start: i64) -> i64
+  = let found = str_find_from(bytes, "\r\n", start) in if found.present then found.value else -1
 fn http_header_apply (state: HttpHeaderState, line: Arr u8 n) -> HttpHeaderState
   = let colon = str_find(line, ":") in if !colon.present || colon.value < 1 || !http_token(str_slice(line,0,colon.value)) || !http_field_value(str_slice(line,colon.value+1,n)) then state with { valid = false } else
     let key = http_lower(str_slice(line, 0, colon.value)) in let value = str_trim(str_slice(line, colon.value + 1, n)) in

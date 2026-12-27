@@ -1,0 +1,19 @@
+; json_quote and str_find_from against plain versions that take one byte at a
+; time: every length, start and place in an eight-byte step.
+import "std:json"
+import "std:strings"
+import "std:io"
+fn slow(borrow t:Arr u8 n) -> Arr u8 _
+  = loop(i=0,o="\"") while i<n next(i+1,check i>=0 && i<n in let c=t[i] in
+      if c==u8(34) || c==u8(92) then concat(o,"\\",str_slice(t,i,i+1)) else if c<u8(32) then concat(o,"\\u00",str_slice("0123456789abcdef",i64(c)/16,i64(c)/16+1),str_slice("0123456789abcdef",i64(c)%16,i64(c)%16+1)) else concat(o,str_slice(t,i,i+1))) yield concat(o,"\"")
+fn text(seed:i64,size:i64,kind:i64) -> Arr u8 _
+  = check size>=0 in arr(i in 0..size) let r=bit_and(wrapping_mul(seed*131+i*7919+17,2862933555777941757)/1048576,255) in
+      if kind==0 then u8(r) else if kind==1 then (if r<20 then u8(34) else if r<40 then u8(10) else if r<60 then u8(92) else u8(97+r%20)) else u8(if r==7 then 31 else 32+r%2)
+fn naive(borrow t:Arr u8 n,borrow p:Arr u8 m,start:i64) -> i64
+  = if start<0 then -1 else loop(i=start,found= -1) while found<0 && i<=n-m next(i+1,if bytes_match_at(t,i,p) then i else -1) yield found
+effect fn main() -> unit
+  = let quotes=sum(k in 0..3) sum(size in 0..80) sum(seed in 0..40) let t=text(seed,size,k) in if str_equal(json_quote(t),slow(t)) then 0 else 1 in
+    let finds=sum(m in 0..70) sum(seed in 0..12) sum(start in 0..40) let t=text(seed,160,2) in let at=(seed*13+m)%80 in let p=str_slice(t,at,at+m) in
+      let got=str_find_from(t,p,start*3) in if (if got.present then got.value else -1)==naive(t,p,start*3) then 0 else 1 in
+    let edge=(if str_find_from("abc","",3).value==3 then 0 else 1)+(if str_find_from("abc","",4).present then 1 else 0)+(if str_find_from("abc","a",-1).present then 1 else 0) in
+    let shown=print_out(concat("quote mismatches ",int_text(quotes)," find mismatches ",int_text(finds)," edge ",int_text(edge),"\n")) in noop()

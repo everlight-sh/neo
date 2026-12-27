@@ -1,11 +1,11 @@
 ; http_smoke.py: examples/http.neo with 4 workers on the default backend
-; (io_uring on x86_64 Linux, epoll on ARM64), 4 workers on epoll, and 1
+; (io_uring), 4 workers on epoll, and 1
 ; worker: endpoints and keep-alive framing against the reference stencil
 ; checksums, 100 concurrent requests, 512 simultaneous connections, slow
 ; readers, a fragmented POST with a pipelined GET, 512 pipelined requests,
 ; ready-batch close and slot compaction, backpressure, refused body framing, a
 ; fragmented chunked request, then bench/http/protocol_test.neo, the worker
-; count and whether an io_uring ring is open (only on the default x86_64 backend).
+; count and whether an io_uring ring is open (only on the default backend).
 import "std:arena"
 import "std:fs"
 import "std:io"
@@ -305,7 +305,7 @@ effect fn hs_workers(server:Process, workers:i64, uring:bool) -> Arr u8 _
       ring==uring,concat("io_uring ring open: ",if ring then "yes" else "no",", expected ",if uring then "yes" else "no","\n"))
 
 ; backend 0: the default, 1: epoll. uring says whether the default is io_uring
-; (x86_64 Linux; rt_uring_default is false on ARM64, which serves with epoll).
+; (Linux).
 effect fn hs_run(borrow binary:Arr u8 _, borrow protocol:Arr u8 _, workers:i64, backend:i64, uring:bool) -> unit
   = let port=nw_port() in
     let threads=concat("NEO_THREADS=",int_text(workers)) in
@@ -337,6 +337,6 @@ effect fn main() -> unit
     let binary=pt_join(dir,"http") in let protocol=pt_join(dir,"protocol-test") in
     let a=dv_build(tools,pt_join(tools.here,"../../examples/http.neo"),binary,md_words()) in
     let b=dv_build(tools,pt_join(tools.here,"../../bench/http/protocol_test.neo"),protocol,md_words()) in
-    let uring=str_starts(tools.target,"x86_64") in
+    let uring=nw_contains(tools.target,"linux") in
     let c=hs_run(binary,protocol,4,0,uring) in let d=hs_run(binary,protocol,4,1,uring) in let e=hs_run(binary,protocol,1,0,uring) in
     dv_clean(dir)

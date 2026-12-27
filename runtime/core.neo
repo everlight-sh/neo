@@ -390,6 +390,7 @@ effect fn rt_fork () -> i64
     let parent = if pid > 0 then store_i64(runtime_state(), 1816, 1) else noop() in
     if pid != 0 then pid else
       let signal_mask=if load_i64(runtime_state(),1728)==0 then 0 else rt_signal_mask(rt_signal_restore_mode(),ptr_add(runtime_state(),1736),null()) in
+      let pipe=rt_unblock_signals(if load_i64(runtime_state(),736)>0 then 4096 else 0) in
       let slab = memset(ptr_add(runtime_state(), 24), i32(0), 16) in
       let events=load_ptr(runtime_state(),1856) in
       ; Word 1848 is the context of std:http_context's serve_with: its workers are forks.
@@ -596,7 +597,10 @@ effect fn rt_cloexec(fd:i64) -> i64
 ; A negative stdio or stderr leaves the child's descriptors 0 and 1, or 2,
 ; as inherited from this process. While a signal monitor holds SIGINT and
 ; SIGTERM blocked (std:signals, HTTP shutdown; fd+1@1728) the child unblocks
-; them before exec; the rest of the signal mask is inherited.
+; them before exec, and SIGPIPE while an HTTP worker blocks that (736, see
+; rt_send_image); the rest of the signal mask is inherited.
+effect fn rt_unblock_signals(set:i64) -> i64
+  = if set==0 then 0 else let mask=stack_alloc(8) in let filled=store_i64(mask,0,set) in rt_signal_mask(rt_signal_unblock_mode(),mask,null())
 effect fn rt_spawn_exec(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64) -> i64
   = rt_spawn_exec_in(path,argv,envp,stdio,stderr,null(),0)
 ; As rt_spawn_exec. A directory that is not null becomes the child's working
@@ -604,8 +608,7 @@ effect fn rt_spawn_exec(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64) -> i64
 ; group. Either failing ends the child with exit 127, as a failed exec does.
 effect fn rt_spawn_exec_in(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64,directory:ptr,group:i64) -> i64
   = let pid=rt_result(rt_spawn_clone()) in if pid!=0 then pid else
-    let unblocked=if load_i64(runtime_state(),1728)==0 then 0 else
-      let mask=stack_alloc(8) in let set=store_i64(mask,0,16386) in rt_signal_mask(rt_signal_unblock_mode(),mask,null()) in
+    let unblocked=rt_unblock_signals((if load_i64(runtime_state(),1728)==0 then 0 else 16386)+(if load_i64(runtime_state(),736)>0 then 4096 else 0)) in
     let grouped=if group==0 then 0 else rt_setpgid(0,0) in
     let moved=if directory==null() then 0 else rt_chdir(directory) in
     let input=if stdio<0 then 0 else rt_dup_stdio(stdio,0) in let output=if stdio<0 then 0 else rt_dup_stdio(stdio,1) in
