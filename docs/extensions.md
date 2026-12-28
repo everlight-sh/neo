@@ -47,7 +47,7 @@ the projects that depend on it. Naming a `.neo` file always uses Neo's own:
 | Command | Without such an extension | With `web` |
 |---|---|---|
 | `neo dev` | rebuild and restart the program on every change | the same for the site, and refresh the browser |
-| `neo build` | build the entry of `neo.toml` | build the site into `.neokit/build/server` |
+| `neo build` | build the entry of `neo.toml` | build the site into `.web/build/server` |
 | `neo build src/tool.neo` | build that file | build that file |
 
 If two extensions claim one of them, Neo asks for a choice in `neo.toml`:
