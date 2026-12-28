@@ -25,7 +25,7 @@ toolchain_archive=
 toolchain_version=19.1.7-1
 toolchain_linux_x86_64=fbd356b14a7f55170f930e9312fa30161afe12c08b6e319d0b843c9d75ae3553
 toolchain_linux_arm64=6abe2811032d05f907db3dad7b3e31e5d614a575426a5047cbfc3ae960471828
-toolchain_darwin_arm64=@darwin-arm64@
+toolchain_darwin_arm64=819af988ed39c27125fd73d532dfb968133dbf807ab5fff0b00cb400651122af
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'neo install: %s\n' "$*" >&2; exit 1; }
