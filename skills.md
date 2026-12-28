@@ -1,17 +1,18 @@
 # Writing Neo: a skill for coding agents
 
 Neo is a language designed to be written by models. The compiler proves every
-array index, division and range before the program runs, and reports what it
-cannot prove as JSON. Work in a loop: write, check, fix, build. This file is the
+array index, division and range before the program runs, and can report what
+it cannot prove as JSON. Work in a loop: write, check, fix, build. This file is the
 whole skill; the full rules are in `docs/language-v01.md`.
 
 ## The loop
 
 1. Write small functions with types and refinements on their inputs.
-2. Run `neo check file.neo`. It prints JSON with one entry per proof obligation.
-   A file without `main` is a library: check it with `neo check --library file.neo`.
-3. For every obligation whose `status` is `"unproven"`, apply one of its `fixes`
-   and check again. Repeat until `"ok": true`.
+2. Run `neo check file.neo --diagnostic-format json`. It prints the first error
+   it finds, or `{"ok":true,"errors":[]}`. A file without `main` is a library:
+   add `--library`.
+3. For an error whose `kind` is `"unproven"`, apply one of its `fixes`; for any
+   other, correct what `msg` says at `pos`. Check again until `"ok"` is `true`.
 4. Build and run: `neo build file.neo -o app && ./app`, or `neo run file.neo`.
 
 Never silence an unproven obligation by guessing. The compiler will not insert a
@@ -21,30 +22,33 @@ runtime check for you; an unproven index or division is a compile error.
 
 ```json
 {
-  "fn": "at",
-  "node": "0d1e7a0fe59c",
-  "pos": [1, 42],
-  "kind": "bounds",
-  "goal": "0 <= i && i < len(a)",
-  "status": "unproven",
-  "counterexample": { "i": -1, "n": 0 },
-  "fixes": [
-    "guard: if 0 <= i && i < len(a) then … else …",
-    "check 0 <= i && i < len(a) in …",
-    "refine the index parameter, e.g. i : i64{0 <= i, i < n}"
-  ]
+  "ok": false,
+  "errors": [{
+    "kind": "unproven",
+    "file": "at.neo",
+    "pos": [1, 42],
+    "msg": "bounds",
+    "goal": "0 <= i && i < len(a)",
+    "counterexample": { "i": -1 },
+    "fixes": [
+      "guard: if 0 <= i && i < len(a) then ... else ...",
+      "check 0 <= i && i < len(a) in ...",
+      "refine the index parameter, e.g. i:i64{0<=i,i<n}"
+    ]
+  }]
 }
 ```
 
-- `kind`: `bounds` (array index), `division` (non-zero divisor), `range`,
-  `precondition` (a caller must prove a callee's refinement), `invariant` (a loop
-  state refinement, initially and preserved), `check` (an explicit runtime check).
-- `goal`: what must hold at `pos` (line, column). `counterexample`: values that
-  break it under what the compiler knows.
-- `node`: a content hash of the expression. It does not change when you rename
-  variables, so use it to track the same obligation across edits.
-- `status`: `proven`, `checked` (kept as a runtime check because you wrote
-  `check`), or `unproven` (a compile error).
+- `kind`: `unproven` (a proof failed), `source` (syntax, imports and names),
+  `type` or `unsupported`. Only a failed proof has a goal and fixes.
+- `msg`, for a failed proof: `bounds` (array index), `division` (non-zero
+  divisor), `range`, `precondition` (a caller must prove a callee's refinement),
+  `invariant` (a loop state refinement, initially and preserved) or
+  `postcondition` (the result's refinement).
+- `goal`: what must hold at `pos` (line, column). `i < n with i := 7` means that
+  7 is passed for the callee's `i`.
+- `counterexample`: values that break the goal under what the compiler knows. It
+  is left out when no small ones were found, so their absence proves nothing.
 
 Pick the fix that matches intent:
 

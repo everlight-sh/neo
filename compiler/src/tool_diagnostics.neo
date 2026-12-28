@@ -6,17 +6,25 @@ import "modules.neo"
 import "text.neo"
 
 fn td_pos(value:i64) -> i64 = if value<1 then 1 else value
+; What a failed proof adds: its goal, values that break it, and the fixes.
+fn td_why(borrow why:Arr Arr u8 _ _, json:bool) -> Arr u8 _
+  = if len(why)<2 then "" else let example=md_word(why,1) in
+    let start=if json then concat(",\"goal\":",json_quote(md_word(why,0)),if len(example)>0 then concat(",\"counterexample\":",example) else "",",\"fixes\":[")
+      else concat("  goal: ",md_word(why,0),"\n",if len(example)>0 then concat("  breaks with: ",example,"\n") else "") in
+    let fixes=loop (i=2, out=start) while i<len(why)
+      next (i+1,concat(out,if !json then "  fix: " else if i>2 then "," else "",if json then json_quote(md_word(why,i)) else concat(md_word(why,i),"\n"))) yield out in
+    if json then concat(fixes,"]") else fixes
 effect(fs) fn td_error(borrow format:Arr u8 _, borrow fallback:Arr u8 _, borrow kind:Arr u8 _,
-                       borrow file:Arr u8 _, line:i64, column:i64, borrow message:Arr u8 _) -> IntResult
+                       borrow file:Arr u8 _, line:i64, column:i64, borrow message:Arr u8 _, borrow why:Arr Arr u8 _ _) -> IntResult
   = if tx_equal(format,"json") then print_out(concat("{\"ok\":false,\"errors\":[{\"kind\":",json_quote(kind),
       ",\"file\":",json_quote(file),",\"pos\":[",int_text(td_pos(line)),",",int_text(td_pos(column)),
-      "],\"msg\":",json_quote(message),"}]}\n"))
+      "],\"msg\":",json_quote(message),td_why(why,true),"}]}\n"))
     else if tx_equal(format,"human") then print_out(concat(file,":",int_text(td_pos(line)),":",int_text(td_pos(column)),
-      ": error[",kind,"]: ",message,"\n"))
+      ": error[",kind,"]: ",message,"\n",td_why(why,false)))
     else print_out(fallback)
 
 effect(fs) fn td_modules(borrow m:Mods, borrow format:Arr u8 _) -> IntResult
-  = td_error(format,md_dump(m),"source",m.efile,m.eline,m.ecol,m.err)
+  = td_error(format,md_dump(m),"source",m.efile,m.eline,m.ecol,m.err,md_words())
 
 effect(fs) fn td_check(borrow m:Mods, borrow report:TcReport, borrow format:Arr u8 _) -> IntResult
   = let ty=report.result.value.ty in
@@ -25,4 +33,4 @@ effect(fs) fn td_check(borrow m:Mods, borrow report:TcReport, borrow format:Arr 
     else let n=md_node(m,report.result.at) in
     let path=if report.module<0 then m.entry else md_path(m,report.module) in
     td_error(format,tc_dump(m,report),if ty== -1 then "unsupported" else if ty== -2 then "unproven" else "type",
-      path,n.line,n.col,report.result.message)
+      path,n.line,n.col,report.result.message,report.result.why)

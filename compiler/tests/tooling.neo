@@ -201,11 +201,27 @@ effect fn tl_graph(borrow t:TlTools) -> unit
     let count=len(json_object_keys(graph)) in let briefed=json_int(tl_at(brief,"nodes")) in let counted=json_int(tl_at(full,"nodes")) in
     dv_expect(briefed.ok && counted.ok && briefed.value==count && counted.value==count && len(nodes)>0,"the graph's node counts disagree")
 
+; A failed proof in JSON: the goal, values that break it, and fixes. fields:
+; the program's file, its text, the goal and the counterexample.
+effect fn tl_unproven(borrow t:TlTools, borrow text:Arr u8 _, borrow goal:Arr u8 _, borrow example:Arr u8 _) -> unit
+  = let file=pt_join(t.dir,"unproven.neo") in let a=ru_write(file,text) in
+    let run=tg_run(t.dir,t.tools.compiler,push(tg_a4("check","--library",file,"--diagnostic-format"),"json"),nt_extend(md_words(),t.environment,0),"",-1) in
+    let error=json_array_get(tl_at(tl_json(run.output),"errors"),0).value in
+    let same=dv_expect(tx_equal(tl_text(tl_at(error,"goal")),goal) && tx_equal(tl_at(error,"counterexample").raw,example) &&
+      len(tl_at(error,"fixes").raw)>4,concat("check --diagnostic-format json printed ",tx_repr(tg_clip(run.output,600),true))) in noop()
+effect fn tl_unproven_cases(borrow t:TlTools) -> unit
+  = let a=tl_unproven(t,"fn at(a:Arr i64 n,i:i64{i>=0}) -> i64 = a[i+1]\n","0 <= i + 1 && i + 1 < len(a)","{\"i + 1\":1,\"len(a)\":0,\"n\":0,\"i\":0}") in
+    let b=tl_unproven(t,"fn dv(a:i64,b:i64{b>=0}) -> i64 = a/b\n","b != 0","{\"b\":0}") in
+    let c=tl_unproven(t,"fn at(a:Arr i64 n,i:i64{0<=i,i<n}) -> i64 = a[i]\nfn m() -> i64 = at(arr(k in 0..4) k*k,7)\n","i < n with i := 7","{\"i\":7,\"n\":4}") in
+    let d=tl_unproven(t,"fn f(n:i64) -> Arr i64 _ = arr(i in 0..n) i\n","0 <= n","{\"n\":-1}") in
+    let e=tl_unproven(t,"fn f(n:i64) -> i64{result>0} = n*2\n","result > 0","{\"result\":0,\"n\":0}") in noop()
+
 ; Driver commands.
 effect fn tl_driver(borrow t:TlTools) -> unit
   = let library=pt_join(t.dir,"library.neo") in let a=ru_write(library,"fn answer() -> i64 = 42\n") in
     let checked=tl_json(tl_ok(t,push(tg_a4("check","--library",library,"--diagnostic-format"),"json"),md_words())) in
     let b=dv_expect(tx_equal(tl_at(checked,"ok").raw,"true"),"check --library --diagnostic-format json is not ok") in
+    let explained=tl_unproven_cases(t) in
     let main=pt_join(t.dir,"arguments.neo") in
     let c=ru_write(main,"import \"std:io\"\neffect fn main() -> Arr u8 _ = cli_arg(1).value\n") in
     let ran=tl_ok(t,push(tg_a4("run","--dev",main,"--"),"argument with spaces"),

@@ -1,12 +1,15 @@
 ; Semantic checking over the loaded AST. Positive types are AST kinds.
 ; Zero denotes a type error, -1 an unsupported case, and -2 a failed proof.
 import "std:strings"
+import "std:json"
 import "text.neo"
 import "lex.neo"
 import "ast.neo"
 import "dump.neo"
 import "modules.neo"
 import "linear.neo"
+import "model.neo"
+import "source.neo"
 import "effects.neo"
 import "intrinsics.neo"
 import "tool_type.neo"
@@ -16,16 +19,18 @@ import "tool_type.neo"
 ; Boolean values retain the constraints guaranteed when true or false.
 type TcValue = { ty:i64, elem:i64, record:i64, origin:i64, name:Arr u8 _, term:Arr i64 _, inner:Arr Arr i64 _ _,
                  yes:TlFormula, no:TlFormula, known:TlFormula }
-type TcResult = { value:TcValue, at:i64, message:Arr u8 _ }
+; A failed proof explains itself in why: the goal as source text, values that
+; break it as a JSON object (empty when none were found), then the fixes.
+type TcResult = { value:TcValue, at:i64, message:Arr u8 _, why:Arr Arr u8 _ _ }
 type TcReport = { result:TcResult, module:i64 }
 type TcBinding = { name:i64, value:TcValue }
 type TcEnv = { bindings:Arr TcBinding _, facts:TlFormula, effectful:bool, pure:bool, allowed:i64, required:Arr i64 _, trusted:bool, allow_unproven:bool, module:i64 }
 
 fn tc_value(ty:i64) -> TcValue = TcValue { ty=ty, elem=0, record=-1, origin=-1, name=tx_empty(), term=tx_ints(), inner=tl_rows(),
                                         yes=tl_true(), no=tl_true(), known=tl_true() }
-fn tc_success(value:TcValue) -> TcResult = TcResult { value=value, at=-1, message=tx_empty() }
+fn tc_success(value:TcValue) -> TcResult = TcResult { value=value, at=-1, message=tx_empty(), why=md_words() }
 fn tc_type(ty:i64) -> TcResult = tc_success(tc_value(ty))
-fn tc_problem(ty:i64, at:i64, borrow message:Arr u8 _) -> TcResult = TcResult { value=tc_value(ty), at=at, message=message }
+fn tc_problem(ty:i64, at:i64, borrow message:Arr u8 _) -> TcResult = TcResult { value=tc_value(ty), at=at, message=message, why=md_words() }
 fn tc_error(at:i64, borrow message:Arr u8 _) -> TcResult = tc_problem(0,at,message)
 fn tc_unsupported(at:i64, borrow message:Arr u8 _) -> TcResult = tc_problem(-1,at,message)
 fn tc_proof(allow_unproven:bool, at:i64, status:i64, borrow obligation:Arr u8 _, good:TcResult) -> TcResult
@@ -118,6 +123,69 @@ fn tc_condition(borrow a:Arr i64 _, borrow b:Arr i64 _, op:i64) -> TcValue
     tc_value(n_t_bool()) with {
       yes=if op==6 then equal else if op==7 then unequal else if op==8 then le else if op==9 then ge else if op==22 then less else greater,
       no=if op==6 then unequal else if op==7 then equal else if op==8 then greater else if op==9 then less else if op==22 then ge else le }
+
+; ---- explaining a failed proof. Nothing here runs while proofs succeed.
+type TcShown = { name:Arr u8 _, term:Arr i64 _ }
+type TcExample = { text:Arr u8 _, names:Arr Arr u8 _ _ }
+fn tc_example_add(move e:TcExample, borrow model:Model, borrow name:Arr u8 _, borrow term:Arr i64 _) -> TcExample
+  = let value=mo_value(model,term) in
+    if !value.ok || len(name)==0 || lx_digit(tx_byte(name,0)) || str_starts(name,"__") || tc_has_word(e.names,name) then e else
+    TcExample { text=concat(e.text,if len(e.names)>0 then ",\"" else "\"",name,"\":",int_text(value.value)), names=push(e.names,name) }
+fn tc_words_with(move words:Arr Arr u8 _ _, borrow more:Arr Arr u8 _ _) -> Arr Arr u8 _ _
+  = loop (i=0, out=words) while i<len(more) next (i+1,push(out,md_word(more,i))) yield out
+fn tc_has_word(borrow words:Arr Arr u8 _ _, borrow word:Arr u8 _) -> bool
+  = loop (i=0, found=false) while !found && i<len(words) next (i+1,tx_equal(md_word(words,i),word)) yield found
+; The operands of the goal first, then the names in scope that take part.
+fn tc_example(borrow m:Mods, borrow env:TcEnv, borrow model:Model, borrow shown:Arr TcShown _) -> Arr u8 _
+  = if !model.ok then tx_empty() else
+    let named=loop (i:i64{i>=0}=0, e=TcExample { text=tx_empty(), names=md_words() }) while i<len(shown)
+      next (i+1,let s=shown[i] in tc_example_add(e,model,s.name,s.term)) yield e in
+    let all=loop (i=len(env.bindings)-1, e=named) while i>=0 && len(e.names)<10
+      next (i-1,let b=tc_binding(env,i) in let v=b.value in
+        if (v.ty!=n_t_i64() && v.ty!=n_t_arr()) || !tl_touches(v.term,model.symbols) then e else
+        let name=so_name(m,b.name) in tc_example_add(e,model,if v.ty==n_t_arr() then concat("len(",name,")") else name,v.term)) yield e in
+    concat("{",all.text,"}")
+fn tc_explain(borrow m:Mods, move result:TcResult, borrow env:TcEnv, borrow opposite:TlFormula, borrow goal:Arr u8 _,
+              borrow shown:Arr TcShown _, borrow fixes:Arr Arr u8 _ _) -> TcResult
+  = if result.value.ty!=-2 then result else
+    result with { why=tc_words_with(push(push(md_words(),goal),tc_example(m,env,mo_breaks(env.facts,opposite),shown)),fixes) }
+fn tc_shown_none() -> Arr TcShown _ = arr(i in 0..0) TcShown { name=tx_empty(), term=tx_ints() }
+fn tc_fixes(borrow a:Arr u8 _, borrow b:Arr u8 _, borrow c:Arr u8 _) -> Arr Arr u8 _ _ = push(push(push(md_words(),a),b),c)
+fn tc_explain_bounds(borrow m:Mods, move result:TcResult, borrow env:TcEnv, array:i64, at:i64, borrow size:Arr i64 _, borrow index:Arr i64 _) -> TcResult
+  = if result.value.ty!=-2 then result else
+    let i=so_expr(m,at) in let length=concat("len(",so_expr(m,array),")") in let goal=concat(if md_node(m,at).kind==n_num() then "" else concat("0 <= ",i," && "),i," < ",length) in
+    let shown=push(push(tc_shown_none(),TcShown { name=i, term=index }),TcShown { name=length, term=size }) in
+    tc_explain(m,result,env,tl_or(tl_atom(tl_add(index,tl_constant(1))),tl_atom(tl_sub(size,index))),goal,shown,
+      tc_fixes(concat("guard: if ",goal," then ... else ..."),concat("check ",goal," in ..."),"refine the index parameter, e.g. i:i64{0<=i,i<n}"))
+fn tc_explain_divisor(borrow m:Mods, move result:TcResult, borrow env:TcEnv, at:i64, borrow divisor:Arr i64 _) -> TcResult
+  = if result.value.ty!=-2 then result else
+    let d=so_expr(m,at) in let goal=concat(d," != 0") in
+    tc_explain(m,result,env,tc_condition(divisor,tl_constant(0),6).yes,goal,push(tc_shown_none(),TcShown { name=d, term=divisor }),
+      tc_fixes(concat("guard: if ",goal," then ... else ..."),concat("check ",goal," in ..."),"refine the divisor's parameter, e.g. d:i64{d>0}"))
+fn tc_explain_range(borrow m:Mods, move result:TcResult, borrow env:TcEnv, n:Node, borrow low:Arr i64 _, borrow high:Arr i64 _) -> TcResult
+  = if result.value.ty!=-2 then result else
+    let lo=so_expr(m,n.b) in let hi=so_expr(m,n.c) in let goal=concat(lo," <= ",hi) in
+    tc_explain(m,result,env,tl_atom(tl_add(tl_sub(high,low),tl_constant(1))),goal,
+      push(push(tc_shown_none(),TcShown { name=lo, term=low }),TcShown { name=hi, term=high }),
+      tc_fixes(concat("guard: if ",goal," then ... else ..."),concat("check ",goal," in ..."),"refine the parameter the range uses, e.g. n:i64{n>=0}"))
+; The variables and lengths a refinement mentions, with their values here.
+fn tc_mentioned(borrow m:Mods, borrow env:TcEnv, id:i64, move out:Arr TcShown _) -> Arr TcShown _
+  = let n=md_node(m,id) in
+    if n.kind==n_bin() then tc_mentioned(m,env,n.c,tc_mentioned(m,env,n.b,out))
+    else if n.kind==n_un() then tc_mentioned(m,env,n.b,out)
+    else if n.kind==n_var() || n.kind==n_len() then
+      let v=tc_lookup(m,env,if n.kind==n_len() then md_node(m,n.a).a else n.a) in
+      if v.ty==n_t_i64() || v.ty==n_t_arr() then push(out,TcShown { name=so_expr(m,id), term=v.term }) else out
+    else out
+fn tc_explain_contract(borrow m:Mods, move result:TcResult, borrow env:TcEnv, id:i64, site:i64, name:i64, borrow kind:Arr u8 _, borrow opposite:TlFormula) -> TcResult
+  = if result.value.ty!=-2 then result else
+    let predicate=so_expr(m,id) in let holder=if name<0 then tx_empty() else so_name(m,name) in
+    let given=if site<0 || name<0 then tx_empty() else so_expr(m,site) in
+    let goal=if len(given)==0 || tx_equal(given,holder) then predicate else concat(predicate," with ",holder," := ",given) in
+    tc_explain(m,result,env,opposite,goal,tc_mentioned(m,env,id,tc_shown_none()),
+      if tx_equal(kind,"invariant") then tc_fixes("initial value: refine the parameters it depends on, or enter the loop only where it holds","next value: add the condition to while, or stop one step earlier","weaken the refinement of the loop state")
+      else if tx_equal(kind,"postcondition") then tc_fixes("return a value for which it holds on every path","refine the parameters the result is computed from","weaken the result's refinement")
+      else tc_fixes("guard the call with if ... then ... else ...","check it before the call: check ... in ...","give the caller's own parameter the same refinement"))
 
 fn tc_same_term(borrow a:Arr i64 _, borrow b:Arr i64 _) -> bool
   = len(a)>0 && len(a)==len(b) &&
@@ -313,7 +381,7 @@ fn tc_array_builtin(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, at:i6
       let fits=tc_value_fits(proof_env.facts,value,expected) in
       if fits==0 then tc_error(ast_list_at(m.ast,n.b,2),concat("set: value has type ",tc_show(value),", expected ",tc_show(expected)))
       else if fits<0 then tc_unsupported(at,"set element length proof exceeds the current checker")
-      else tc_bounds(proof_env,at,second.term,first.term,tc_success(first)) in
+      else tc_explain_bounds(m,tc_bounds(proof_env,at,second.term,first.term,tc_success(first)),proof_env,ast_list_at(m.ast,n.b,0),ast_list_at(m.ast,n.b,1),first.term,second.term) in
     tc_known(result,args.known)
 
 ; sort_small(values, from, to): the array with values[from..to) in order. The
@@ -381,7 +449,7 @@ fn tc_call_user(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, at:i64, n
     if ret.value.ty<=0 then ret else
     let value=tc_fresh_result(ret.value,at) in
     if ast_list_len(m.ast,f.e)==0 then tc_known(tc_success(value),args.known) else
-    let post=tc_contracts(m,fns,tc_bind(sub.env,m.result,value),f.e,0,-1,"postcondition") in
+    let post=tc_contracts(m,fns,tc_bind(sub.env,m.result,value),f.e,0,-1,-1,"postcondition") in
     if post.result.value.ty<=0 then post.result else tc_known(tc_success(value with { known=post.env.facts }),args.known)
 
 fn tc_fresh_result(borrow value:TcValue, at:i64) -> TcValue
@@ -633,7 +701,7 @@ fn tc_range(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, id:i64, n:Nod
       ; terms from outside the comprehension, which are stable across rows.
       let array=tc_array_of(value.value,span) in
       let inner=arr(i in 0..len(array.inner)) tc_uniform_size(env,tl_row(array.inner,i)) in
-      tc_known(tc_proof(env.allow_unproven,id,tl_entails(env.facts,tl_scaled(span,-1)),"range",tc_success(array with { inner=inner })),known)
+      tc_known(tc_explain_range(m,tc_proof(env.allow_unproven,id,tl_entails(env.facts,tl_scaled(span,-1)),"range",tc_success(array with { inner=inner })),env,n,lo.value.term,hi.value.term),known)
 
 fn tc_infer(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, id:i64) -> TcResult
   = let n=md_node(m,id) in let kind=n.kind in
@@ -655,7 +723,8 @@ fn tc_infer(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, id:i64) -> Tc
       let carried=tc_carried(right.value.known) in
       let operand=if (n.a!=10 && n.a!=11) || tl_is_true(carried) then right.value else
         right.value with { yes=tl_and(carried,right.value.yes), no=tl_and(carried,right.value.no) } in
-      tc_known(tc_binary(tc_assume(env,known),id,n.a,left.value,operand),known)
+      let assumed=tc_assume(env,known) in
+      tc_known(tc_explain_divisor(m,tc_binary(assumed,id,n.a,left.value,operand),assumed,n.c,operand.term),known)
     else if kind==n_un() || kind==n_cast() then
       let value=tc_infer(m,fns,env,n.b) in if value.value.ty<=0 then value
       else tc_known(if kind==n_un() then tc_unary(id,n.a,value.value) else tc_cast(id,value.value,md_node(m,n.a).kind),value.value.known)
@@ -682,7 +751,8 @@ fn tc_infer(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, id:i64) -> Tc
       else if index.value.ty!=n_t_i64() then tc_error(n.b,"index must be i64")
       else let value=tc_fresh_result(tc_element(array.value),id) in
       let known=tl_and(array.value.known,index.value.known) in
-      tc_known(tc_bounds(tc_assume(env,known),id,index.value.term,array.value.term,tc_success(value)),known)
+      let assumed=tc_assume(env,known) in
+      tc_known(tc_explain_bounds(m,tc_bounds(assumed,id,index.value.term,array.value.term,tc_success(value)),assumed,n.a,n.b,array.value.term,index.value.term),known)
     else if kind==n_arrc() || kind==n_sum() then tc_range(m,fns,env,id,n)
     else if kind==n_loop() then tc_loop(m,fns,env,id,n)
     else if kind==n_reclit() || kind==n_field() || kind==n_with() then tc_record_expr(m,fns,env,id,n)
@@ -725,7 +795,7 @@ fn tc_contract_syntax(borrow m:Mods, borrow env:TcEnv, id:i64) -> bool
     else false
 
 ; Mode 0 assumes a predicate, 1 proves it, and 2 validates its type only.
-fn tc_contract_step(borrow m:Mods, borrow fns:Arr i64 _, move context:TcContext, id:i64, mode:i64, site:i64, borrow kind:Arr u8 _) -> TcContext
+fn tc_contract_step(borrow m:Mods, borrow fns:Arr i64 _, move context:TcContext, id:i64, mode:i64, site:i64, name:i64, borrow kind:Arr u8 _) -> TcContext
   = if !tc_contract_syntax(m,context.env,id) then context with { result=tc_unsupported(if site<0 then id else site,"refinement outside the affine subset") }
     else let predicate=tc_infer(m,fns,context.env with { pure=true },id) in
     if predicate.value.ty<=0 then context with { result=predicate }
@@ -733,21 +803,21 @@ fn tc_contract_step(borrow m:Mods, borrow fns:Arr i64 _, move context:TcContext,
       context with { result=tc_error(id,if tx_equal(kind,"postcondition") then "return refinement must be bool"
         else if tx_equal(kind,"invariant") then "invariant must be bool" else "refinement must be bool") }
     else if mode==0 then context with { env=tc_assume(context.env,predicate.value.yes) }
-    else if mode==1 then context with { result=tc_proof(context.env.allow_unproven,if site<0 then id else site,
+    else if mode==1 then context with { result=tc_explain_contract(m,tc_proof(context.env.allow_unproven,if site<0 then id else site,
       tl_entails(tl_and(context.env.facts,predicate.value.no),tl_constant(1)),
-      kind,tc_type(n_t_unit())) }
+      kind,tc_type(n_t_unit())),context.env,id,site,name,kind,predicate.value.no) }
     else context
 
-fn tc_contracts(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, list:i64, mode:i64, site:i64, borrow kind:Arr u8 _) -> TcContext
+fn tc_contracts(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, list:i64, mode:i64, site:i64, name:i64, borrow kind:Arr u8 _) -> TcContext
   = loop (i=0, context=TcContext { env=env, result=tc_type(n_t_unit()) })
       while context.result.value.ty>0 && i<ast_list_len(m.ast,list)
-      next (i+1,tc_contract_step(m,fns,context,ast_list_at(m.ast,list,i),mode,site,kind)) yield context
+      next (i+1,tc_contract_step(m,fns,context,ast_list_at(m.ast,list,i),mode,site,name,kind)) yield context
 
 fn tc_parameter_contracts(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, f:Node, mode:i64, args:i64) -> TcContext
   = loop (i=0, context=TcContext { env=env, result=tc_type(n_t_unit()) })
       while context.result.value.ty>0 && i<ast_list_len(m.ast,f.b)
       next (i+1, let p=md_node(m,ast_list_at(m.ast,f.b,i)) in
-            tc_contracts(m,fns,context.env,p.c,mode,if args<0 then -1 else ast_list_at(m.ast,args,i),"precondition")) yield context
+            tc_contracts(m,fns,context.env,p.c,mode,if args<0 then -1 else ast_list_at(m.ast,args,i),p.a,"precondition")) yield context
 
 fn tc_preconditions(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, f:Node, args:i64) -> TcResult
   = tc_parameter_contracts(m,fns,env,f,1,args).result
@@ -784,7 +854,7 @@ fn tc_invariants(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, states:i
       next (i+1, let s=md_node(m,ast_list_at(m.ast,states,i)) in
             if s.b<0 then context else
             let site=if successors>=0 then ast_list_at(m.ast,successors,i) else s.c in
-            tc_contracts(m,fns,context.env,md_node(m,s.b).b,mode,site,"invariant")) yield context
+            tc_contracts(m,fns,context.env,md_node(m,s.b).b,mode,site,s.a,"invariant")) yield context
 
 type TcWiden = { flags:Arr i64 _, changed:bool, result:TcResult }
 fn tc_loop_types(borrow m:Mods, borrow env:TcEnv, n:Node, borrow initial:Arr TcValue _, borrow values:Arr TcValue _, borrow flags:Arr i64 _) -> TcWiden
@@ -890,7 +960,7 @@ fn tc_signature(borrow m:Mods, borrow fns:Arr i64 _, id:i64) -> TcResult
     let ret=tc_return_type(m,context.env,id) in if ret.value.ty<=0 then ret else
     let contracts=tc_parameter_contracts(m,fns,context.env,f,2,-1) in
     if contracts.result.value.ty<=0 then contracts.result else
-    tc_contracts(m,fns,tc_bind(context.env,m.result,tc_fresh_result(ret.value,id)),f.e,2,-1,"postcondition").result
+    tc_contracts(m,fns,tc_bind(context.env,m.result,tc_fresh_result(ret.value,id)),f.e,2,-1,-1,"postcondition").result
 
 fn tc_abi_duplicate(borrow m:Mods, borrow fns:Arr i64 _, id:i64) -> bool
   = let name=md_str(m,md_node(m,id).a) in
@@ -903,7 +973,7 @@ fn tc_cleanup_check(borrow m:Mods, borrow fns:Arr i64 _, borrow env:TcEnv, at:i6
     if gate.value.ty<=0 then gate else
     let p=md_node(m,ast_list_at(m.ast,f.b,0)) in
     let inner=tc_env(tx_at(m.owners,destructor)) with { facts=env.facts, allow_unproven=env.allow_unproven } in
-    tc_contracts(m,fns,tc_bind(inner,p.a,value),p.c,1,at,"precondition").result
+    tc_contracts(m,fns,tc_bind(inner,p.a,value),p.c,1,at,-1,"precondition").result
 
 fn tc_body(borrow m:Mods, borrow fns:Arr i64 _, borrow required:Arr i64 _, module:i64, id:i64, allow_unproven:bool) -> TcResult
   = let f=md_node(m,id) in let path=md_path(m,module) in
@@ -924,7 +994,7 @@ fn tc_body(borrow m:Mods, borrow fns:Arr i64 _, borrow required:Arr i64 _, modul
     let env=tc_assume(env,body.value.known) in
     let size=tc_value_fits(env.facts,body.value,ret.value) in
     if size==0 then tc_error(f.d,message) else if size<0 then tc_unsupported(f.d,"return length proof exceeds the current checker") else
-    tc_contracts(m,fns,tc_bind(env,m.result,body.value),f.e,1,-1,"postcondition").result
+    tc_contracts(m,fns,tc_bind(env,m.result,body.value),f.e,1,-1,-1,"postcondition").result
 
 ; Resolve the record graph before checking functions. A visiting declaration
 ; on the dependency path would require an infinitely sized value layout,

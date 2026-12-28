@@ -1,0 +1,74 @@
+; Values that break a goal. Runs only after a proof has failed: the rows
+; (each means row <= 0) have a rational solution, and this looks for one in
+; small integers, one symbol at a time.
+import "text.neo"
+import "integer.neo"
+import "linear.neo"
+
+type MoNumber = { ok:bool, value:i64 }
+; Anything of 2^63 or more in either direction counts as unavailable.
+fn mo_number(borrow term:Arr i64 _, at:i64) -> MoNumber
+  = let head=tx_at(term,at) in let count=if head<0 then 0-head else head in
+    if count>4 || (count==4 && tx_at(term,at+4)>=32768) then MoNumber { ok=false, value=0 } else
+    let size=loop (i=count, n=0) while i>0 next (i-1,wrapping_add(wrapping_mul(n,65536),tx_at(term,at+i))) yield n in
+    MoNumber { ok=true, value=if head<0 then wrapping_sub(0,size) else size }
+
+; Rows about one symbol alone, after eliminating every other one.
+fn mo_project(borrow rows:Arr Arr i64 _ _, keep:i64) -> TlSystem
+  = let done=loop (s=TlSystem { rows=rows, status=2 }, i=0) while s.status==2 && i<64
+      next (let symbol=tl_choose_except(s.rows,keep) in
+            if symbol<0 then s with { status=3 } else tl_eliminate_symbol(s.rows,symbol), i+1) yield s in done
+
+type MoRange = { low:i64, high:i64, ok:bool }
+fn mo_floor(a:i64, b:i64{b>0}) -> i64 = let q=a/b in if a<0 && a%b!=0 then q-1 else q
+fn mo_narrow(range:MoRange, borrow row:Arr i64 _, symbol:i64) -> MoRange
+  = if len(row)==0 || tl_is_constant(row) then range else
+    let at=tl_coefficient(row,symbol) in if at<0 then range else
+    let c=mo_number(row,0) in let a=mo_number(row,at) in
+    if !c.ok || !a.ok || a.value==0 then range
+    else if a.value>0 then let high=mo_floor(0-c.value,a.value) in if high<range.high then range with { high=high } else range
+    else let k=0-a.value in if k<=0 then range else
+      let low=0-mo_floor(0-c.value,k) in if low>range.low then range with { low=low } else range
+fn mo_range(borrow rows:Arr Arr i64 _ _, symbol:i64) -> MoRange
+  = let alone=mo_project(rows,symbol) in
+    if alone.status!=3 && alone.status!=0 then MoRange { low=0, high=0, ok=false } else
+    let found=loop (i=0, range=MoRange { low= -9223372036854775807, high=9223372036854775807, ok=true }) while i<len(alone.rows)
+      next (i+1,mo_narrow(range,tl_row(alone.rows,i),symbol)) yield range in
+    found with { ok=found.low<=found.high }
+
+; term with symbol replaced by value.
+fn mo_replace(borrow term:Arr i64 _, symbol:i64, value:i64) -> Arr i64 _
+  = if len(term)==0 then tx_ints() else let at=tl_coefficient(term,symbol) in if at<0 then term else
+    tl_add(term,tl_scale_by(tl_sub(tl_constant(value),tl_symbol(symbol)),tl_read(term,at)))
+fn mo_replace_all(borrow rows:Arr Arr i64 _ _, symbol:i64, value:i64) -> Arr Arr i64 _ _
+  = loop (i=0, out=tl_rows()) while i<len(rows) next (i+1,push(out,mo_replace(tl_row(rows,i),symbol,value))) yield out
+
+type Model = { symbols:Arr i64 _, values:Arr i64 _, rows:Arr Arr i64 _ _, ok:bool }
+fn mo_none() -> Model = Model { symbols=tx_ints(), values=tx_ints(), rows=tl_rows(), ok=false }
+fn mo_step(move s:Model, symbol:i64) -> Model
+  = let range=mo_range(s.rows,symbol) in if !range.ok then s with { ok=false } else
+    let value=if range.low>0 then range.low else if range.high<0 then range.high else 0 in
+    Model { symbols=push(s.symbols,symbol), values=push(s.values,value), rows=mo_replace_all(s.rows,symbol,value), ok=true }
+; Integers for every symbol of rows, checked against all of them.
+fn mo_solve(borrow rows:Arr Arr i64 _ _) -> Model
+  = let symbols=loop (i=0, all=tx_ints()) while i<len(rows) next (i+1,tl_symbols_of(all,tl_row(rows,i))) yield all in
+    if len(symbols)>32 || len(rows)>192 then mo_none() else
+    let found=loop (i=0, s=mo_none() with { rows=rows, ok=true }) while s.ok && i<len(symbols)
+      next (i+1,mo_step(s,tx_at(symbols,i))) yield s in
+    let holds=loop (i=0, ok=found.ok) while ok && i<len(found.rows)
+      next (i+1,let row=tl_row(found.rows,i) in tl_is_constant(row) && tx_at(row,0)<=0) yield ok in
+    found with { ok=holds }
+
+; The value of term under the model, when the model has all its symbols.
+fn mo_value(borrow s:Model, borrow term:Arr i64 _) -> MoNumber
+  = let left=loop (i=0, t=term) while i<len(s.symbols) next (i+1,mo_replace(t,tx_at(s.symbols,i),tx_at(s.values,i))) yield t in
+    if tl_is_constant(left) then mo_number(left,0) else MoNumber { ok=false, value=0 }
+
+; Values under which the facts hold and one branch of opposite, the goal's
+; negation, holds as well. Only facts that share symbols with it matter.
+fn mo_connected(borrow facts:Arr Arr i64 _ _, borrow opposite:Arr Arr i64 _ _) -> Arr Arr i64 _ _
+  = loop (i=0, out=opposite) while i<len(opposite) next (i+1,tl_join(out,tl_relevant(facts,tl_row(opposite,i)))) yield out
+fn mo_breaks(borrow facts:TlFormula, borrow opposite:TlFormula) -> Model
+  = let count=len(facts.branches) in
+    loop (k=0, s=mo_none()) while !s.ok && k<count*len(opposite.branches) && k<32 && count>0
+      next (k+1,mo_solve(mo_connected(tl_branch(facts,if count>0 then k%count else 0),tl_branch(opposite,if count>0 then k/count else 0)))) yield s

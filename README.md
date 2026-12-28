@@ -175,9 +175,10 @@ changes and add no runtime dependencies.
   affine array reads. The compiler finds an interior where every speculative
   read is valid; edges and tails remain scalar. Overflow checks stay active
   unless existing proofs establish safety. Both paths are allocation-free.
-- **Structured diagnostics.** `neoc check` prints JSON: each obligation with
-  its node hash, position, normalised goal, status, counterexample and
-  suggested fixes. An agent can act on it without parsing prose.
+- **Structured diagnostics.** `neo check FILE --diagnostic-format json` prints
+  the first error as JSON: its kind and position, and for a failed proof the
+  goal, values that break it (when small ones exist) and suggested fixes. An
+  agent can act on it without parsing prose. `human` prints the same as text.
 
 ## Usage
 

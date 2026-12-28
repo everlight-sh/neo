@@ -1,0 +1,35 @@
+; An expression as source text, for messages. Parts that have no short form
+; are written as an ellipsis.
+import "std:strings"
+import "text.neo"
+import "lex.neo"
+import "ast.neo"
+import "dump.neo"
+import "modules.neo"
+
+; A name as it is written: without the module prefix of its final name.
+fn so_name(borrow m:Mods, id:i64) -> Arr u8 _
+  = let name=md_str(m,id) in if str_starts(name,"__m") && len(name)>20 && str_byte(name,19)==95 then str_slice(name,20,len(name)) else name
+fn so_level(borrow m:Mods, id:i64) -> i64
+  = let n=md_node(m,id) in if n.kind!=n_bin() then 9 else
+    if n.a==11 then 1 else if n.a==10 then 2 else if n.a==24 || n.a==25 then 4 else if n.a>=26 && n.a<=28 then 5 else 3
+fn so_inside(borrow m:Mods, id:i64, level:i64, depth:i64) -> Arr u8 _
+  = let text=so_text(m,id,depth) in if so_level(m,id)<level then concat("(",text,")") else text
+fn so_list(borrow m:Mods, list:i64, depth:i64) -> Arr u8 _
+  = loop (i=0, out=tx_empty()) while i<ast_list_len(m.ast,list)
+      next (i+1,concat(out,if i>0 then ", " else "",so_text(m,ast_list_at(m.ast,list,i),depth))) yield out
+fn so_text(borrow m:Mods, id:i64, depth:i64) -> Arr u8 _
+  = let n=md_node(m,id) in let k=n.kind in
+    if depth>12 then "…"
+    else if k==n_num() || k==n_byte() then if k==n_num() && n.b==1 then md_str(m,n.c) else int_text(n.a)
+    else if k==n_bool() then if n.a!=0 then "true" else "false"
+    else if k==n_var() then so_name(m,n.a)
+    else if k==n_bin() then let level=so_level(m,id) in
+      concat(so_inside(m,n.b,level,depth+1)," ",lx_sym_text(n.a)," ",so_inside(m,n.c,level+1,depth+1))
+    else if k==n_un() then concat(lx_sym_text(n.a),so_inside(m,n.b,6,depth+1))
+    else if k==n_index() then concat(so_inside(m,n.a,9,depth+1),"[",so_text(m,n.b,depth+1),"]")
+    else if k==n_len() then concat("len(",so_text(m,n.a,depth+1),")")
+    else if k==n_call() then concat(so_name(m,n.a),"(",so_list(m,n.b,depth+1),")")
+    else if k==n_field() then concat(so_inside(m,n.a,9,depth+1),".",md_str(m,n.b))
+    else "…"
+fn so_expr(borrow m:Mods, id:i64) -> Arr u8 _ = so_text(m,id,0)

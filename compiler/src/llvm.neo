@@ -3924,7 +3924,9 @@ fn cg_function_mode(borrow m:Mods, borrow fns:Arr i64 _, id:i64, entry:bool, bor
     ; raises LLVM's limit for those (bd_compile_arguments), as its own is set
     ; for languages whose helpers are far larger than a Neo expression.
     let policy=if entry || exported then "" else if ast_flag(f,fl_cold()) then " cold noinline"
-      else if ast_flag(f,fl_inline()) then " alwaysinline"
+      else if ast_flag(f,fl_inline()) then
+        ; LLVM expands a returns_twice call only from a function marked so too.
+        if str_find(finish.text,") returns_twice").present then " alwaysinline returns_twice" else " alwaysinline"
       else if !ast_flag(f,fl_effect()) && cg_short(finish.text,400,2) then " inlinehint" else "" in
     let lent=if clone then concat(symbol,".lent") else cg_lent_symbol(m,id) in
     let params=if !lends then p.text else loop (i=0, text=tx_empty()) while i<len(p.env)

@@ -102,16 +102,17 @@ fn tl_count(borrow rows:Arr Arr i64 _ _, symbol:i64) -> TlCount
 type TlChoice = { symbol:i64, cost:i64 }
 ; Eliminating a symbol replaces its rows by every pairing of an upper and a
 ; lower bound, so the symbol with the fewest new rows goes first.
-fn tl_choose(borrow rows:Arr Arr i64 _ _) -> i64
+fn tl_choose(borrow rows:Arr Arr i64 _ _) -> i64 = tl_choose_except(rows,-1)
+fn tl_choose_except(borrow rows:Arr Arr i64 _ _, keep:i64) -> i64
   = let symbols=loop (i=0, all=tx_ints()) while i<len(rows) next (i+1,tl_symbols_of(all,tl_row(rows,i))) yield all in
     let chosen=loop (k=0, best=TlChoice { symbol=-1, cost=0 }) while k<len(symbols)
-      next (k+1,let id=tx_at(symbols,k) in let c=tl_count(rows,id) in let rows_added=c.pos*c.neg-c.pos-c.neg in
+      next (k+1,let id=tx_at(symbols,k) in if id==keep then best else let c=tl_count(rows,id) in let rows_added=c.pos*c.neg-c.pos-c.neg in
         if best.symbol<0 || rows_added<best.cost || (rows_added==best.cost && id<best.symbol)
         then TlChoice { symbol=id, cost=rows_added } else best) yield best in chosen.symbol
 
-fn tl_eliminate(borrow rows:Arr Arr i64 _ _) -> TlSystem
-  = let symbol=tl_choose(rows) in
-    let split=loop (s=TlSplit { pos=tl_rows(), neg=tl_rows(), rest=tl_rows(), status=2 }, i=0)
+fn tl_eliminate(borrow rows:Arr Arr i64 _ _) -> TlSystem = tl_eliminate_symbol(rows,tl_choose(rows))
+fn tl_eliminate_symbol(borrow rows:Arr Arr i64 _ _, symbol:i64) -> TlSystem
+  = let split=loop (s=TlSplit { pos=tl_rows(), neg=tl_rows(), rest=tl_rows(), status=2 }, i=0)
       while s.status==2 && i<len(rows) next (tl_split_row(s,tl_row(rows,i),symbol), i+1) yield s in
     if split.status!=2 then TlSystem { rows=tl_rows(), status=split.status }
     else if symbol<0 then TlSystem { rows=tl_rows(), status=0 }
