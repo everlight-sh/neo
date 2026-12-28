@@ -608,7 +608,8 @@ effect fn rt_spawn_exec(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64) -> i64
 ; group. Either failing ends the child with exit 127, as a failed exec does.
 effect fn rt_spawn_exec_in(path:ptr,argv:ptr,envp:ptr,stdio:i64,stderr:i64,directory:ptr,group:i64) -> i64
   = let pid=rt_result(rt_spawn_clone()) in if pid!=0 then pid else
-    let unblocked=rt_unblock_signals((if load_i64(runtime_state(),1728)==0 then 0 else 16386)+(if load_i64(runtime_state(),736)>0 then 4096 else 0)) in
+    let signals=(if load_i64(runtime_state(),1728)==0 then 0 else 16386)+(if load_i64(runtime_state(),736)>0 then 4096 else 0) in
+    let unblocked=if signals==0 then 0 else rt_unblock_signals(signals) in
     let grouped=if group==0 then 0 else rt_setpgid(0,0) in
     let moved=if directory==null() then 0 else rt_chdir(directory) in
     let input=if stdio<0 then 0 else rt_dup_stdio(stdio,0) in let output=if stdio<0 then 0 else rt_dup_stdio(stdio,1) in
