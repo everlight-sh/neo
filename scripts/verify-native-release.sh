@@ -1,5 +1,6 @@
 #!/bin/sh
 # Install and exercise a release with only the compiler and system tools on PATH.
+# The web application needs the network: its extensions come from their repositories.
 set -eu
 root=$(CDPATH= cd -- "${0%/*}/.." && pwd -P)
 archive=$1
@@ -8,7 +9,7 @@ installer=${3:-$root/install.sh}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/neo-release-check.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
 mkdir "$scratch/tools" "$scratch/home"
-for tool in clang ld ld.lld gzip curl tar uname readlink mktemp rm mv mkdir ln cat cut cmp grep awk sed head sha256sum shasum; do
+for tool in git clang ld ld.lld gzip curl tar uname readlink mktemp rm mv mkdir ln cat cut cmp grep awk sed head sha256sum shasum; do
     if path=$(command -v "$tool"); then
         case $path in /*) ln -s "$path" "$scratch/tools/$tool" ;; esac
     fi
@@ -39,4 +40,22 @@ native "$neo" init "$scratch/project"
     results=$(native "$neo" test)
     printf '%s\n' "$results"
     printf '%s\n' "$results" | grep -Fxq 'neo test: 1 native cases, 0 failed'
+)
+# A web application with the published extensions, built and answering.
+native "$neo" init --web "$scratch/site"
+(
+    cd "$scratch/site"
+    native "$neo" build
+    native "$scratch/site/.web/build/server" 18094 >"$scratch/site.log" 2>&1 &
+    server=$!
+    trap 'kill "$server" 2>/dev/null || :' EXIT
+    tries=0
+    until curl -fsS -o "$scratch/login.html" http://127.0.0.1:18094/login 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 100 ] || { cat "$scratch/site.log" >&2; exit 1; }
+        sleep 0.1
+    done
+    grep -q '<form' "$scratch/login.html"
+    native "$neo" db verify data/db
+    echo 'web application OK'
 )
