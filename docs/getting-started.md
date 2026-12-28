@@ -1,6 +1,6 @@
 # Building applications with Neo
 
-The native compiler needs Clang and a linker. Linux targets include ARM64 and
+Neo needs nothing installed beforehand. Linux targets include ARM64 and
 x86-64; macOS supports ARM64. Linux executables are static, with no libc, CRT,
 loader or shared-library dependency. macOS still requires its system loader
 and libSystem load command, with no imported functions.
@@ -13,8 +13,16 @@ neo doctor
 ```
 
 The installer puts the platform's native bundle in `~/.neo` and links
-`~/.neo/bin/neo`. `neo doctor` checks Clang and the linker by building and
-running a small program. Neo does not need Python to install, build or run.
+`~/.neo/bin/neo`. `neo doctor` checks the machine by building and running a
+small program. Neo does not need Python to install, build or run.
+
+Neo generates machine code with Clang and a linker. The installer uses the ones
+of your system, and where there are none that work it downloads its own, some
+35 MB, to `~/.neo/toolchain`. They serve Neo only and are not put on your PATH.
+`sh -s -- --toolchain` after the pipe always takes Neo's own, and
+`--no-toolchain` never. `NEO_CLANG=/path/to/clang` chooses another Clang. With
+Neo's own you can also build for the other platforms, for example
+`neo build app.neo --target x86_64-unknown-linux-gnu`.
 
 From a checkout, build the compiler with a native release as the seed (any
 native `neo` or `neoc` works):
@@ -206,6 +214,7 @@ with the current `neoc` compiler.
 | `std:tls` | Experimental TLS 1.3 with explicit RSA/P-256 trust anchors; see contract |
 | `std:reactor`, `std:datagram` | Kernel poll over generational interests and scoped IPv4 UDP |
 | `std:buffer` | Scoped private mutable bytes/words with checked access and copied snapshots |
+| `std:mapped` | A file as an array that takes no memory of its own; slices keep the mapping |
 | `std:aes`, `std:p256`, `std:sha1` | Experimental Neo crypto and legacy protocol compatibility |
 | `std:mailbox`, `std:notice` | Many senders to one receiver across processes (messages up to a chosen limit); one value a process publishes for others to read whole |
 | `std:http_workers` | How many worker processes the HTTP server starts, apart from `NEO_THREADS` |

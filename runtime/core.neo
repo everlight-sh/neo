@@ -267,7 +267,18 @@ effect fn rt_unpark(at:i64) -> unit
     let unmapped=rt_munmap(ptr_add(p,-16),shift_left(16,load_i64(p,-8)/4)+16) in noop()
 cold effect fn rt_unpark_all() -> unit = let shared_parked=rt_unpark(136) in rt_unpark(144)
 cold effect fn rt_park(p:ptr,is_private:bool) -> unit
-  = let at=if is_private then 144 else 136 in let previous=rt_unpark(at) in store_ptr(runtime_state(),at,p)
+  = if load_i64(p,-8)==0 then let unmapped=rt_munmap(ptr_add(p,-65536),load_i64(p,-24)+65536) in noop() else
+    let at=if is_private then 144 else 136 in let previous=rt_unpark(at) in store_ptr(runtime_state(),at,p)
+; An array over a file (stdlib mapped.neo): the bytes of the file at p, after
+; 64 KiB whose last words are the size of the mapping and the array's header.
+; An allocation word of 0, which the allocator never writes for a block of its
+; own, tells ax_release to unmap both when the last slice is gone.
+effect fn rt_file_array(fd:i64,offset:i64,size:i64) -> ptr
+  = let base=rt_map_file_at(0,fd,0,size+65536) in if base<0 then null() else
+    ; The header must not be a page of the file: shortening one takes it away.
+    let head=rt_map_file_at(base,-1,0,65536) in let bytes=rt_map_file_at(base+65536,fd,offset,size) in
+    if head!=base || bytes!=base+65536 then let unmapped=rt_munmap(ptr_from_i64(base),size+65536) in null() else
+    let p=ptr_from_i64(bytes) in let sized=store_i64(p,-24,size) in let word=store_i64(p,-8,0) in let count=store_i64(p,-16,1) in p
 ; Private managed blocks of 4 MiB or more ask for transparent huge pages
 ; (MADV_HUGEPAGE) over the 2 MiB-aligned regions that their requested bytes
 ; cover entirely: one fault and one TLB entry per 2 MiB instead of 512. A
@@ -372,7 +383,7 @@ effect fn ax_release(p:ptr) -> unit
     let is_private=bit_and(metadata,2)!=0 in let heads=if is_private then 512 else 256 in let counts=if is_private then 1024 else 768 in let state=runtime_state() in
     let pooled=metadata%2!=0 in let capacity=shift_left(16,k) in
     let retained=load_i64(state,if is_private then 1288 else 1280) in
-    if !pooled && (k>26 || retained+capacity>67108864) then rt_park(p,is_private) else
+    if !pooled && (k>26 || k==0 || retained+capacity>67108864) then rt_park(p,is_private) else
       let link=store_ptr(p,0,load_ptr(state,heads+k*8)) in let head=store_ptr(state,heads+k*8,p) in
       if pooled then noop() else let listed=store_i64(state,counts+k*8,load_i64(state,counts+k*8)+1) in rt_retained_add(is_private,capacity)
 

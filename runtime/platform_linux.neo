@@ -143,6 +143,11 @@ effect fn rt_futex_wake(word: ptr, count: i64) -> i64 = syscall6(98, ptr_to_i64(
 ; File-backed read-only mappings for storage engines; no libc wrappers.
 effect fn rt_file_size(fd: i64) -> i64 = rt_result(syscall6(62, fd, 0, 2, 0, 0, 0))
 effect fn rt_map_file(fd: i64, size: i64) -> i64 = syscall6(222, 0, size, 1, 2, fd, 0)
+; The bytes of a file from offset on, at address (over what is mapped there) or
+; where there is room when address is 0. Private: a write to them stays in this
+; process. The size is not accounted ahead (MAP_NORESERVE). fd -1 is empty memory.
+effect fn rt_map_file_at(address: i64, fd: i64, offset: i64, size: i64) -> i64
+  = syscall6(222, address, size, 3, if fd<0 then 50 else if address==0 then 16386 else 16402, fd, offset)
 ; File type in the same numbering as directory entries (directory 4, file 8, symlink 10).
 effect fn rt_path_kind(path:ptr, follow:bool) -> i64
   = let info=stack_alloc(256) in let status=rt_result(syscall6(291,-100,ptr_to_i64(path),if follow then 0 else 256,1,ptr_to_i64(info),0)) in

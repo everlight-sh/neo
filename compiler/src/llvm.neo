@@ -1105,7 +1105,7 @@ fn cg_concat(borrow m:Mods, move s:CgState, borrow values:Arr CgValue _, borrow 
 fn cg_fresh(borrow m:Mods, id:i64) -> bool
   = let n=md_node(m,id) in
     if n.kind==n_arrc() then !cg_range_empty(m,n)
-    else n.kind==n_call() && str_find(" set push byte_copy byte_write_le concat byte_uninit sort_small ",concat(" ",md_str(m,n.a)," ")).present
+    else n.kind==n_call() && str_find(" set push byte_copy byte_write_le concat byte_uninit view_owned sort_small ",concat(" ",md_str(m,n.a)," ")).present
 ; A comprehension over a literal empty range, the usual spelling of an empty array.
 fn cg_range_empty(borrow m:Mods, n:Node) -> bool
   = let lo=md_node(m,n.b) in let hi=md_node(m,n.c) in lo.kind==n_num() && hi.kind==n_num() && hi.a<=lo.a
@@ -1411,6 +1411,15 @@ fn cg_syscall(move s:CgState, borrow values:Arr CgValue _, fork:bool, id:i64) ->
 fn cg_byte_view(move s:CgState, borrow data:CgValue, borrow size:CgValue) -> CgState
   = let s=cg_ins(s,n_t_arr(),concat("insertvalue %ax_arr zeroinitializer, ",cg_typed(data),", 0")) in
     cg_ins_value(s,cg_array_value(cg_value(n_t_u8(),""),""),concat("insertvalue ",cg_typed(s.value),", ",cg_typed(size),", 1"))
+
+; view_owned(p,n): the array whose bytes start at p and whose 16-byte header
+; (reference count, allocation word) is right before them, as ax_heap_alloc
+; lays it out. The array takes over the one reference the header counts.
+fn cg_byte_owned(move s:CgState, borrow data:CgValue, borrow size:CgValue) -> CgState
+  = let s=cg_offset(s,"i8",data.operand,"-16") in let control=s.value.operand in
+    let s=cg_byte_view(s,data,size) in
+    let s=cg_ins(s,n_t_arr(),concat("insertvalue ",cg_typed(s.value),", i64 1, 2")) in
+    cg_ins_value(s,cg_array_value(cg_value(n_t_u8(),""),""),concat("insertvalue ",cg_typed(s.value),", ptr ",control,", 3"))
 
 fn cg_intrinsic(move s:CgState, borrow name:Arr u8 _, borrow values:Arr CgValue _, result:i64, id:i64) -> CgState
   = let a=cg_arg(values,0) in let b=cg_arg(values,1) in
@@ -1926,6 +1935,9 @@ fn cg_call(borrow m:Mods, borrow fns:Arr i64 _, borrow env:Arr CgBinding _, move
     else if tx_equal(name,"view") then
       let args=cg_arguments(m,fns,env,s,n.b,false) in if args.state.error>=0 then args.state else
       cg_byte_view(args.state,cg_arg(args.values,0),cg_arg(args.values,1))
+    else if tx_equal(name,"view_owned") then
+      let args=cg_arguments(m,fns,env,s,n.b,false) in if args.state.error>=0 then args.state else
+      cg_byte_owned(args.state,cg_arg(args.values,0),cg_arg(args.values,1))
     else if tx_equal(name,"concat") && !s.runtime && cg_fusable(m,fns,env,s,n.b) then cg_fused_concat(m,fns,env,s,n)
     else if tx_equal(name,"concat") then
       let parts=cg_read_arguments(m,fns,env,s,n.b) in if parts.state.error>=0 then parts.state else

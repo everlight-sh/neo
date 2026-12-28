@@ -1,0 +1,24 @@
+import "std:io"
+
+; Bytes of a file without a copy of them in memory: the kernel reads each page
+; when it is first used and may drop it again. The result is an ordinary array.
+; Every slice of it keeps the mapping, and the last one that goes unmaps it.
+; A change made to such an array stays in the process and never reaches the file.
+;
+; The caller sees to it that nothing shortens the file or rewrites the range
+; while the array is in use: a page that the file no longer has ends the program.
+
+; size bytes of an open file from offset on, a multiple of 65536. The file must
+; have them. A range too small to be worth a mapping is EINVAL (22).
+effect(fs,unsafe) fn mapped_range(fd:i64,offset:i64,size:i64) -> BytesResult
+  = if size<1 || offset<0 || offset%65536!=0 then bytes_error(22,"mapped range needs a size and an offset that is a multiple of 65536",0) else
+    let length=rt_file_size(fd) in
+    if length<65536 || size>length-offset then bytes_error(22,"file is too short for the mapped range",0) else
+    let bytes=rt_file_array(fd,offset,size) in
+    if bytes==null() then bytes_error(12,"file mapping failed",0) else bytes_ok(view_owned(bytes,size))
+
+; A whole file. One that cannot be mapped (short, empty, a pipe) is read.
+effect(fs,unsafe) fn mapped_file(path:Arr u8 _) -> BytesResult
+  = let opened=file_open(path,0) in if !opened.ok then bytes_error(opened.error.code,opened.error.message,0) else
+    let mapped=mapped_range(opened.value,0,rt_file_size(opened.value)) in let closed=file_close(opened.value) in
+    if mapped.ok then mapped else fs_read(path)

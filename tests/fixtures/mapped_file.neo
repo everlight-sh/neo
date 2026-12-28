@@ -1,0 +1,32 @@
+; Files as arrays: slices outlive the whole, a change stays in the process, and
+; the last slice unmaps (more turns than one process may have mappings).
+import "std:mapped"
+import "std:strings"
+import "std:fs"
+import "std:random"
+type Kept = { name:Arr u8 _, body:Arr u8 _ }
+fn body(n:i64) -> Arr u8 _ = check n>=0 in arr(i in 0..n) u8(i%251)
+fn total(borrow a:Arr u8 n) -> i64 = sum(i in 0..n) i64(a[i])
+effect(fs,unsafe) fn part(path:Arr u8 _,from:i64,to:i64) -> Kept
+  = let whole=mapped_file(path) in Kept {name="part",body=byte_slice(whole.value,from,to)}
+effect(fs,unsafe) fn parts(path:Arr u8 _) -> Arr Kept (4)
+  = let whole=mapped_file(path) in arr(i in 0..4) Kept {name="part",body=byte_slice(whole.value,i*70000,i*70000+10)}
+fn changed(move a:Arr u8 _) -> Arr u8 _ = check len(a)>3 in set(a,3,u8(200))
+effect(fs,unsafe) fn cycles(path:Arr u8 _,n:i64) -> i64
+  = loop(i=0,acc=0) while i<n next(i+1,let kept=part(path,i,i+1) in acc+total(kept.body)) yield acc
+effect(fs,process,unsafe) fn main() -> i64
+  = let entropy=random_bytes(8) in let path=concat("/tmp/neo-mapped-",int_text(bytes_le64(entropy.value,0))) in
+    let text=body(300000) in let wrote=fs_write(path,text) in
+    let whole=mapped_file(path) in
+    check wrote.ok && whole.ok && str_equal(whole.value,text) in
+    let kept=parts(path) in
+    let sums=sum(i in 0..4) total(kept[i].body) in
+    let expected=sum(i in 0..4) sum(j in 0..10) (i*70000+j)%251 in check sums==expected in
+    let own=mapped_file(path) in let edited=changed(own.value) in
+    check len(edited)==300000 && edited[3]==u8(200) in
+    let again=fs_read(path) in check str_equal(again.value,text) && str_equal(whole.value,text) in
+    let grown=push(edited,u8(7)) in check len(grown)==300001 && grown[3]==u8(200) && grown[300000]==u8(7) in
+    let turns=cycles(path,70000) in check turns==sum(i in 0..70000) i%251 in
+    let small=fs_write(path,"small") in let read=mapped_file(path) in check str_equal(read.value,"small") in
+    let none=mapped_file(concat(path,"-missing")) in check !none.ok in
+    let gone=fs_remove(path) in 1

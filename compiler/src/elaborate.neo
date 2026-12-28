@@ -401,7 +401,7 @@ fn el_call(move s:ElState, borrow ctx:ElContext, borrow env:ElBindings, id:i64, 
     let ty=if tx_equal(name,"set") || tx_equal(name,"push") || tx_equal(name,"concat") || tx_equal(name,"sort_small") then first
       else if tx_equal(name,"noop") then el_scalar(s,n_t_unit())
       else if tx_equal(name,"null") || tx_equal(name,"data") || tx_equal(name,"addr") || tx_equal(name,"callback_address") || tx_equal(name,"value_box") then el_scalar(s,n_t_ptr())
-      else if tx_equal(name,"view") || tx_equal(name,"byte_uninit") || tx_equal(name,"byte_copy") || tx_equal(name,"byte_slice") ||
+      else if tx_equal(name,"view") || tx_equal(name,"view_owned") || tx_equal(name,"byte_uninit") || tx_equal(name,"byte_copy") || tx_equal(name,"byte_slice") ||
           tx_equal(name,"byte_write_le") || tx_equal(name,"handler_call") then s.bytes
       else if tx_equal(name,"byte_equal") || tx_equal(name,"key_equal") || tx_equal(name,"aes_hardware") || tx_equal(name,"aes_wide_hardware") || tx_equal(name,"ref_live") then el_scalar(s,n_t_bool())
       else if tx_equal(name,"ref_release") then el_scalar(s,n_t_unit())

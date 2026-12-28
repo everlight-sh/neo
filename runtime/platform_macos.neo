@@ -136,6 +136,11 @@ effect fn rt_futex_wake(word: ptr, count: i64) -> i64 = -1
 
 effect fn rt_file_size(fd: i64) -> i64 = rt_result(syscall6(199, fd, 0, 2, 0, 0, 0))
 effect fn rt_map_file(fd: i64, size: i64) -> i64 = syscall6(197, 0, size, 1, 2, fd, 0)
+; The bytes of a file from offset on, at address (over what is mapped there) or
+; where there is room when address is 0. Private: a write to them stays in this
+; process. The size is not accounted ahead (MAP_NORESERVE). fd -1 is empty memory.
+effect fn rt_map_file_at(address: i64, fd: i64, offset: i64, size: i64) -> i64
+  = syscall6(197, address, size, 3, if fd<0 then 4114 else if address==0 then 66 else 82, fd, offset)
 ; File type in the same numbering as directory entries (directory 4, file 8, symlink 10).
 effect fn rt_path_kind(path:ptr, follow:bool) -> i64
   = let info=stack_alloc(256) in let status=rt_result(syscall6(if follow then 338 else 340,ptr_to_i64(path),ptr_to_i64(info),0,0,0,0)) in
