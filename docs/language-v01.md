@@ -517,7 +517,8 @@ literal contents; it verifies lexical equivalence and is idempotent.
 `neo version` reports the development version. `neo release -o bundle.tar.gz`
 creates a deterministic compiler-source/tool bundle with a SHA-256 manifest,
 fixed ownership/timestamps and no application examples. SOURCE_DATE_EPOCH may
-set its timestamp. The native bundle builds programs with Clang and a linker.
+set its timestamp. The native bundle builds programs with Clang and a linker, which
+`install.sh` adds where a machine has none.
 
 ## Compatibility and evidence
 

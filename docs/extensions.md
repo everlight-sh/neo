@@ -1,9 +1,15 @@
 # Extensions
 
-An extension is a package that also gives Neo a command. The official ones are
-`web` (pages, sign-in, live updates and browser code) and `db` (a database
-inside your program). They are ordinary Neo packages with their own versions,
-so a program that does not use them does not contain them.
+An extension is a package that also gives Neo a command. The official ones are:
+
+| Extension | What it adds |
+|---|---|
+| `web` | pages, sign-in, live updates and browser code |
+| `db` | a database inside your program |
+| `storage` | uploads and other files, in a folder or an S3-compatible service |
+
+They are ordinary Neo packages with their own versions, so a program that does
+not use them does not contain them.
 
 ```sh
 neo init --web notes      # a web application with sign-in, stored notes and a live page

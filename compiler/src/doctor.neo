@@ -46,11 +46,17 @@ effect fn nd_hint(borrow target:Arr u8 _) -> Arr u8 _
     else if len(bd_find_tool("pacman"))>0 then "sudo pacman -S clang lld binutils"
     else if len(bd_find_tool("apk"))>0 then "sudo apk add clang lld binutils"
     else "install clang and a linker with your package manager"
+; The linker that this Clang uses: its own, or the system's.
+effect fn nd_linker(borrow compiler:Arr u8 _,borrow target:Arr u8 _) -> Arr u8 _
+  = if len(compiler)==0 then bd_find_tool("ld") else
+    let own=pt_join(pt_parent(pt_realpath(compiler)),if str_find(target,"-apple-").present then "ld64.lld" else "ld.lld") in
+    if fs_executable(own) then own else bd_find_tool("ld")
 
 effect fn nd_doctor(borrow root:Arr u8 _) -> unit
   = let compiler=bd_clang() in let target=if len(compiler)>0 then bd_detect_target(compiler) else "" in
     let supported=bd_target_valid(target) in let clang=nd_version(compiler) in
-    let linker=bd_find_tool("ld") in let lld=nd_version(bd_find_tool("ld.lld")) in
+    let linker=nd_linker(compiler,target) in
+    let own=bd_own_tool("ld.lld") in let lld=nd_version(if len(own)>0 then own else bd_find_tool("ld.lld")) in
     let title=print_out(concat("Neo ",tool_version(root),"\n")) in
     let platform=nd_row("platform",if supported then "ok" else if len(clang)==0 then "unknown" else "unsupported",
       if supported then target else "Neo supports x86-64 and ARM64 Linux, ARM64 macOS") in
@@ -59,7 +65,7 @@ effect fn nd_doctor(borrow root:Arr u8 _) -> unit
     let lld_row=nd_row("lld",if len(lld)>0 then "ok" else "optional",
       if len(lld)>0 then lld else "not found; needed only to build for another CPU (--target)") in
     if len(clang)==0 || len(linker)==0 then
-      let shown=print_out(concat("Install the missing tools with: ",nd_hint(target),"\n")) in process_exit(1)
+      let shown=print_out(concat("Install the missing tools with: ",nd_hint(target),"\n","or let Neo bring its own:       curl -fsSL https://neolang.dev/install.sh | sh -s -- --toolchain\n")) in process_exit(1)
     else if !supported then process_exit(1)
     else let smoke=nd_smoke(root) in
       let check_row=nd_row("build",if len(smoke)==0 then "ok" else "failed",

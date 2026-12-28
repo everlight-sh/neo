@@ -19,7 +19,15 @@ effect(fs,env) fn bd_clang() -> Arr u8 _
   = let configured=env_get("NEO_CLANG") in
     if configured.present then
       let path=pt_abspath(configured.value) in if fs_executable(path) then path else tx_empty()
-    else bd_find_tool("clang")
+    else let own=bd_own_tool("clang") in if len(own)>0 then own else bd_find_tool("clang")
+
+; Clang and the linker that install.sh adds where a machine has none. They are
+; in toolchain/bin beside the installed versions: the compiler itself is
+; versions/<release>/bin/neoc.
+effect(fs,env) fn bd_own_tool(borrow name:Arr u8 _) -> Arr u8 _
+  = let compiler=pt_realpath(cli_arg(0).value) in let versions=pt_parent(pt_parent(pt_parent(compiler))) in
+    if !tx_equal(pt_tail(versions),"versions") then tx_empty() else
+    let path=pt_join(pt_parent(versions),concat("toolchain/bin/",name)) in if fs_executable(path) then path else tx_empty()
 
 effect(fs,env) fn bd_find_tool(borrow name:Arr u8 _) -> Arr u8 _
   = if len(name)==0 then tx_empty() else

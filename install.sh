@@ -2,11 +2,16 @@
 # Install Neo:  curl -fsSL https://neolang.dev/install.sh | sh
 #
 #   sh install.sh [--version X.Y.Z] [--archive FILE]
+#                 [--toolchain | --no-toolchain] [--toolchain-archive FILE]
 #
 # Downloads a release from GitHub, checks it against the release's SHA256SUMS,
 # unpacks it to $NEO_HOME/versions/<version> (NEO_HOME defaults to ~/.neo) and
 # links $NEO_HOME/bin/neo to it. --archive installs a local release archive
-# instead. Neo builds need Clang and a linker. Uninstall: rm -rf ~/.neo
+# instead.
+#
+# Neo builds programs with Clang and a linker. Where neo doctor finds none that
+# work, they are downloaded too, to $NEO_HOME/toolchain; --toolchain always
+# does that and --no-toolchain never. Uninstall: rm -rf ~/.neo
 set -eu
 
 REPO=${NEO_REPO:-everlight-sh/neo}
@@ -14,6 +19,13 @@ DOWNLOAD=${NEO_DOWNLOAD_URL:-https://github.com/$REPO/releases/download}
 NEO_HOME=${NEO_HOME:-$HOME/.neo}
 version=
 archive=
+toolchain=auto
+toolchain_archive=
+# Clang and lld from LLVM's sources: scripts/toolchain/build.sh.
+toolchain_version=19.1.7-1
+toolchain_linux_x86_64=fbd356b14a7f55170f930e9312fa30161afe12c08b6e319d0b843c9d75ae3553
+toolchain_linux_arm64=6abe2811032d05f907db3dad7b3e31e5d614a575426a5047cbfc3ae960471828
+toolchain_darwin_arm64=@darwin-arm64@
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'neo install: %s\n' "$*" >&2; exit 1; }
@@ -22,15 +34,18 @@ while [ $# -gt 0 ]; do
   case $1 in
     --version) [ $# -ge 2 ] || fail '--version needs a value'; version=${2#v}; shift 2 ;;
     --archive) [ $# -ge 2 ] || fail '--archive needs a file'; archive=$2; shift 2 ;;
-    -h | --help) say 'usage: install.sh [--version X.Y.Z] [--archive FILE]'; exit 0 ;;
+    --toolchain) toolchain=yes; shift ;;
+    --no-toolchain) toolchain=; shift ;;
+    --toolchain-archive) [ $# -ge 2 ] || fail '--toolchain-archive needs a file'; toolchain=yes; toolchain_archive=$2; shift 2 ;;
+    -h | --help) say 'usage: install.sh [--version X.Y.Z] [--archive FILE] [--toolchain | --no-toolchain] [--toolchain-archive FILE]'; exit 0 ;;
     *) fail "unknown option: $1" ;;
   esac
 done
 
 case "$(uname -s) $(uname -m)" in
-  'Linux x86_64') platform=linux-x86_64 ;;
-  'Linux aarch64' | 'Linux arm64') platform=linux-arm64 ;;
-  'Darwin arm64') platform=darwin-arm64 ;;
+  'Linux x86_64') platform=linux-x86_64 toolchain_sha256=$toolchain_linux_x86_64 ;;
+  'Linux aarch64' | 'Linux arm64') platform=linux-arm64 toolchain_sha256=$toolchain_linux_arm64 ;;
+  'Darwin arm64') platform=darwin-arm64 toolchain_sha256=$toolchain_darwin_arm64 ;;
   *) fail "Neo supports x86-64 and ARM64 Linux and ARM64 macOS, not $(uname -s) $(uname -m)" ;;
 esac
 
@@ -95,7 +110,39 @@ ln -sf "../versions/$release/neo" "$NEO_HOME/bin/neo"
 say "Installed Neo $release in $target"
 say ''
 
-if NEOC= NEO_ROOT= "$NEO_HOME/bin/neo" doctor; then ready=yes; else ready=; fi
+doctor() { NEOC= NEO_ROOT= "$NEO_HOME/bin/neo" doctor; }
+
+install_toolchain() {
+  if [ -z "$toolchain_archive" ]; then
+    [ "$(cat "$NEO_HOME/toolchain/VERSION" 2>/dev/null)" != "$toolchain_version" ] || return 0
+    file=neo-toolchain-$toolchain_version-$platform.tar.gz
+    say "Downloading Clang and a linker ($toolchain_version)"
+    fetch "$DOWNLOAD/toolchain-$toolchain_version/$file" "$tmp/$file" || fail "cannot download $DOWNLOAD/toolchain-$toolchain_version/$file"
+    [ "$(sha256 "$tmp/$file")" = "$toolchain_sha256" ] || fail "checksum mismatch for $file; Neo is installed without it"
+    toolchain_archive=$tmp/$file
+  fi
+  mkdir "$tmp/toolchain"
+  tar -xzf "$toolchain_archive" -C "$tmp/toolchain" || fail "cannot unpack $toolchain_archive"
+  set -- "$tmp"/toolchain/neo-toolchain-*
+  [ $# -eq 1 ] && [ -x "$1/bin/clang" ] && [ "$(cat "$1/PLATFORM" 2>/dev/null)" = "$platform" ] || fail "$toolchain_archive is not a toolchain for $platform"
+  rm -rf "$NEO_HOME/toolchain.partial"
+  mv "$1" "$NEO_HOME/toolchain.partial"
+  rm -rf "$NEO_HOME/toolchain"
+  mv "$NEO_HOME/toolchain.partial" "$NEO_HOME/toolchain"
+  say "Installed Clang and a linker in $NEO_HOME/toolchain"
+  say ''
+}
+
+# On a Mac without the command line tools, running clang opens a dialog.
+usable() {
+  case $platform in darwin-*) [ -d "$NEO_HOME/toolchain" ] || xcode-select -p >/dev/null 2>&1 || return 1 ;; esac
+  doctor >/dev/null 2>&1
+}
+case $toolchain in
+  yes) install_toolchain ;;
+  auto) [ -n "${NEO_CLANG:-}" ] || usable || install_toolchain ;;
+esac
+if doctor; then ready=yes; else ready=; fi
 
 case ":$PATH:" in
   *":$NEO_HOME/bin:"*) on_path=yes ;;

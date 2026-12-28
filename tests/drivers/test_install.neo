@@ -3,8 +3,9 @@
 ; and runs a program, and reinstalls in place; a download (curl from a file://
 ; NEO_DOWNLOAD_URL rather than a local HTTP server) is checked against the
 ; release's SHA256SUMS, and a wrong checksum installs nothing; a requested
-; version must match the archive. install.sh runs under /bin/sh with only the
-; listed tools on PATH.
+; version must match the archive; where PATH has no Clang and no linker,
+; --toolchain-archive adds both and the installed neo builds with them.
+; install.sh runs under /bin/sh with only the listed tools on PATH.
 import "std:fs"
 import "std:io"
 import "std:json"
@@ -15,7 +16,7 @@ import "../../compiler/src/paths.neo"
 import "../../compiler/src/test_process.neo"
 import "../../compiler/src/text.neo"
 
-type IsSetup = { root:Arr u8 _, path:Arr u8 _, releases:Arr u8 _, archive:Arr u8 _, version:Arr u8 _ }
+type IsSetup = { root:Arr u8 _, path:Arr u8 _, releases:Arr u8 _, archive:Arr u8 _, version:Arr u8 _, platform:Arr u8 _ }
 
 effect fn is_version(borrow tools:DvTools) -> Arr u8 _
   = let run=nt_process(tools.compiler,push(md_words(),"version"),dv_environment(push(md_words(),concat("NEO_ROOT=",tools.root))),30000,65536) in
@@ -44,7 +45,7 @@ effect fn is_setup(borrow tools:DvTools, borrow root:Arr u8 _) -> IsSetup
     let names=push(push(push(push(push(push(push(push(push(push(md_words(),"readlink"),"dirname"),"uname"),"mktemp"),"tar"),"gzip"),"cat"),"mkdir"),"rm"),"mv") in
     let names=push(push(push(push(push(push(push(push(push(push(names,"ln"),"sha256sum"),"shasum"),"cut"),"awk"),"curl"),"wget"),"clang"),"ld"),"sed") in
     let path=ru_tools(pt_join(root,"tools"),push(names,"head")) in
-    IsSetup { root=root, path=path, releases=releases, archive=archive, version=version }
+    IsSetup { root=root, path=path, releases=releases, archive=archive, version=version, platform=platform.value }
 
 effect fn is_install(borrow setup:IsSetup, borrow home:Arr u8 _, borrow args:Arr Arr u8 _ _) -> NtProcess
   = let environment=push(push(push(md_words(),concat("PATH=",setup.path)),concat("NEO_HOME=",home)),
@@ -91,6 +92,33 @@ effect fn is_wrong_version(borrow setup:IsSetup, borrow tmp:Arr u8 _) -> unit
     dv_expect(run.ok && run.code==1 && ru_contains(run.errors,concat("holds Neo ",setup.version,", not 9.9.9")),
       concat("a version mismatch was not refused: exit ",int_text(run.code),", ",nt_diagnostic(run)))
 
+; A toolchain of two scripts that run this machine's Clang and linker.
+effect fn is_stand_in(borrow setup:IsSetup, borrow tmp:Arr u8 _) -> Arr u8 _
+  = let archive=pt_join(tmp,"toolchain.tar.gz") in
+    let script=concat("set -e\nmkdir -p neo-toolchain-test/bin\ncd neo-toolchain-test\nprintf '#!/bin/sh\\nexec %s -B%s \"$@\"\\n' \"$1\" \"$2\" > bin/clang\n",
+      concat("for name in ld.lld ld64.lld; do printf '#!/bin/sh\\nexec %s/ld \"$@\"\\n' \"$2\" > bin/$name; done\n",
+        "chmod +x bin/*\necho \"$3\" > PLATFORM\necho test > VERSION\ncd ..\ntar -czf \"$4\" neo-toolchain-test\n")) in
+    let args=push(push(push(push(push(push(push(md_words(),"-c"),script),"sh"),ru_tool("clang")),setup.path),setup.platform),archive) in
+    let run=ru_run_in(tmp,"/bin/sh",args,push(md_words(),concat("PATH=",dv_env("PATH"))),60000) in
+    let made=dv_expect(run.ok && run.code==0,concat("the stand-in toolchain was not made: ",nt_diagnostic(run))) in archive
+
+effect fn is_toolchain(borrow setup:IsSetup, borrow tmp:Arr u8 _) -> unit
+  = let names=push(push(push(push(push(push(push(push(push(push(md_words(),"readlink"),"uname"),"mktemp"),"tar"),"gzip"),"cat"),"mkdir"),"rm"),"mv"),"ln") in
+    let path=ru_tools(pt_join(tmp,"tools"),push(push(push(push(push(names,"sha256sum"),"shasum"),"cut"),"awk"),"sed")) in
+    let home=pt_join(tmp,"neo") in let environment=push(push(md_words(),concat("PATH=",path)),concat("NEO_HOME=",home)) in
+    let installer=push(push(push(md_words(),pt_join(dv_tools().root,"install.sh")),"--archive"),setup.archive) in
+    let bare=ru_run_in(tmp,"/bin/sh",push(installer,"--no-toolchain"),environment,600000) in
+    let a=dv_expect(bare.ok && bare.code==0 && ru_contains(bare.output,"missing") && pf_kind(pt_join(home,"toolchain"),false)<0,
+      concat("without Clang neo doctor should report it: ",nt_diagnostic(bare))) in
+    let run=ru_run_in(tmp,"/bin/sh",push(push(installer,"--toolchain-archive"),is_stand_in(setup,tmp)),environment,600000) in
+    let b=dv_expect(run.ok && run.code==0 && ru_contains(run.output,"built and ran hello world"),
+      concat("the toolchain does not build: ",concat(run.output,nt_diagnostic(run)))) in
+    let source=pt_join(tmp,"hello.neo") in let c=ru_write(source,"fn main() -> i64 = 42\n") in
+    let built=ru_run_in(tmp,pt_join(home,"bin/neo"),push(push(push(push(md_words(),"build"),source),"-o"),pt_join(tmp,"hello")),environment,300000) in
+    let d=dv_expect(built.ok && built.code==0,concat("neo cannot build with its own Clang: ",nt_diagnostic(built))) in
+    let ran=nt_process(pt_join(tmp,"hello"),md_words(),md_words(),30000,65536) in
+    dv_expect(ran.ok && ran.code==0 && tx_equal(ran.output,"42\n"),concat("the built program printed ",tx_repr(ran.output,true)))
+
 effect fn is_case(borrow root:Arr u8 _, borrow name:Arr u8 _) -> Arr u8 _
   = let path=pt_join(root,name) in let made=fs_mkdir(path) in path
 
@@ -101,4 +129,5 @@ effect fn main() -> unit
     let b=is_download(setup,is_case(root,"download")) in
     let c=is_mismatch(setup,is_case(root,"mismatch")) in
     let d=is_wrong_version(setup,is_case(root,"wrong-version")) in
+    let e=is_toolchain(setup,is_case(root,"toolchain")) in
     let cleaned=dv_clean(root) in let shown=print_out("install OK\n") in noop()

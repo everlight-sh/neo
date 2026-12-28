@@ -31,6 +31,17 @@ if [ "$(cat "$scratch/home/.neo/versions/$version/PLATFORM")" != multi-platform 
     [ "$(env -i HOME="$scratch/home" PATH="$scratch/empty" "$neo" version)" = "Neo $version" ]
 fi
 native "$neo" doctor
+# The same without Clang and a linker: the installer brings its own.
+mkdir "$scratch/plain" "$scratch/tools without clang"
+for tool in "$scratch/tools"/*; do
+    case ${tool##*/} in clang | ld | ld.lld) ;; *) ln -s "$(readlink "$tool")" "$scratch/tools without clang/${tool##*/}" ;; esac
+done
+plain() {
+    env -i PATH="$scratch/tools without clang" HOME="$scratch/plain" NEO_HOME="$scratch/plain/.neo" TMPDIR="$scratch" "$@"
+}
+plain /bin/sh "$installer" --archive "$archive" --toolchain
+plain "$scratch/plain/.neo/bin/neo" init "$scratch/plain/project"
+(cd "$scratch/plain/project" && [ "$(plain "$scratch/plain/.neo/bin/neo" run)" = 'Hello, Neo!' ])
 native "$neo" init "$scratch/project"
 (
     cd "$scratch/project"

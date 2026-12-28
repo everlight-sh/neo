@@ -16,7 +16,8 @@ HTTP handling are Neo source. Linux uses direct ARM64 or x86-64 kernel
 syscalls and builds a static ELF with no interpreter, shared libraries or CRT.
 On ARM64 macOS, the runtime uses libSystem for parallel dispatch and
 resolving Mach-O stack frames. Native `neoc` builds itself and compiles runtime sources by default. Clang and a
-linker supply machine code generation and linking.
+linker supply machine code generation and linking; the installer brings both
+where a machine has none.
 The macOS restriction comes from Apple's
 [ARM64 executable loader](https://github.com/apple/darwin-xnu/blob/main/bsd/kern/mach_loader.c).
 
@@ -215,7 +216,8 @@ of React-style TSX components into ordinary Neo functions, outside the language 
 ./neo graph examples/mandel.neo              # content hashes
 ```
 
-The native build needs Clang (15 or newer, for opaque pointers) and a linker on
+The native build uses Clang (15 or newer, for opaque pointers) and a linker, the
+system's or those that `install.sh` adds in `~/.neo/toolchain`, on
 ARM64 macOS/Linux or x86-64 Linux (little-endian kernel syscall backends;
 `docker build -f Dockerfile.linux-test -t neo-linux-test . && docker run --rm neo-linux-test`
 runs the verification on ARM64 Ubuntu). Both use HTTP worker processes and
