@@ -1,0 +1,49 @@
+# The Clang and linker that install.sh offers to machines without them.
+# Push a toolchain/* branch, then publish the neo-toolchain artifact.
+name: Toolchain
+on:
+  push:
+    branches: ['toolchain/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
+            platform: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build tools
+        shell: bash
+        run: |
+          if [[ $(uname -s) == Darwin ]]; then
+            command -v ninja || brew install ninja
+          else
+            sudo apt-get update && sudo apt-get install -y ninja-build clang lld
+          fi
+      - name: Build
+        shell: bash
+        run: |
+          WORK="$RUNNER_TEMP/toolchain" scripts/toolchain/build.sh "$PLATFORM" "dist/neo-toolchain-$PLATFORM.tar.gz"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neo-toolchain-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+      - name: Build programs with nothing else on PATH
+        shell: bash
+        run: scripts/toolchain/verify.sh "$PWD/dist/neo-toolchain-${{ matrix.platform }}.tar.gz"
